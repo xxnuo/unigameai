@@ -1,0 +1,23 @@
+# Rust / Native VM Build Artifacts
+target/
+vm/target/
+
+# Python / PyTorch / Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+
+# Runtime & Training Outputs
+runs/
+logs/
+wandb/
+data/
+dist/
