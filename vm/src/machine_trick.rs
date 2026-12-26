@@ -1,27 +1,12 @@
 //! Pure Zero-Prior VPU Group-Follow & Trick-Round Kernel Helpers
-//! (invoked by `KeeperMicroOp::{ResetTrickRound, CompleteTrickRound, SettleMatrix}` & `YieldDomain::VpuGroupTrickPlay`).
+//! (invoked by `KeeperMicroOp::{ResetTrickRound, CompleteTrickRound}` & `YieldDomain::VpuGroupTrickPlay`).
 
 use crate::compiler::CompiledRule;
-use crate::ir::{MAX_SEATS, MAX_TYPES};
-use crate::machine::{expose_zone_to_mask_public, move_cards_by_type_public};
-use crate::simd_ops::FastRng;
+use crate::ir::MAX_TYPES;
+use crate::machine::move_cards_by_type_public;
 use crate::state::{
-    zone_seat_private, ActionOp, MemPlaySlot, VmAction, VmState, MEM_ACTIVE_SUBSET, ZONE_AUX0,
-    ZONE_PUBLIC,
+    zone_seat_private, ActionOp, MemPlaySlot, VmAction, VmState, MEM_ACTIVE_SUBSET, ZONE_PUBLIC,
 };
-
-pub(crate) fn state_rng(st: &VmState, salt: u64) -> FastRng {
-    let mut h = (st.step_count as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(salt);
-    let lim = (st.num_cards as usize).min(12);
-    for i in 0..lim {
-        let inst = &st.instances[i];
-        h ^= ((inst.type_id as u64) << ((i * 5) & 55))
-            ^ ((inst.zone_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    }
-    FastRng::from_seed(h)
-}
 
 pub fn reset_trick_round(st: &mut VmState, set_leader_to_pivot: bool) {
     if set_leader_to_pivot {
@@ -421,86 +406,4 @@ pub fn apply_vpu_group_trick_play(
     st.trick_plays_taken += 1;
 }
 
-pub fn settle_captured_trick_scores(
-    rule: &CompiledRule,
-    st: &mut VmState,
-    aux0_mult_single: i32,
-    aux0_mult_pair: i32,
-    non_pivot_target_score: i32,
-    score_step: i32,
-    unit_stake: i64,
-) {
-    let pub_all = st.public_mask_all();
-    expose_zone_to_mask_public(st, ZONE_AUX0, pub_all);
-    let mut aux0_pts = 0i32;
-    for tid in 0..rule.num_types {
-        let c = st.zone_counts[ZONE_AUX0 as usize][tid];
-        if c > 0 {
-            aux0_pts += (rule.spec.cards[tid].score as i32) * (c as i32);
-        }
-    }
-    let winner = st.trick_best_seat;
-    let pivot_grp = st.partition_group[st.pivot_seat as usize];
-    if aux0_pts > 0 && st.partition_group[winner as usize] != pivot_grp {
-        let mult = if st.trick_tuple_size >= 2 {
-            aux0_mult_pair * (st.trick_chain_len.max(1) as i32)
-        } else {
-            aux0_mult_single
-        };
-        st.captured_scores[winner as usize] += aux0_pts * mult.max(1);
-    }
 
-    let mut non_pivot_pts = 0i32;
-    let mut non_pivot_grp = 1u8;
-    for s in 0..(st.num_seats as usize) {
-        if st.partition_group[s] != pivot_grp {
-            non_pivot_pts += st.captured_scores[s];
-            non_pivot_grp = st.partition_group[s];
-        }
-    }
-
-    let step = score_step.max(1);
-    let (win_grp, levels) = if non_pivot_pts >= non_pivot_target_score {
-        (non_pivot_grp, 1 + (non_pivot_pts - non_pivot_target_score) / step)
-    } else {
-        let diff = non_pivot_target_score - non_pivot_pts;
-        let lv = if non_pivot_pts == 0 { 3 } else { 1 + (diff - 1) / step };
-        (pivot_grp, lv)
-    };
-    st.winning_group = win_grp as i8;
-
-    let stake = unit_stake
-        .saturating_mul(levels.max(1) as i64)
-        .saturating_mul(st.money.global_mult.max(1) as i64);
-    let mut mat = [[0i64; MAX_SEATS]; MAX_SEATS];
-    let mut winners = [0usize; MAX_SEATS];
-    let mut losers = [0usize; MAX_SEATS];
-    let (mut nw, mut nl) = (0usize, 0usize);
-    let mut win_mask = 0u16;
-    for s in 0..(st.num_seats as usize) {
-        if st.partition_group[s] == win_grp {
-            winners[nw] = s;
-            nw += 1;
-            win_mask |= 1u16 << s;
-        } else {
-            losers[nl] = s;
-            nl += 1;
-        }
-    }
-    if nw > 0 {
-        if nw == nl {
-            for i in 0..nl {
-                mat[losers[i]][winners[i]] = stake;
-            }
-        } else {
-            let each = (stake / (nw as i64)).max(1);
-            for &l in &losers[..nl] {
-                for &w in &winners[..nw] {
-                    mat[l][w] = each;
-                }
-            }
-        }
-    }
-    st.money.transfer_matrix(&rule.spec.money, &mat);
-    st.money.award_pot(win_mask);
-}

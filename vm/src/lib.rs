@@ -1,4 +1,4 @@
-//! `unigame-vm` v1.0.0 (Frozen ISA): Pure Zero-Game-Prior Universal Imperfect-Information Game Virtual Machine
+//! `unigame-vm` v1.1.0 (KISS RISC ISA): Pure Zero-Game-Prior Universal Imperfect-Information Game Virtual Machine
 //! built on 5 computer-science primitives, strictly 7 pure RISC `BlockKind`s + 3 mathematical set-solver VPUs
 //! (`GuardJump`, `KeeperOp`, `RandomOp`, `PlayerSelect`, `CallSub`, `RetSub`, `PlayerYield`),
 //! external TypeScript `stdlib/*.ts`, zero-copy `BatchEnv` C-ABI tensor bridge, and `|V| = 1024` pure-integer tokenizer.
@@ -169,8 +169,8 @@ mod tests {
         let rule = CompiledRule::compile(spec).expect("compile guandan_108 basic-block graph");
         assert_eq!(
             rule.spec.blocks.len(),
-            12,
-            "PriorOrderExchange + main loop must compile to 12 pure RISC Basic Blocks!"
+            40,
+            "PriorOrderExchange + main loop + pure RISC settlement must compile to 40 Basic Blocks!"
         );
 
         let find_tid = |lbl: &str| -> u8 {
@@ -403,6 +403,7 @@ mod tests {
               Money,
               Pattern,
               Block,
+              Dest,
               Guard,
               Seat,
               Op,
@@ -459,7 +460,7 @@ mod tests {
                   elseBlock: "loop_ct",
                 }),
                 Block.keeperOp("loop_p", {
-                  op: { AdvanceSubsetPass: { collect_staging_score: true, opposite_priority_offset: null } },
+                  op: { AdvanceSubsetPass: { collect_staging_score: true, ring_probe_offset: null } },
                   nextBlock: "loop_y",
                 }),
                 Block.guardJump("loop_ct", {
@@ -469,7 +470,7 @@ mod tests {
                 }),
                 Block.keeperOp("loop_sc", { op: { ScaleMoney: { factor: Op.const(2), is_floor: false } }, nextBlock: "loop_rt" }),
                 Block.keeperOp("loop_rt", {
-                  op: { RouteAfterSubsetEmit: { non_pivot_threshold_reg: null, opposite_priority_offset: null, collect_staging_score: true } },
+                  op: { RouteAfterSubsetEmit: { non_pivot_threshold_reg: null, ring_probe_offset: null, collect_staging_score: true } },
                   nextBlock: "loop_dn",
                 }),
                 Block.guardJump("loop_dn", {
@@ -477,11 +478,13 @@ mod tests {
                   thenBlock: "loop_st",
                   elseBlock: "loop_y",
                 }),
-                Block.keeperOp("loop_st", {
-                  op: { SettleMatrix: { rule: { CapturedScoreDiff: { stake_per_point: 5 } } } },
-                  nextBlock: "loop_end",
-                }),
-                Block.keeperOp("loop_end", { op: { SetTerminal: { winning_group_var: null } }, nextBlock: "HALT" }),
+                Block.keeperOp("loop_st", { op: { FlushStagingScore: { to_seat: Seat.current() } }, nextBlock: "loop_w0" }),
+                Block.keeperOp("loop_w0", { op: { AluCompute: { dst: Dest.global(14), op: "Add", lhs: Op.seatAtFinishOrder(0), rhs: Op.const(0) } }, nextBlock: "loop_w1" }),
+                Block.keeperOp("loop_w1", { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "CmpEq", lhs: Op.seatIndex(Seat.iter()), rhs: Op.global(14) } }, nextBlock: "loop_w2" }),
+                Block.keeperOp("loop_w2", { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(2) } }, nextBlock: "loop_w3" }),
+                Block.keeperOp("loop_w3", { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(1) } }, nextBlock: "loop_sb" }),
+                Block.keeperOp("loop_sb", { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.const(5), scale_by_global_mult: true, pair_equal_sides: false, award_pot_to_positive: true } }, nextBlock: "loop_end" }),
+                Block.keeperOp("loop_end", { op: { SetTerminal: { winning_group_var: Op.global(14) } }, nextBlock: "HALT" }),
               ],
             });
         "#;
@@ -779,7 +782,7 @@ mod tests {
         use crate::tokenizer::{encode_episode_observation, SymmetryPermuter, VOCAB_SIZE};
 
         let ts_128t_324c = r#"
-            import { defineProgram, Card, Wild, Zone, Money, Pattern, Flows, type CardDef } from "../stdlib";
+            import { defineProgram, Card, Wild, Zone, Money, Pattern, Flows, Transfers, type CardDef } from "../stdlib";
             const cards: CardDef[] = [];
             for (let t = 0; t < 128; t++) {
               cards.push(Card.def({
@@ -801,7 +804,7 @@ mod tests {
               setup: Zone.setup({ perSeat: 54 }),
               blocks: [Flows.climbingLoop("play", {
                 allowPass: true, finishAllInGroup: true,
-                transfer: { PartitionFinishOrder: { both_top_stake: 60, first_third_stake: 30, first_last_stake: 0 } },
+                transfer: Transfers.groupFinishOrder(60, 30, 0),
               })],
             });
         "#;
@@ -1426,5 +1429,138 @@ mod tests {
                 env.step_into(&act_idx, true, &mut rewards, &mut dones, &mut win_grp);
             }
         }
+    }
+
+    #[test]
+    fn test_v11_five_pillars_risc_rng_determinize_rays_and_ismcts() {
+        use crate::ffi::BatchEnv;
+        use crate::pattern::best_partition_tier;
+        use crate::snapshot::fork_determinized_worlds;
+        use crate::ts_frontend::{compile_rule_source, compile_ts_file};
+        use std::sync::Arc;
+
+        // Pillar 1: Advancing rng_state across RedealEpisode produces distinct hands
+        let ddz = compile_ts_file(&PathBuf::from("games/doudizhu_54.ts")).unwrap();
+        let mut st = new_episode(&ddz, 20261224);
+        let hand_before = st.zone_counts[zone_seat_private(0) as usize];
+        let rng_before = st.rng_state;
+        crate::machine_automaton::exec_random_op(&ddz, &mut st, &RandomMicroOp::RedealEpisode);
+        assert_ne!(st.rng_state, rng_before);
+        assert_ne!(st.zone_counts[zone_seat_private(0) as usize], hand_before);
+
+        // Pillar 2: Zero-cheat determinization resamples hidden roles & hidden RollVar regs
+        let sgs = compile_ts_file(&PathBuf::from("games/sanguosha_poker_108.ts")).unwrap();
+        let st_sgs = new_episode(&sgs, 77);
+        let worlds = fork_determinized_worlds(&sgs, &st_sgs, Some(1), 24, 9001);
+        let mut saw_diff_role = false;
+        for w in &worlds {
+            assert_eq!(w.partition_group[1], st_sgs.partition_group[1]);
+            assert_eq!(w.partition_group[st_sgs.pivot_seat as usize], 0);
+            if w.partition_group != st_sgs.partition_group {
+                saw_diff_role = true;
+            }
+        }
+        assert!(saw_diff_role, "hidden roles must be resampled across IS-MCTS worlds");
+
+        let asym = compile_ts_file(&PathBuf::from("games/asymmetric_blind_swap_54.ts")).unwrap();
+        let mut st_asym = new_episode(&asym, 123);
+        let mut acts = Vec::new();
+        while !st_asym.is_terminal() && st_asym.seat_regs[st_asym.pivot_seat as usize][2] == 0 {
+            legal_actions(&asym, &st_asym, &mut acts);
+            step(&asym, &mut st_asym, acts[0]).unwrap();
+        }
+        let non_piv = (st_asym.pivot_seat + 1) % 3;
+        let die_worlds = fork_determinized_worlds(&asym, &st_asym, Some(non_piv), 24, 5555);
+        let mut distinct_dice = std::collections::BTreeSet::new();
+        for w in &die_worlds {
+            let d = w.seat_regs[st_asym.pivot_seat as usize][2];
+            assert!((1..=6).contains(&d));
+            distinct_dice.insert(d);
+        }
+        assert!(distinct_dice.len() >= 2, "hidden RollVar die must resample without leaking truth");
+
+        // Pillar 4a: DisjointDomainCover + PartitionPatternSpec tier
+        let ray_and_cover_ts = r#"
+          import { Block, Box, Card, Count, Dest, Guard, Money, Op, Pattern, Seat, Zone, defineProgram } from "../stdlib";
+          const cards = [
+            Card.def({ id: 0, label: "R0", group: 0, rank: 10, coords: [1, -1], count: 2 }),
+            Card.def({ id: 1, label: "R1", group: 0, rank: 11, coords: [2, -1], count: 2 }),
+            Card.def({ id: 2, label: "R2", group: 0, rank: 12, coords: [4, -1], count: 2 }),
+            Card.def({ id: 3, label: "E0", group: 1, rank: 10, coords: [7, -1], count: 2 }),
+          ];
+          export default defineProgram({
+            title: "RayHurdleCaptureTest",
+            seats: 2,
+            cards,
+            partitionMode: "Independent",
+            money: Money.ledger({ initial: 100, allowNegative: true }),
+            partitionPatterns: [
+              Pattern.disjointDomainCover("Gap3Cover", [0, 1, 2, 3], 3, { minCoordGap: 3, tier: 4 }),
+            ],
+            setup: Zone.setup({
+              perSeat: 0,
+              boxes: [
+                Box.declGlobal(4, {
+                  sites: 5,
+                  ordered: true,
+                  visExist: "PublicAll",
+                  visIdentity: "PublicAll",
+                  rays: [[0, 1, 0], [1, 2, 0], [2, 3, 0], [3, 4, 0]],
+                }),
+              ],
+              initialActor: { FixedSeat: 0 },
+            }),
+            blocks: [
+              Block.keeperOp("p0", { op: { MoveBox: { from_box: Box.global(0), to_box: Box.global(4), from_site: "Top", to_site: { Exact: 0 }, ring_offset: null, max_items: Count.fixed(1), vis: "PublicAll", set_group_reg_from_last: null, set_pivot_to: null } }, nextBlock: "p2" }),
+              Block.keeperOp("p2", { op: { MoveBox: { from_box: Box.global(0), to_box: Box.global(4), from_site: "Top", to_site: { Exact: 2 }, ring_offset: null, max_items: Count.fixed(1), vis: "PublicAll", set_group_reg_from_last: null, set_pivot_to: null } }, nextBlock: "p4" }),
+              Block.keeperOp("p4", { op: { MoveBox: { from_box: Box.global(0), to_box: Box.global(4), from_site: "Bottom", to_site: { Exact: 4 }, ring_offset: null, max_items: Count.fixed(1), vis: "PublicAll", set_group_reg_from_last: null, set_pivot_to: null } }, nextBlock: "qg4" }),
+              Block.keeperOp("qg4", { op: { QuerySitePiece: { box_addr: Box.global(4), site: Op.const(4), out_group_var: Dest.global(1) } }, nextBlock: "ag" }),
+              Block.keeperOp("ag", { op: { AluCompute: { dst: Dest.global(2), op: "Sub", lhs: Op.const(1), rhs: Op.global(1) } }, nextBlock: "jmp" }),
+              Block.playerYield("jmp", {
+                schedule: { Single: Seat.fixed(0) },
+                domain: {
+                  BoardSite: {
+                    target_box: Box.global(4),
+                    site_filter: { ReachableAlongGraph: { box_decl_slot: 4, from_site_var: Op.const(0), max_steps: 4, follow_same_dir: true, exact_hurdles: 1, dest_occupancy: 1, exclude_occupant_group: Op.global(2) } },
+                    move_from_box: Box.global(4),
+                    move_from_site: { Exact: 0 },
+                    displace_to_box: Box.global(1),
+                    out_site_var: Dest.global(0),
+                    vis: "PublicAll",
+                  },
+                },
+                nextBlock: "fin",
+              }),
+              Block.keeperOp("fin", { op: { SetTerminal: {} }, nextBlock: "HALT" }),
+            ],
+          });
+        "#;
+        let rc_rule = compile_rule_source(ray_and_cover_ts, "ray_cover.ts").unwrap();
+        let mut counts = [0u8; MAX_TYPES];
+        counts[0] = 1; counts[2] = 1; counts[3] = 1; // coords 1, 4, 7 -> gap >= 3!
+        assert_eq!(best_partition_tier(&rc_rule, &counts, None, 0), Some(4));
+        counts[2] = 0; counts[1] = 1; // coords 1, 2, 7 -> gap 1 < 3 -> fails!
+        assert_eq!(best_partition_tier(&rc_rule, &counts, None, 0), None);
+
+        // Pillar 4b: Cannon hurdle jump along ray + enemy-only capture + particle-conserving displacement
+        let mut rc_st = new_episode(&rc_rule, 1);
+        legal_actions(&rc_rule, &rc_st, &mut acts);
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].param, 4, "must jump over single hurdle at site 2 to capture enemy group 1 at site 4");
+        let tot_before: u16 = rc_st.zone_totals.iter().sum();
+        step(&rc_rule, &mut rc_st, acts[0]).unwrap();
+        let tot_after: u16 = rc_st.zone_totals.iter().sum();
+        assert_eq!(tot_before, tot_after, "capture displacement must strictly conserve particles");
+        assert_eq!(rc_st.zone_totals[ZONE_PUBLIC as usize], 1);
+
+        // Pillar 5: BatchEnv clone_determinize + rollout_into
+        let arc_ddz = Arc::new(ddz);
+        let env = BatchEnv::new(arc_ddz, 2, 42, 512, 64, true);
+        let mut forked = env.clone_determinize(0, 8, 0, 999);
+        let mut rews = vec![0.0f32; 8 * MAX_SEATS];
+        let mut rsteps = vec![0u32; 8];
+        let mut wgrp = vec![0i8; 8];
+        forked.rollout_into(0, 777, &mut rews, &mut rsteps, &mut wgrp);
+        assert!(rsteps.iter().all(|&s| s > 0));
     }
 }

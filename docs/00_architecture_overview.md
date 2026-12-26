@@ -106,3 +106,11 @@ easycardai/
     ├── search/                   # 0~9s Anytime 贝叶斯信息集树搜索器 (Belief-Guided IS-MCTS)
     └── train/                    # R-NaD + NTP + Belief 异构联盟自博弈与实盘 JSONL 混合训练管线
 ```
+
+## `v1.1.0` KISS 正交 RISC 闭环升级
+
+1. **状态内生随机流（`VmState.rng_state`）**：`RedealEpisode`、`DrawBox`、`RollVar`、`ShuffleBox`、`PermutePartitions` 统一从 `VmState::fork_rng()`（SplitMix64）推进独立状态随机种子，彻底消除同深度状态碰撞。
+2. **零作弊信息集确定化（`fork_determinized_worlds`）**：采用 MRV + Kuhn 增广路精确二分图匹配满足跨座位推理排除约束，并同步重采样未公开 `partition_group` 身份与未公开 `RollVar` 寄存器。
+3. **单原语双边零和账本（`SettleBilateral`）与正交目标规则（`ItemTargetRule`）**：彻底删除 9 变体 `MatrixSettleSpec` 与特化目标枚举；全部 14 款游戏结算均由 `SeatRef::IterSeat` 向量化 `AluCompute` 计算有符号权重后交由 `SettleBilateral` 完成破产保护与防套利零和划转。
+4. **划分番数（`PartitionPatternSpec.tier` / `DisjointDomainCover`）与 2D 射线越子拓扑（`BoxDecl.rays` / `ReachableAlongGraph`）**：原生覆盖多番牌型、最小坐标间距不交集覆盖、多步定向射线滑动、隔 `k` 子跳吃与粒子守恒吃子置换（`displace_to_box`）。
+5. **IS-MCTS 零拷贝粒子桥接与 128 块 GPU 着色器**：导出 `unigame_batch_clone_determinize` 与 `unigame_batch_rollout`，并将 `shader_vm.wgsl` 扩容至 128 基本块（`256 × vec4<i32>`）与 8 层 `CallSub`/`RetSub` 调用栈。

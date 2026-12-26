@@ -120,3 +120,8 @@ CardDef := (type_id: u16, attr_suit: i16, base_power: i16, seq_coords: [i8; 2], 
 - **零复合宏块与零特化行为枚举**：彻底移除早期 10 种复合宏块及 `src/machine_targeted.rs`（`1,173` 行）、12 种 `CardBehaviorKind` 与 `ResponseFrame` 影子栈；卡牌扩展静态属性统一为 4 列整数 ROM 元组 `CardDef.attrs: [i16; 4]`，通过 `VarOperand::CardAttr` 与通用关系选择域 `YieldDomain::BoxItemTarget` 查询。
 - **仅保留 3 类纯数学集合求解 VPU**：子集偏序压制 `VpuSubsetCompare`、精确覆盖划分 `VpuPartitionTurn / VpuPartitionClaim`、同组跟牌约束过滤 `VpuGroupTrickPlay`。
 - **零拷贝 C-ABI 与 Python / PyTorch 批量张量桥接（`src/ffi.rs` + `python/unigame_vm.py`）**：编译产出 `libunigame_vm.so`（`cdylib`），`BatchEnv` 基于 `rayon` 多核并行直接向调用方连续内存写入 `|V| = 1024` 闭集 `uint16` 观测序列 `[B, max_seq_len]`、候选动作序列 `[B, max_actions, 16]`、合法掩码 `[B, max_actions]` 与零和终局收益 `[B, 10]`，支持 `torch.frombuffer` 零拷贝直读。
+
+## `v1.1.0` KISS 正交 RISC 净化与通用拓扑补齐
+
+- **移除全部伪装特化枚举**：物理删除 `MatrixSettleSpec`、`KeeperMicroOp::SettleMatrix`、`TargetScope::{EmptyPublicSiteFromAttr1, OtherActiveWithPublicSite}` 等非正交定义，基本块容量上限扩展至 `MAX_BLOCKS = 254`（`BLOCK_HALT = 255`），WGSL GPU 解释器上限扩展至 `128` 块并支持 `CallSub` / `RetSub`。
+- **新增正交 RISC 微指令与只读操作数**：引入 `SeatRef::IterSeat` 逐座位向量化求值、`KeeperMicroOp::{SettleBilateral, MarkSeatFinished, FlushStagingScore}`、`MoveBox.displace_to_box`、`QuerySitePiece.{out_group_var, out_score_var}`、`BoxDecl.rays`、`SiteFilter::ReachableAlongGraph`、`PartitionPatternSpec::DisjointDomainCover`（含 `tier`）及正交 `ItemTargetRule`。

@@ -4,6 +4,7 @@ import {
   Count,
   defineProgram,
   Flows,
+  Transfers,
   Money,
   Pattern,
   Zone,
@@ -144,13 +145,7 @@ export default defineProgram({
       scaleMinTier: 1,
       collectStagingScore: true,
       finishAllInGroup: true,
-      transfer: {
-        PartitionFinishOrder: {
-          both_top_stake: 120,
-          first_third_stake: 60,
-          first_last_stake: 0,
-        },
-      },
+      transfer: Transfers.groupFinishOrder(120, 60, 0),
     }),
   ],
 });

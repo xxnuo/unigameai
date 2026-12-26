@@ -15,6 +15,8 @@ use rayon::prelude::*;
 use crate::compiler::CompiledRule;
 use crate::ir::MAX_SEATS;
 use crate::machine::{legal_actions, new_episode, step};
+use crate::simd_ops::FastRng;
+use crate::snapshot::resample_hidden_for_observer;
 use crate::state::{VmAction, VmState};
 use crate::tokenizer::{
     encode_action_tokens, encode_decision_frame, encode_history_step, encode_static_prefix,
@@ -315,6 +317,116 @@ impl BatchEnv {
                 }
             });
     }
+
+    /// Forks `num_particles` parallel worlds from `src_slot` for IS-MCTS / belief search.
+    /// When `observer_seat >= 0`, resamples all hidden cards, hidden roles, and hidden registers
+    /// consistently with `observer_seat`'s information set; when `observer_seat < 0`, clones
+    /// exact state with independent per-particle `rng_state` streams.
+    pub fn clone_determinize(
+        &self,
+        src_slot: usize,
+        num_particles: usize,
+        observer_seat: i8,
+        base_seed: u64,
+    ) -> Self {
+        let p = num_particles.max(1);
+        let src = &self.slots[src_slot.min(self.slots.len() - 1)];
+        let rule = &self.rule;
+        let n_seats = rule.spec.num_seats;
+        let slots: Vec<EnvSlot> = (0..p)
+            .into_par_iter()
+            .map(|k| {
+                let p_seed = mix_seed(base_seed, k as u64, src.state.rng_state);
+                let st = if observer_seat >= 0 && (observer_seat as u8) < n_seats {
+                    { let mut prng = FastRng::from_seed(p_seed); resample_hidden_for_observer(rule, &src.state, observer_seat as u8, &mut prng) }
+                } else {
+                    let mut c = src.state.clone();
+                    c.rng_state = p_seed | 1;
+                    c
+                };
+                let mut legal_cache = Vec::with_capacity(64);
+                if !st.is_terminal() {
+                    legal_actions(rule, &st, &mut legal_cache);
+                }
+                EnvSlot {
+                    state: st,
+                    history: src.history.clone(),
+                    legal_cache,
+                    perm: src.perm.clone(),
+                    static_prefix: src.static_prefix.clone(),
+                    ep_counter: src.ep_counter,
+                }
+            })
+            .collect();
+        Self {
+            rule: Arc::clone(&self.rule),
+            slots,
+            base_seed: AtomicU64::new(base_seed),
+            max_seq_len: self.max_seq_len,
+            max_actions: self.max_actions,
+            permute_symmetry: self.permute_symmetry,
+        }
+    }
+
+    /// Runs parallel native C-speed random rollouts across all `B` slots up to `max_steps`
+    /// (`0` = `rule.spec.max_steps_guard`), writing `out_rewards [B * MAX_SEATS]`,
+    /// `out_steps [B]`, and `out_winning_group [B]` without Python round-trip overhead.
+    pub fn rollout_into(
+        &mut self,
+        max_steps: u32,
+        base_seed: u64,
+        out_rewards: &mut [f32],
+        out_steps: &mut [u32],
+        out_winning_group: &mut [i8],
+    ) {
+        let b = self.slots.len();
+        assert!(out_rewards.len() >= b * MAX_SEATS);
+        assert!(out_steps.len() >= b);
+        assert!(out_winning_group.len() >= b);
+
+        let rule = &self.rule;
+        let cap_steps = if max_steps == 0 {
+            rule.spec.max_steps_guard as u32
+        } else {
+            max_steps
+        };
+
+        self.slots
+            .par_iter_mut()
+            .enumerate()
+            .zip(out_rewards[..b * MAX_SEATS].par_chunks_mut(MAX_SEATS))
+            .zip(out_steps[..b].par_iter_mut())
+            .zip(out_winning_group[..b].par_iter_mut())
+            .for_each(|((((i, slot), rew_row), steps_out), wg_out)| {
+                let mut rng = FastRng::from_seed(mix_seed(base_seed, i as u64, slot.state.rng_state));
+                let mut taken = 0u32;
+                while !slot.state.is_terminal() && taken < cap_steps {
+                    slot.legal_cache.clear();
+                    legal_actions(rule, &slot.state, &mut slot.legal_cache);
+                    if slot.legal_cache.is_empty() {
+                        break;
+                    }
+                    let pick = rng.next_bounded(slot.legal_cache.len());
+                    let act = slot.legal_cache[pick];
+                    let _ = step(rule, &mut slot.state, act);
+                    taken += 1;
+                }
+                slot.legal_cache.clear();
+                if !slot.state.is_terminal() {
+                    legal_actions(rule, &slot.state, &mut slot.legal_cache);
+                }
+                rew_row.fill(0.0);
+                for (s, dst) in rew_row
+                    .iter_mut()
+                    .enumerate()
+                    .take(slot.state.num_seats as usize)
+                {
+                    *dst = slot.state.money.net_delta[s] as f32;
+                }
+                *steps_out = taken;
+                *wg_out = slot.state.winning_group;
+            });
+    }
 }
 
 #[inline]
@@ -500,6 +612,44 @@ pub unsafe extern "C" fn unigame_batch_step(
         auto_reset,
         slice::from_raw_parts_mut(out_rewards, b * MAX_SEATS),
         slice::from_raw_parts_mut(out_dones, b),
+        slice::from_raw_parts_mut(out_winning_group, b),
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unigame_batch_clone_determinize(
+    src_env_ptr: *const BatchEnv,
+    src_slot: usize,
+    num_particles: usize,
+    observer_seat: i8,
+    base_seed: u64,
+) -> *mut BatchEnv {
+    if src_env_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let forked = (*src_env_ptr).clone_determinize(src_slot, num_particles, observer_seat, base_seed);
+    Box::into_raw(Box::new(forked))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unigame_batch_rollout(
+    env_ptr: *mut BatchEnv,
+    max_steps: u32,
+    base_seed: u64,
+    out_rewards: *mut f32,
+    out_steps: *mut u32,
+    out_winning_group: *mut i8,
+) {
+    if env_ptr.is_null() || out_rewards.is_null() || out_steps.is_null() || out_winning_group.is_null() {
+        return;
+    }
+    let env = &mut *env_ptr;
+    let b = env.batch_size();
+    env.rollout_into(
+        max_steps,
+        base_seed,
+        slice::from_raw_parts_mut(out_rewards, b * MAX_SEATS),
+        slice::from_raw_parts_mut(out_steps, b),
         slice::from_raw_parts_mut(out_winning_group, b),
     );
 }

@@ -237,6 +237,7 @@ export interface BoxDecl {
   readonly vis_exist: BoxVisSpec;
   readonly vis_identity: BoxVisSpec;
   readonly edges: readonly (readonly [number, number])[];
+  readonly rays?: readonly (readonly [number, number, number])[];
 }
 
 export type BoxAddr =
@@ -252,6 +253,7 @@ export const Box = {
       readonly visExist?: BoxVisSpec;
       readonly visIdentity?: BoxVisSpec;
       readonly edges?: readonly (readonly [number, number])[];
+      readonly rays?: readonly (readonly [number, number, number])[];
     } = {}
   ): BoxDecl {
     assertInt("Box.declPerSeat", "slot", slot, 0, 2);
@@ -263,6 +265,7 @@ export const Box = {
       vis_exist: opts.visExist ?? "PublicAll",
       vis_identity: opts.visIdentity ?? "OwnerOnly",
       edges: opts.edges ? [...opts.edges] : [],
+      ...(opts.rays ? { rays: [...opts.rays] } : {}),
     };
   },
   declGlobal(
@@ -273,6 +276,7 @@ export const Box = {
       readonly visExist?: BoxVisSpec;
       readonly visIdentity?: BoxVisSpec;
       readonly edges?: readonly (readonly [number, number])[];
+      readonly rays?: readonly (readonly [number, number, number])[];
     } = {}
   ): BoxDecl {
     assertInt("Box.declGlobal", "slot", slot, 0, 9);
@@ -284,6 +288,7 @@ export const Box = {
       vis_exist: opts.visExist ?? "PublicAll",
       vis_identity: opts.visIdentity ?? "HiddenNone",
       edges: opts.edges ? [...opts.edges] : [],
+      ...(opts.rays ? { rays: [...opts.rays] } : {}),
     };
   },
   global(boxId: number): BoxAddr {
@@ -512,6 +517,7 @@ export type PartitionPatternSpec =
         readonly name: string;
         readonly chain_groups_mask: number;
         readonly allow_triplets: boolean;
+        readonly tier?: number;
       };
     }
   | {
@@ -519,12 +525,23 @@ export type PartitionPatternSpec =
         readonly name: string;
         readonly pair_count: number;
         readonly allow_quad_as_two: boolean;
+        readonly tier?: number;
       };
     }
   | {
       readonly CoverSetPlusOneDup: {
         readonly name: string;
         readonly required_ids: readonly number[];
+        readonly tier?: number;
+      };
+    }
+  | {
+      readonly DisjointDomainCover: {
+        readonly name: string;
+        readonly allowed_ids: readonly number[];
+        readonly total_count: number;
+        readonly min_coord_gap?: number;
+        readonly tier?: number;
       };
     };
 
@@ -651,36 +668,67 @@ export const Pattern = {
     };
   },
 
-  chainTuplePlusPair(name: string, chainGroupsMask: number, allowTriplets = true): PartitionPatternSpec {
+  chainTuplePlusPair(name: string, chainGroupsMask: number, allowTriplets = true, tier = 1): PartitionPatternSpec {
     assertInt("Pattern.chainTuplePlusPair", "chainGroupsMask", chainGroupsMask, 0, 0xffff);
+    assertInt("Pattern.chainTuplePlusPair", "tier", tier, 1, 255);
     return {
       ChainTuplePlusPair: {
         name,
         chain_groups_mask: chainGroupsMask,
         allow_triplets: allowTriplets,
+        tier,
       },
     };
   },
 
-  uniformPairs(name: string, pairCount: number, allowQuadAsTwo = true): PartitionPatternSpec {
+  uniformPairs(name: string, pairCount: number, allowQuadAsTwo = true, tier = 1): PartitionPatternSpec {
     assertInt("Pattern.uniformPairs", "pairCount", pairCount, 1, 16);
+    assertInt("Pattern.uniformPairs", "tier", tier, 1, 255);
     return {
       UniformPairs: {
         name,
         pair_count: pairCount,
         allow_quad_as_two: allowQuadAsTwo,
+        tier,
       },
     };
   },
 
-  coverSetPlusDup(name: string, requiredIds: readonly number[]): PartitionPatternSpec {
+  coverSetPlusDup(name: string, requiredIds: readonly number[], tier = 1): PartitionPatternSpec {
     if (requiredIds.length === 0) {
       throw new TypeError("Pattern.coverSetPlusDup: 'requiredIds' cannot be empty");
     }
+    assertInt("Pattern.coverSetPlusDup", "tier", tier, 1, 255);
     return {
       CoverSetPlusOneDup: {
         name,
         required_ids: [...requiredIds],
+        tier,
+      },
+    };
+  },
+
+  disjointDomainCover(
+    name: string,
+    allowedIds: readonly number[],
+    totalCount: number,
+    opts: { readonly minCoordGap?: number; readonly tier?: number } = {}
+  ): PartitionPatternSpec {
+    if (allowedIds.length === 0) {
+      throw new TypeError("Pattern.disjointDomainCover: 'allowedIds' cannot be empty");
+    }
+    assertInt("Pattern.disjointDomainCover", "totalCount", totalCount, 1, 32);
+    const gap = opts.minCoordGap ?? 0;
+    const tier = opts.tier ?? 1;
+    assertInt("Pattern.disjointDomainCover", "minCoordGap", gap, 0, 64);
+    assertInt("Pattern.disjointDomainCover", "tier", tier, 1, 255);
+    return {
+      DisjointDomainCover: {
+        name,
+        allowed_ids: [...allowedIds],
+        total_count: totalCount,
+        min_coord_gap: gap,
+        tier,
       },
     };
   },
@@ -694,6 +742,7 @@ export type SeatRef =
   | { readonly Fixed: number }
   | "CurrentActor"
   | "PivotSeat"
+  | "IterSeat"
   | { readonly PriorOrderIndex: number }
   | { readonly FromGlobalVar: number };
 
@@ -707,6 +756,9 @@ export const Seat = {
   },
   pivot(): SeatRef {
     return "PivotSeat";
+  },
+  iter(): SeatRef {
+    return "IterSeat";
   },
   priorOrder(relIdx: number): SeatRef {
     assertInt("Seat.priorOrder", "relIdx", relIdx, -10, 9);
@@ -773,7 +825,18 @@ export type VarOperand =
   | { readonly NextActiveSeat: SeatRef }
   | "ActiveSeatCount"
   | { readonly ActiveGroupCount: number }
-  | { readonly BoxHasAttrCol: { readonly box_addr: BoxAddr; readonly col: number; readonly val: number } };
+  | { readonly BoxHasAttrCol: { readonly box_addr: BoxAddr; readonly col: number; readonly val: number } }
+  | { readonly IsSeatFinished: SeatRef }
+  | { readonly IsPartitionReady: SeatRef }
+  | { readonly SeatMult: SeatRef }
+  | { readonly CapturedScore: SeatRef }
+  | "StagingScoreAcc"
+  | { readonly BoxScoreSum: BoxAddr }
+  | { readonly SeatAtFinishOrder: number }
+  | "InterruptSourceSeat"
+  | "TrickWinnerSeat"
+  | "TrickTupleSize"
+  | "TrickChainLen";
 
 export const Op = {
   const(v: number): VarOperand { return { Const: v }; },
@@ -805,6 +868,17 @@ export const Op = {
   activeSeatCount(): VarOperand { return "ActiveSeatCount"; },
   activeGroupCount(grp: number): VarOperand { return { ActiveGroupCount: grp }; },
   boxHasAttrCol(boxAddr: BoxAddr, col: number, val: number): VarOperand { return { BoxHasAttrCol: { box_addr: boxAddr, col, val } }; },
+  isSeatFinished(seat: SeatRef): VarOperand { return { IsSeatFinished: seat }; },
+  isPartitionReady(seat: SeatRef): VarOperand { return { IsPartitionReady: seat }; },
+  seatMult(seat: SeatRef): VarOperand { return { SeatMult: seat }; },
+  capturedScore(seat: SeatRef): VarOperand { return { CapturedScore: seat }; },
+  stagingScoreAcc(): VarOperand { return "StagingScoreAcc"; },
+  boxScoreSum(addr: BoxAddr): VarOperand { return { BoxScoreSum: addr }; },
+  seatAtFinishOrder(idx: number): VarOperand { return { SeatAtFinishOrder: idx }; },
+  interruptSourceSeat(): VarOperand { return "InterruptSourceSeat"; },
+  trickWinnerSeat(): VarOperand { return "TrickWinnerSeat"; },
+  trickTupleSize(): VarOperand { return "TrickTupleSize"; },
+  trickChainLen(): VarOperand { return "TrickChainLen"; },
 } as const;
 
 export type VarDest =
@@ -937,31 +1011,6 @@ export interface DiscreteOptionSpec {
   readonly min_var_gt?: VarOperand | null;
 }
 
-export type MatrixSettleSpec =
-  | { readonly PivotAsymmetricZeroSum: { readonly unit_stake: number } }
-  | {
-      readonly PartitionFinishOrder: {
-        readonly both_top_stake: number;
-        readonly first_third_stake: number;
-        readonly first_last_stake: number;
-      };
-    }
-  | { readonly CapturedScoreDiff: { readonly stake_per_point: number } }
-  | { readonly ReadyPartitions: { readonly stake: number } }
-  | { readonly PartitionWin: { readonly is_self: boolean; readonly stake: number } }
-  | { readonly InstantAllUnfinished: { readonly stake: number } }
-  | { readonly DirectInterruptEdge: { readonly stake: number } }
-  | {
-      readonly CapturedTrickScores: {
-        readonly aux0_mult_single?: number;
-        readonly aux0_mult_pair?: number;
-        readonly non_pivot_target_score: number;
-        readonly score_step?: number;
-        readonly unit_stake: number;
-      };
-    }
-  | { readonly WinningGroupZeroSum: { readonly winning_group: VarOperand; readonly unit_stake: number } };
-
 export type KeeperMicroOp =
   | { readonly SetGlobalVar: { readonly reg: number; readonly val: number; readonly add: boolean; readonly vis: BoxVisSpec } }
   | { readonly SetSeatVar: { readonly target: SeatTarget; readonly reg: number; readonly val: number; readonly add: boolean; readonly vis: BoxVisSpec } }
@@ -972,6 +1021,7 @@ export type KeeperMicroOp =
         readonly to_box: BoxAddr;
         readonly from_site?: SiteSel;
         readonly to_site?: SiteSel;
+        readonly displace_to_box?: BoxAddr | null;
         readonly ring_offset: number | null;
         readonly max_items: CountSource | null;
         readonly vis: BoxVisSpec;
@@ -983,7 +1033,16 @@ export type KeeperMicroOp =
   | { readonly ReduceSeats: { readonly dst: VarDest; readonly reg: number; readonly mode: ReduceMode; readonly filter_nonzero_reg?: number | null } }
   | { readonly TransferMoneyVar: { readonly from_seat?: SeatRef | null; readonly to_seat?: SeatRef | null; readonly amount: VarOperand } }
   | { readonly QueryBestPattern: { readonly box_a: BoxAddr; readonly box_b?: BoxAddr | null; readonly out_score_var: VarDest } }
-  | { readonly QuerySitePiece: { readonly box_addr: BoxAddr; readonly site: VarOperand; readonly out_type_var?: VarDest | null; readonly out_rank_var?: VarDest | null } }
+  | {
+      readonly QuerySitePiece: {
+        readonly box_addr: BoxAddr;
+        readonly site: VarOperand;
+        readonly out_type_var?: VarDest | null;
+        readonly out_rank_var?: VarDest | null;
+        readonly out_group_var?: VarDest | null;
+        readonly out_score_var?: VarDest | null;
+      };
+    }
   | { readonly SetCurrentSeat: { readonly seat: SeatRef; readonly step_offset?: number } }
   | { readonly SetTerminal: { readonly winning_group_var?: VarOperand | null } }
   | { readonly FindCardHolder: { readonly card_id: number; readonly out_var: VarDest } }
@@ -994,9 +1053,19 @@ export type KeeperMicroOp =
   | { readonly ApplySeatMultipliers: { readonly factor_seat_reg: number; readonly expose_flag_seat_reg?: number | null } }
   | { readonly ConfigCardMask: { readonly is_reveal_on_emit?: boolean; readonly card_ids: readonly number[] } }
   | { readonly ResetSubsetRound: { readonly set_actor_to_pivot?: boolean } }
-  | { readonly RouteAfterSubsetEmit: { readonly non_pivot_threshold_reg?: number | null; readonly opposite_priority_offset?: number | null; readonly collect_staging_score?: boolean } }
-  | { readonly AdvanceSubsetPass: { readonly collect_staging_score?: boolean; readonly opposite_priority_offset?: number | null } }
-  | { readonly SettleMatrix: { readonly rule: MatrixSettleSpec } }
+  | { readonly RouteAfterSubsetEmit: { readonly non_pivot_threshold_reg?: number | null; readonly ring_probe_offset?: number | null; readonly collect_staging_score?: boolean } }
+  | { readonly AdvanceSubsetPass: { readonly collect_staging_score?: boolean; readonly ring_probe_offset?: number | null } }
+  | {
+      readonly SettleBilateral: {
+        readonly weight_seat_reg: number;
+        readonly unit_stake: VarOperand;
+        readonly scale_by_global_mult?: boolean;
+        readonly pair_equal_sides?: boolean;
+        readonly award_pot_to_positive?: boolean;
+      };
+    }
+  | { readonly MarkSeatFinished: { readonly seat: SeatRef } }
+  | { readonly FlushStagingScore: { readonly to_seat: SeatRef } }
   | { readonly AdvanceNextUnfinished: { readonly from_interrupt_source?: boolean } }
   | { readonly PreparePartitionClaimInterrupt: { readonly chain_groups_mask: number; readonly chain_next_seat_only: boolean; readonly allow_triplet_claim: boolean; readonly allow_quad_claim: boolean } }
   | { readonly ResetTrickRound: { readonly set_leader_to_pivot?: boolean } }
@@ -1011,30 +1080,47 @@ export type YieldSchedule =
 export type SiteFilter =
   | "EmptyOnly"
   | "OccupiedOnly"
-  | { readonly AdjacentAlongEdges: { readonly box_decl_slot: number; readonly per_seat?: boolean; readonly from_site_var: VarOperand; readonly allow_occupied?: boolean } };
+  | { readonly AdjacentAlongEdges: { readonly box_decl_slot: number; readonly per_seat?: boolean; readonly from_site_var: VarOperand; readonly allow_occupied?: boolean } }
+  | {
+      readonly ReachableAlongGraph: {
+        readonly box_decl_slot: number;
+        readonly per_seat?: boolean;
+        readonly from_site_var: VarOperand;
+        readonly max_steps?: number;
+        readonly follow_same_dir?: boolean;
+        readonly exact_hurdles?: number;
+        readonly dest_occupancy?: number;
+        readonly exclude_occupant_group?: VarOperand | null;
+      };
+    };
 
-export type TargetScope =
-  | "SelfSeat"
-  | "OtherActive"
-  | "OtherActiveNonEmpty"
-  | { readonly OtherActiveWithPublicSite: { readonly site: number; readonly occupied: boolean; readonly require_subtarget_within_reg?: number | null } }
-  | { readonly EmptyPublicSiteFromAttr1: { readonly self_only?: boolean } };
+export type SiteSource =
+  | "Any"
+  | "Top"
+  | "Bottom"
+  | { readonly Const: number }
+  | { readonly CardAttrCol: number }
+  | { readonly GlobalVar: number };
 
-export type DistLimit =
-  | "Unbounded"
-  | { readonly MaxConst: number }
-  | { readonly MaxActorSeatVar: number };
+export type TargetSeatScope = "SelfSeat" | "OtherActive";
 
-export interface ItemTargetFilter {
-  readonly match_attr0: number;
-  readonly actor_reg_lt_reg?: readonly [number, number] | null;
-  readonly actor_reg_lt_const?: readonly [number, number] | null;
-  readonly bypass_nonzero_reg?: number | null;
-  readonly target_scope?: TargetScope;
-  readonly dist_limit?: DistLimit;
-  readonly dist_out_mod_reg?: number | null;
-  readonly dist_in_mod_reg?: number | null;
-  readonly install_to_target_public_site_attr1?: boolean;
+export type TargetBoxCond =
+  | "AnySeatBoxNonEmpty"
+  | { readonly SiteOccupancy: { readonly box_addr: BoxAddr; readonly site: SiteSource; readonly occupied: boolean } };
+
+export interface ItemTargetRule {
+  readonly card_attr_eq?: readonly [number, number] | null;
+  readonly actor_cond?: readonly [CmpOp, VarOperand, VarOperand] | null;
+  readonly actor_or_cond?: readonly [CmpOp, VarOperand, VarOperand] | null;
+  readonly scope?: TargetSeatScope;
+  readonly max_ring_dist?: VarOperand | null;
+  readonly dist_out_seat_reg?: number | null;
+  readonly dist_in_seat_reg?: number | null;
+  readonly target_cond?: TargetBoxCond | null;
+  readonly subtarget_within_seat_reg?: number | null;
+  readonly dest_box?: BoxAddr | null;
+  readonly dest_site?: SiteSource;
+  readonly displace_existing_to_default?: boolean;
 }
 
 export type YieldDomain =
@@ -1048,7 +1134,18 @@ export type YieldDomain =
         readonly out_tier_var?: VarDest | null;
       };
     }
-  | { readonly BoardSite: { readonly target_box: BoxAddr; readonly site_filter: SiteFilter; readonly move_from_box?: BoxAddr | null; readonly move_from_site?: SiteSel; readonly allow_pass?: boolean; readonly out_site_var: VarDest; readonly vis?: BoxVisSpec } }
+  | {
+      readonly BoardSite: {
+        readonly target_box: BoxAddr;
+        readonly site_filter: SiteFilter;
+        readonly move_from_box?: BoxAddr | null;
+        readonly move_from_site?: SiteSel;
+        readonly displace_to_box?: BoxAddr | null;
+        readonly allow_pass?: boolean;
+        readonly out_site_var: VarDest;
+        readonly vis?: BoxVisSpec;
+      };
+    }
   | { readonly VpuSubsetCompare: { readonly allow_pass?: boolean; readonly collect_staging_score?: boolean } }
   | { readonly VpuPartitionTurn: { readonly allow_quad_claim?: boolean } }
   | { readonly VpuPartitionClaim: { readonly chain_groups_mask: number; readonly chain_next_seat_only: boolean; readonly allow_triplet_claim: boolean; readonly allow_quad_claim: boolean } }
@@ -1060,7 +1157,7 @@ export type YieldDomain =
         readonly vis?: BoxVisSpec;
         readonly allow_pass?: boolean;
         readonly dynamic_attr_filter?: readonly [number, VarOperand] | null;
-        readonly filters?: readonly ItemTargetFilter[];
+        readonly rules?: readonly ItemTargetRule[];
         readonly out_card_var: VarDest;
         readonly out_target_var?: VarDest | null;
         readonly out_subtarget_var?: VarDest | null;

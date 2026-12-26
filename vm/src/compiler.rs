@@ -30,6 +30,8 @@ pub struct CompiledRule {
     pub group_coord_mask: Vec<[u128; 32]>,
     pub any_coord_mask: [u128; 32],
     pub dyn_attr_regs_mask: u16,
+    pub roll_seat_reg_bounds: [Option<(i32, i32)>; crate::state::MAX_SEAT_REGS],
+    pub roll_global_reg_bounds: [Option<(i32, i32)>; MAX_REGS],
     pub gpu_compatible: bool,
     pub canonical_ir_tokens: Vec<u16>,
     pub rule_probe: [f32; 16],
@@ -141,13 +143,13 @@ impl CompiledRule {
             }
         }
 
+        let mut roll_seat_reg_bounds: [Option<(i32, i32)>; crate::state::MAX_SEAT_REGS] = [None; crate::state::MAX_SEAT_REGS];
+        let mut roll_global_reg_bounds: [Option<(i32, i32)>; MAX_REGS] = [None; MAX_REGS];
         let mut has_cpu_only_block = false;
         let mut has_vpu_main_kernel = false;
         for blk in &spec.blocks {
             match &blk.kind {
-                BlockKind::CallSub { .. } | BlockKind::RetSub { .. } => {
-                    has_cpu_only_block = true;
-                }
+                BlockKind::CallSub { .. } | BlockKind::RetSub { .. } => {}
                 BlockKind::PlayerYield { schedule, domain, .. } => {
                     if matches!(schedule, YieldSchedule::PriorityInterrupt { .. })
                         && !matches!(domain, YieldDomain::VpuPartitionClaim { .. })
@@ -173,13 +175,14 @@ impl CompiledRule {
                     KeeperMicroOp::ConfigCardMask { card_ids, .. } if !card_ids.is_empty() => {
                         has_cpu_only_block = true;
                     }
-                    KeeperMicroOp::RouteAfterSubsetEmit { opposite_priority_offset: Some(_), .. }
-                    | KeeperMicroOp::AdvanceSubsetPass { opposite_priority_offset: Some(_), .. } => {
+                    KeeperMicroOp::RouteAfterSubsetEmit { ring_probe_offset: Some(_), .. }
+                    | KeeperMicroOp::AdvanceSubsetPass { ring_probe_offset: Some(_), .. } => {
                         has_cpu_only_block = true;
                     }
-                    KeeperMicroOp::MoveBox { from_site, to_site, .. }
+                    KeeperMicroOp::MoveBox { from_site, to_site, displace_to_box, .. }
                         if !matches!(from_site, SiteSel::Any | SiteSel::Top)
-                            || !matches!(to_site, SiteSel::Any | SiteSel::Top) =>
+                            || !matches!(to_site, SiteSel::Any | SiteSel::Top)
+                            || displace_to_box.is_some() =>
                     {
                         has_cpu_only_block = true;
                     }
@@ -193,6 +196,23 @@ impl CompiledRule {
                     _ => {}
                 },
                 BlockKind::RandomOp { op, .. } => {
+                    if let RandomMicroOp::RollVar { seat, reg, min_val, max_val, .. } = *op {
+                        let lo = min_val.min(max_val);
+                        let hi = min_val.max(max_val);
+                        if seat.is_some() {
+                            if (reg as usize) < crate::state::MAX_SEAT_REGS {
+                                roll_seat_reg_bounds[reg as usize] = Some(match roll_seat_reg_bounds[reg as usize] {
+                                    Some((a, b)) => (a.min(lo), b.max(hi)),
+                                    None => (lo, hi),
+                                });
+                            }
+                        } else if (reg as usize) < MAX_REGS {
+                            roll_global_reg_bounds[reg as usize] = Some(match roll_global_reg_bounds[reg as usize] {
+                                Some((a, b)) => (a.min(lo), b.max(hi)),
+                                None => (lo, hi),
+                            });
+                        }
+                    }
                     if matches!(
                         op,
                         RandomMicroOp::PermutePartitions { .. } | RandomMicroOp::DrawBox { .. }
@@ -209,7 +229,7 @@ impl CompiledRule {
             }
         }
         let gpu_compatible = spec.num_seats <= 4
-            && spec.blocks.len() <= 64
+            && spec.blocks.len() <= 128
             && has_vpu_main_kernel
             && !has_cpu_only_block;
 
@@ -230,6 +250,8 @@ impl CompiledRule {
             group_coord_mask,
             any_coord_mask,
             dyn_attr_regs_mask,
+            roll_seat_reg_bounds,
+            roll_global_reg_bounds,
             gpu_compatible,
             canonical_ir_tokens: Vec::new(),
             rule_probe,
@@ -357,15 +379,19 @@ impl CompiledRule {
         }
 
         for ppat in &spec.partition_patterns {
-            if let PartitionPatternSpec::CoverSetPlusOneDup { name, required_ids } = ppat {
-                for &cid in required_ids {
-                    if (cid as usize) >= k_types {
-                        return Err(format!(
-                            "Pass1 Error: PartitionPattern '{}' card id {} >= {}",
-                            name, cid, k_types
-                        ));
+            match ppat {
+                PartitionPatternSpec::CoverSetPlusOneDup { name, required_ids, .. }
+                | PartitionPatternSpec::DisjointDomainCover { name, allowed_ids: required_ids, .. } => {
+                    for &cid in required_ids {
+                        if (cid as usize) >= k_types {
+                            return Err(format!(
+                                "Pass1 Error: PartitionPattern '{}' card id {} >= {}",
+                                name, cid, k_types
+                            ));
+                        }
                     }
                 }
+                _ => {}
             }
         }
 

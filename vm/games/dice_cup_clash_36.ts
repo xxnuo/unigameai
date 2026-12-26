@@ -5,6 +5,7 @@ import {
   Count,
   defineProgram,
   Flows,
+  Transfers,
   Money,
   Pattern,
   Seat,
@@ -147,7 +148,7 @@ export default defineProgram({
       allowPass: true,
       scaleMinTier: 1,
       zeroEmitBonusScale: 2,
-      transfer: { PivotAsymmetricZeroSum: { unit_stake: 80 } },
+      transfer: Transfers.pivotAsymmetric(80),
     }),
   ],
 });

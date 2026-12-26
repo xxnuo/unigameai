@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-Copy C-ABI Batch Tensor Bridge for `unigame-vm v1.0.0` (`|V| = 1024`).
+"""Zero-Copy C-ABI Batch Tensor Bridge for `unigame-vm v1.1.0` (`|V| = 1024`).
 
 Directly shares contiguous `ctypes` / `NumPy` / `PyTorch` (`torch.frombuffer`) memory
 with `libunigame_vm` (`rayon` multi-core parallel rollouts & FOSG tokenization):
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import ctypes
-from ctypes import POINTER, c_bool, c_float, c_int8, c_size_t, c_uint8, c_uint16, c_uint64, c_void_p
+from ctypes import POINTER, c_bool, c_float, c_int8, c_size_t, c_uint8, c_uint16, c_uint32, c_uint64, c_void_p
 import os
 from pathlib import Path
 import sys
@@ -109,6 +109,19 @@ class UniGameLib:
         ]
         lib.unigame_batch_step.restype = None
 
+        lib.unigame_batch_clone_determinize.argtypes = [c_void_p, c_size_t, c_size_t, c_int8, c_uint64]
+        lib.unigame_batch_clone_determinize.restype = c_void_p
+
+        lib.unigame_batch_rollout.argtypes = [
+            c_void_p,
+            c_uint32,
+            c_uint64,
+            POINTER(c_float),
+            POINTER(c_uint32),
+            POINTER(c_int8),
+        ]
+        lib.unigame_batch_rollout.restype = None
+
         lib.unigame_batch_free.argtypes = [c_void_p]
         lib.unigame_batch_free.restype = None
         self.lib = lib
@@ -156,24 +169,29 @@ class VectorizedUniGameEnv:
         max_seq_len: int = 1024,
         max_actions: int = 128,
         permute_symmetry: bool = True,
+        _existing_ptr: Optional[c_void_p] = None,
     ) -> None:
         self.rule = rule
         self.bridge = rule.bridge
         self.batch_size = max(1, int(batch_size))
         self.max_seq_len = max(64, int(max_seq_len))
         self.max_actions = max(2, int(max_actions))
+        self.permute_symmetry = bool(permute_symmetry)
 
-        ptr = self.bridge.lib.unigame_batch_create(
-            rule._ptr,
-            self.batch_size,
-            int(seed) & 0xFFFF_FFFF_FFFF_FFFF,
-            self.max_seq_len,
-            self.max_actions,
-            bool(permute_symmetry),
-        )
-        if not ptr:
-            raise RuntimeError("unigame_batch_create returned null")
-        self._ptr = c_void_p(ptr)
+        if _existing_ptr is not None:
+            self._ptr = _existing_ptr
+        else:
+            ptr = self.bridge.lib.unigame_batch_create(
+                rule._ptr,
+                self.batch_size,
+                int(seed) & 0xFFFF_FFFF_FFFF_FFFF,
+                self.max_seq_len,
+                self.max_actions,
+                self.permute_symmetry,
+            )
+            if not ptr:
+                raise RuntimeError("unigame_batch_create returned null")
+            self._ptr = c_void_p(ptr)
 
         b, l, a = self.batch_size, self.max_seq_len, self.max_actions
         self.obs_tokens_buf = (c_uint16 * (b * l))()
@@ -185,6 +203,7 @@ class VectorizedUniGameEnv:
         self.action_indices_buf = (c_uint16 * b)()
         self.rewards_buf = (c_float * (b * MAX_SEATS))()
         self.dones_buf = (c_uint8 * b)()
+        self.rollout_steps_buf = (c_uint32 * b)()
         self.winning_group_buf = (c_int8 * b)()
 
     def reset(self, seed: int = 42) -> None:
@@ -211,6 +230,45 @@ class VectorizedUniGameEnv:
             bool(auto_reset),
             self.rewards_buf,
             self.dones_buf,
+            self.winning_group_buf,
+        )
+
+    def clone_determinize(
+        self,
+        src_slot: int = 0,
+        num_particles: int = 32,
+        *,
+        observer_seat: int = 0,
+        seed: int = 12345,
+    ) -> "VectorizedUniGameEnv":
+        """Forks `num_particles` IS-MCTS worlds consistent with `observer_seat` (`-1` = omniscient clone)."""
+        p = max(1, int(num_particles))
+        ptr = self.bridge.lib.unigame_batch_clone_determinize(
+            self._ptr,
+            int(src_slot),
+            p,
+            int(observer_seat),
+            int(seed) & 0xFFFF_FFFF_FFFF_FFFF,
+        )
+        if not ptr:
+            raise RuntimeError("unigame_batch_clone_determinize returned null")
+        return VectorizedUniGameEnv(
+            self.rule,
+            batch_size=p,
+            max_seq_len=self.max_seq_len,
+            max_actions=self.max_actions,
+            permute_symmetry=self.permute_symmetry,
+            _existing_ptr=c_void_p(ptr),
+        )
+
+    def rollout(self, *, max_steps: int = 0, seed: int = 98765) -> None:
+        """Runs parallel C-speed random rollouts across all `B` particles into `rewards_buf`."""
+        self.bridge.lib.unigame_batch_rollout(
+            self._ptr,
+            max(0, int(max_steps)),
+            int(seed) & 0xFFFF_FFFF_FFFF_FFFF,
+            self.rewards_buf,
+            self.rollout_steps_buf,
             self.winning_group_buf,
         )
 
@@ -259,7 +317,15 @@ def _run_self_test() -> None:
             for tok in env.action_tokens_buf:
                 assert 0 <= tok < VOCAB_SIZE
             env.step(auto_reset=True)
-    print(f"[PYTHON_ZERO_COPY_BRIDGE_OK] Verified all {len(games)} games against {bridge.path.name} (|V|={VOCAB_SIZE})")
+        env.encode()
+        obs_s = int(env.current_seat_buf[0])
+        particles = env.clone_determinize(0, 16, observer_seat=obs_s, seed=20261224)
+        particles.encode()
+        for k in range(particles.batch_size):
+            assert int(particles.current_seat_buf[k]) == obs_s
+            assert int(particles.num_legal_buf[k]) >= 1
+        particles.rollout(max_steps=0, seed=20261225)
+    print(f"[PYTHON_ZERO_COPY_BRIDGE_OK] Verified all {len(games)} games + IS-MCTS particle determinize/rollout against {bridge.path.name} (|V|={VOCAB_SIZE})")
 
 
 if __name__ == "__main__":

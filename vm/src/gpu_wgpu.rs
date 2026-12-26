@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::compiler::CompiledRule;
 use crate::ir::{
-    AluBinOp, BlockKind, BoxAddr, CmpOp, CountSource, GuardCond, KeeperMicroOp, MatrixSettleSpec,
-    PartitionMode, PlayerScheduleMode, RandomMicroOp, SeatRef, SeatTarget, SubsetPatternKind,
-    VarDest, VarOperand, YieldDomain, YieldSchedule, MAX_CARDS, MAX_TYPES,
+    AluBinOp, BlockKind, BoxAddr, CmpOp, CountSource, GuardCond, KeeperMicroOp, PartitionMode,
+    PlayerScheduleMode, RandomMicroOp, SeatRef, SeatTarget, SubsetPatternKind, VarDest, VarOperand,
+    YieldDomain, YieldSchedule, MAX_CARDS, MAX_TYPES,
 };
 use crate::state::ZONE_AUX0;
 
@@ -57,7 +57,7 @@ pub struct GpuRuleHeader {
     pub pad_cfg0: u32,
     pub pad_cfg1: u32,
 
-    pub cfg_ops: [[i32; 4]; 128],
+    pub cfg_ops: [[i32; 4]; 256],
 }
 
 #[repr(C)]
@@ -449,12 +449,37 @@ fn build_gpu_rule_buffers(
     let mut termination_mode = 0u32;
     let mut non_pivot_thresh_reg = -1i32;
     let mut base_stake = 10i32;
+    let mut terminal_stake_max = 0i32;
     let mut quad_instant_stake = 0i32;
     let mut max_completions = 1u32;
     let mut trig_zero_emits = false;
     let mut trig_single_emit = false;
 
-    for blk in &rule.spec.blocks {
+    let block_reaches_terminal = |start_pc: usize| -> bool {
+        let mut cur = start_pc;
+        for _ in 0..8 {
+            if cur >= rule.spec.blocks.len() {
+                return true;
+            }
+            if matches!(
+                rule.spec.blocks[cur].kind,
+                BlockKind::KeeperOp {
+                    op: KeeperMicroOp::SetTerminal { .. },
+                    ..
+                }
+            ) {
+                return true;
+            }
+            let nxt = rule.block_edges[cur].0 as usize;
+            if nxt == cur {
+                break;
+            }
+            cur = nxt;
+        }
+        false
+    };
+
+    for (pc, blk) in rule.spec.blocks.iter().enumerate() {
         match &blk.kind {
             BlockKind::PlayerYield { domain, .. } => match domain {
                 YieldDomain::VpuSubsetCompare { allow_pass: ap, .. } => {
@@ -500,34 +525,24 @@ fn build_gpu_rule_buffers(
                 } => {
                     non_pivot_thresh_reg = (*r).min(15) as i32;
                 }
-                KeeperMicroOp::SettleMatrix { rule: mrule } => match *mrule {
-                    MatrixSettleSpec::PivotAsymmetricZeroSum { unit_stake } => {
-                        base_stake = unit_stake as i32;
-                    }
-                    MatrixSettleSpec::PartitionFinishOrder { both_top_stake, .. } => {
-                        base_stake = both_top_stake as i32;
-                    }
-                    MatrixSettleSpec::CapturedScoreDiff { stake_per_point } => {
-                        base_stake = stake_per_point as i32;
-                    }
-                    MatrixSettleSpec::PartitionWin {
-                        is_self: true,
-                        stake,
-                    } => {
-                        base_stake = stake as i32;
-                    }
-                    MatrixSettleSpec::InstantAllUnfinished { stake }
-                    | MatrixSettleSpec::DirectInterruptEdge { stake } => {
-                        if stake > 0 {
-                            quad_instant_stake = stake as i32;
+                KeeperMicroOp::SettleBilateral { unit_stake, .. } => {
+                    if let VarOperand::Const(v) = *unit_stake {
+                        if v > 0 {
+                            if block_reaches_terminal(pc) {
+                                terminal_stake_max = terminal_stake_max.max(v);
+                            } else {
+                                quad_instant_stake = quad_instant_stake.max(v);
+                            }
                         }
                     }
-                    _ => {}
-                },
+                }
                 _ => {}
             },
             _ => {}
         }
+    }
+    if terminal_stake_max > 0 {
+        base_stake = terminal_stake_max;
     }
 
     let m = &rule.spec.money;
@@ -573,7 +588,7 @@ fn build_gpu_rule_buffers(
         batch_episodes,
         base_seed_lo: (base_seed & 0xFFFF_FFFF) as u32,
         base_seed_hi: (base_seed >> 32) as u32,
-        num_cfg_blocks: rule.spec.blocks.len().min(64) as u32,
+        num_cfg_blocks: rule.spec.blocks.len().min(128) as u32,
         prior_order_len: rule.spec.setup.prior_order.len() as u32,
         pad_cfg0: 0,
         pad_cfg1: 0,
@@ -589,6 +604,7 @@ fn enc_sr_gpu(rule: &CompiledRule, sr: SeatRef) -> i32 {
         SeatRef::Fixed(s) => (s as i32).clamp(0, n - 1),
         SeatRef::CurrentActor => 10,
         SeatRef::PivotSeat => 11,
+        SeatRef::IterSeat => 12,
         SeatRef::PriorOrderIndex(rel) => {
             let po = &rule.spec.setup.prior_order;
             if po.is_empty() {
@@ -659,19 +675,17 @@ fn enc_yield_dest_gpu(dst: Option<VarDest>) -> i32 {
 fn enc_alu_dest_gpu(rule: &CompiledRule, dst: VarDest) -> i32 {
     match dst {
         VarDest::GlobalVar(r) => r.min(15) as i32,
-        VarDest::SeatVar { target, reg } => {
-            let sr_c = match target {
-                SeatTarget::OneSeat(sr) => enc_sr_gpu(rule, sr),
-                _ => 10,
-            };
-            100 + sr_c * 16 + (reg.min(7) as i32)
-        }
+        VarDest::SeatVar { target, reg } => match target {
+            SeatTarget::OneSeat(sr) => 100 + enc_sr_gpu(rule, sr) * 16 + (reg.min(7) as i32),
+            SeatTarget::AllSeats => 1000 + (reg.min(7) as i32),
+            SeatTarget::OtherThan(sr) => 1100 + enc_sr_gpu(rule, sr) * 16 + (reg.min(7) as i32),
+        },
     }
 }
 
-fn encode_gpu_cfg_ops(rule: &CompiledRule) -> [[i32; 4]; 128] {
-    let mut ops = [[0i32; 4]; 128];
-    let n_blks = rule.spec.blocks.len().min(64);
+fn encode_gpu_cfg_ops(rule: &CompiledRule) -> [[i32; 4]; 256] {
+    let mut ops = [[0i32; 4]; 256];
+    let n_blks = rule.spec.blocks.len().min(128);
     for pc in 0..n_blks {
         let (e0, e1) = (rule.block_edges[pc].0 as i32, rule.block_edges[pc].1 as i32);
         let (w0, w1) = match &rule.spec.blocks[pc].kind {
@@ -754,7 +768,9 @@ fn encode_gpu_cfg_ops(rule: &CompiledRule) -> [[i32; 4]; 128] {
                 ),
                 KeeperMicroOp::SetVisVar { .. }
                 | KeeperMicroOp::ExposeBox { .. }
-                | KeeperMicroOp::ConfigCardMask { .. } => ([5, 4, 0, e0], [0, 0, 0, 0]),
+                | KeeperMicroOp::ConfigCardMask { .. }
+                | KeeperMicroOp::MarkSeatFinished { .. }
+                | KeeperMicroOp::FlushStagingScore { .. } => ([5, 4, 0, e0], [0, 0, 0, 0]),
                 KeeperMicroOp::AluCompute {
                     dst,
                     op: bin,
@@ -991,7 +1007,11 @@ fn encode_gpu_cfg_ops(rule: &CompiledRule) -> [[i32; 4]; 128] {
                 }
                 _ => ([0, 0, 255, 255], [0, 0, 0, 0]),
             },
-            _ => ([0, 0, 255, 255], [0, 0, 0, 0]),
+            BlockKind::CallSub { restore_actor, .. } => (
+                [10, i32::from(*restore_actor), e0, e1],
+                [0, 0, 0, 0],
+            ),
+            BlockKind::RetSub { .. } => ([11, 0, e0, 255], [0, 0, 0, 0]),
         };
         ops[pc * 2] = w0;
         ops[pc * 2 + 1] = w1;

@@ -790,15 +790,15 @@ pub fn parse_played_cards(
     matches
 }
 
-/// Checks whether `hand_counts` (+ optional `extra_card`) satisfies ANY `PartitionPatternSpec` under `wild_mask`.
-pub fn matches_any_partition(
+/// Returns the maximum matched `tier` across all `PartitionPatternSpec`s satisfied by `hand_counts` (+ optional `extra_card`) under `wild_mask`.
+pub fn best_partition_tier(
     rule: &CompiledRule,
     hand_counts: &[u8; MAX_TYPES],
     extra_card: Option<u8>,
     wild_mask: u128,
-) -> bool {
+) -> Option<u8> {
     if rule.spec.partition_patterns.is_empty() {
-        return false;
+        return None;
     }
 
     let mut counts = *hand_counts;
@@ -825,11 +825,18 @@ pub fn matches_any_partition(
         }
     }
 
+    let mut best_tier: Option<u8> = None;
+    let mut record_tier = |t: u8| {
+        let t_clamped = t.max(1);
+        best_tier = Some(best_tier.map_or(t_clamped, |prev| prev.max(t_clamped)));
+    };
+
     for pw in &rule.spec.partition_patterns {
         match pw {
             PartitionPatternSpec::UniformPairs {
                 pair_count,
                 allow_quad_as_two,
+                tier,
                 ..
             } => {
                 if total_cards != (*pair_count as u16) * 2 {
@@ -845,11 +852,13 @@ pub fn matches_any_partition(
                     odd_deficit += c & 1;
                 }
                 if valid && odd_deficit <= wild_budget {
-                    return true;
+                    record_tier(*tier);
                 }
             }
 
-            PartitionPatternSpec::CoverSetPlusOneDup { required_ids, .. } => {
+            PartitionPatternSpec::CoverSetPlusOneDup {
+                required_ids, tier, ..
+            } => {
                 let req_total = (required_ids.len() + 1) as u16;
                 if total_cards != req_total {
                     continue;
@@ -887,18 +896,114 @@ pub fn matches_any_partition(
                 }
                 let needed_wild = missing + if has_dup { 0 } else { 1 };
                 if needed_wild <= wild_budget {
-                    return true;
+                    record_tier(*tier);
+                }
+            }
+
+            PartitionPatternSpec::DisjointDomainCover {
+                allowed_ids,
+                total_count,
+                min_coord_gap,
+                tier,
+                ..
+            } => {
+                if total_cards != (*total_count as u16) {
+                    continue;
+                }
+                let mut allow_mask = 0u128;
+                for &aid in allowed_ids {
+                    allow_mask |= 1u128 << aid;
+                }
+                let mut valid = true;
+                let mut present_ids = [0usize; MAX_TYPES];
+                let mut p_len = 0usize;
+                for (tid, &c) in nonwild[..rule.num_types].iter().enumerate() {
+                    if c == 0 {
+                        continue;
+                    }
+                    if c > 1 || (allow_mask & (1u128 << tid)) == 0 {
+                        valid = false;
+                        break;
+                    }
+                    present_ids[p_len] = tid;
+                    p_len += 1;
+                }
+                if !valid {
+                    continue;
+                }
+                let gap = *min_coord_gap as i16;
+                if gap > 1 {
+                    'gap_chk: for a in 0..p_len {
+                        let ca = &rule.spec.cards[present_ids[a]];
+                        if ca.group < 0 || ca.coords[0] < 0 {
+                            continue;
+                        }
+                        for &pb in &present_ids[(a + 1)..p_len] {
+                            let cb = &rule.spec.cards[pb];
+                            if cb.group == ca.group && cb.coords[0] >= 0 {
+                                let diff = (ca.coords[0] as i16 - cb.coords[0] as i16).abs();
+                                if diff < gap {
+                                    valid = false;
+                                    break 'gap_chk;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                // Check enough remaining mutually-compatible slots exist in `allowed_ids` for `wild_budget`
+                let mut slots_avail = 0u8;
+                let mut chosen = [0usize; MAX_TYPES];
+                chosen[..p_len].copy_from_slice(&present_ids[..p_len]);
+                let mut c_len = p_len;
+                for &aid in allowed_ids {
+                    if slots_avail >= wild_budget {
+                        break;
+                    }
+                    let u = aid as usize;
+                    if u >= rule.num_types || nonwild[u] > 0 {
+                        continue;
+                    }
+                    let cand = &rule.spec.cards[u];
+                    let mut compat = true;
+                    for &prev in &chosen[..c_len] {
+                        if prev == u {
+                            compat = false;
+                            break;
+                        }
+                        if gap > 1 && cand.group >= 0 && cand.coords[0] >= 0 {
+                            let cp = &rule.spec.cards[prev];
+                            if cp.group == cand.group && cp.coords[0] >= 0 {
+                                if (cand.coords[0] as i16 - cp.coords[0] as i16).abs() < gap {
+                                    compat = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if compat {
+                        chosen[c_len] = u;
+                        c_len += 1;
+                        slots_avail += 1;
+                    }
+                }
+                if slots_avail >= wild_budget {
+                    record_tier(*tier);
                 }
             }
 
             PartitionPatternSpec::ChainTuplePlusPair {
                 chain_groups_mask,
                 allow_triplets,
+                tier,
                 ..
             } => {
                 if total_cards < 2 || (total_cards - 2) % 3 != 0 {
                     continue;
                 }
+                let mut matched = false;
                 for tid in 0..rule.num_types {
                     if nonwild[tid] >= 2 {
                         let mut rem = nonwild;
@@ -911,7 +1016,8 @@ pub fn matches_any_partition(
                             *chain_groups_mask,
                             *allow_triplets,
                         ) {
-                            return true;
+                            matched = true;
+                            break;
                         }
                     } else if nonwild[tid] == 1 && wild_budget >= 1 {
                         let mut rem = nonwild;
@@ -924,11 +1030,12 @@ pub fn matches_any_partition(
                             *chain_groups_mask,
                             *allow_triplets,
                         ) {
-                            return true;
+                            matched = true;
+                            break;
                         }
                     }
                 }
-                if wild_budget >= 2 {
+                if !matched && wild_budget >= 2 {
                     let mut rem = nonwild;
                     if can_partition_tuples(
                         rule,
@@ -938,14 +1045,28 @@ pub fn matches_any_partition(
                         *chain_groups_mask,
                         *allow_triplets,
                     ) {
-                        return true;
+                        matched = true;
                     }
+                }
+                if matched {
+                    record_tier(*tier);
                 }
             }
         }
     }
 
-    false
+    best_tier
+}
+
+/// Checks whether `hand_counts` (+ optional `extra_card`) satisfies ANY `PartitionPatternSpec` under `wild_mask`.
+#[inline]
+pub fn matches_any_partition(
+    rule: &CompiledRule,
+    hand_counts: &[u8; MAX_TYPES],
+    extra_card: Option<u8>,
+    wild_mask: u128,
+) -> bool {
+    best_partition_tier(rule, hand_counts, extra_card, wild_mask).is_some()
 }
 
 /// Checks whether a waiting multiset `hand_counts` is 1 card away from satisfying ANY `PartitionPatternSpec`.

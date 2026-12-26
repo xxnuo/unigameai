@@ -4,9 +4,9 @@ use crate::compiler::CompiledRule;
 use crate::ir::*;
 use crate::machine::{
     deal_and_reset_zones_public, enter_block_public, move_cards_by_type_public,
-    move_inst_direct_public, refresh_dynamic_attrs, resolve_seat_ref_public,
+    move_inst_direct_public, refresh_dynamic_attrs, resolve_seat_ref_iter_public,
+    resolve_seat_ref_public,
 };
-use crate::machine_trick::state_rng;
 use crate::state::*;
 
 #[inline]
@@ -43,8 +43,10 @@ pub fn resolve_box_addr(
         BoxAddr::Global(gid) => (zone_global_box(gid), None),
         BoxAddr::SeatSlot { slot, seat } => {
             let s = match (seat, actor_override) {
-                (SeatRef::CurrentActor, Some(ov)) => ov.min(st.num_seats.saturating_sub(1)),
-                _ => resolve_seat_ref_public(rule, st, seat),
+                (SeatRef::CurrentActor | SeatRef::IterSeat, Some(ov)) => {
+                    ov.min(st.num_seats.saturating_sub(1))
+                }
+                _ => resolve_seat_ref_iter_public(rule, st, seat, actor_override),
             };
             (zone_seat_box(slot, s), Some(s))
         }
@@ -234,6 +236,7 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
             to_box,
             from_site,
             to_site,
+            displace_to_box,
             ring_offset,
             max_items,
             vis,
@@ -285,6 +288,20 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
                         break;
                     };
                     let dst_site = crate::machine_isa::compute_dst_site_id(st, dst_z, to_site);
+                    if let Some(dbox) = displace_to_box {
+                        let (disp_z, disp_o) = resolve_box_addr(rule, st, dbox, Some(actor));
+                        let disp_kmask = resolve_vis_mask(st, vis, dst_owner, disp_o);
+                        for o_idx in 0..(st.num_cards as usize) {
+                            if o_idx != idx
+                                && st.instances[o_idx].zone_id == dst_z
+                                && st.instances[o_idx].site_id == dst_site
+                            {
+                                let disp_site = crate::machine_isa::compute_dst_site_id(st, disp_z, SiteSel::Any);
+                                move_inst_direct_public(st, o_idx, disp_z, disp_kmask);
+                                st.instances[o_idx].site_id = disp_site;
+                            }
+                        }
+                    }
                     last_tid = Some(st.instances[idx].type_id);
                     if src_z == ZONE_SOURCE && idx == (st.source_cursor as usize) {
                         st.source_cursor = st.source_cursor.saturating_add(1);
@@ -317,20 +334,16 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
 }
 
 pub fn exec_random_op(rule: &CompiledRule, st: &mut VmState, op: &RandomMicroOp) {
-    let mut rng = state_rng(st, 0x24A1_D04E_5EE7_7711);
+    let mut rng = st.fork_rng();
     match op {
         RandomMicroOp::RedealEpisode => {
             st.redeal_count = st.redeal_count.saturating_add(1);
-            let mut rrng = crate::simd_ops::FastRng::from_seed(
-                (st.step_count as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    ^ ((st.redeal_count as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
-            );
             for &(reg, val) in &rule.spec.setup.init_regs {
                 if (reg as usize) < MAX_REGS {
                     st.regs[reg as usize] = val;
                 }
             }
-            deal_and_reset_zones_public(rule, st, &mut rrng);
+            deal_and_reset_zones_public(rule, st, &mut rng);
         }
         RandomMicroOp::PermutePartitions {
             role_groups,
@@ -488,6 +501,7 @@ pub fn exec_random_op(rule: &CompiledRule, st: &mut VmState, op: &RandomMicroOp)
             }
         }
     }
+    st.rng_state ^= rng.next_u64();
 }
 pub fn enter_player_select(
     rule: &CompiledRule,

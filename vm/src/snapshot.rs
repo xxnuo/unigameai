@@ -284,15 +284,58 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
     st.block_pc = snap.block_pc.min((rule.spec.blocks.len() - 1) as u8);
     st.pending_mode = PendingMode::Sequential;
     st.current_seat = snap.current_seat.min(n - 1);
+    st.rng_state = dummy_rng.next_u64() ^ 0xD1B5_4A32_D192_ED03;
     if let Some(lp) = snap.active_subset {
         st.mem_slots[MEM_ACTIVE_SUBSET] = lp;
     }
     Ok(st)
 }
 
-pub fn resample_hidden_for_observer(_rule: &CompiledRule, st: &VmState, observer_seat: u8, rng: &mut FastRng) -> VmState {
+fn try_augment_slot(
+    feas_masks: &[u128],
+    types: &mut [u8],
+    cur_slot: usize,
+    filled_len: usize,
+    total_len: usize,
+    visited: &mut [bool; MAX_CARDS],
+) -> bool {
+    let my_feas = feas_masks[cur_slot];
+    for rem_pos in filled_len..total_len {
+        if (my_feas & (1u128 << types[rem_pos])) != 0 {
+            types.swap(cur_slot, rem_pos);
+            return true;
+        }
+    }
+    for prev_slot in 0..filled_len {
+        if prev_slot == cur_slot || visited[prev_slot] {
+            continue;
+        }
+        if (my_feas & (1u128 << types[prev_slot])) != 0 {
+            visited[prev_slot] = true;
+            if try_augment_slot(feas_masks, types, prev_slot, filled_len, total_len, visited) {
+                types.swap(cur_slot, prev_slot);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Zero-cheat FOSG / Belief-SG determinization:
+/// 1. Resamples all unobserved `CardInst`s with exact bipartite matching (MRV + Kuhn augmenting paths).
+/// 2. Permutes unobserved `partition_group[s]` (conserving secret role counts).
+/// 3. Re-rolls / permutes unobserved `seat_regs` and `regs`.
+/// 4. Forks an independent `rng_state` for future `RandomOp` Nature transitions.
+pub fn resample_hidden_for_observer(
+    rule: &CompiledRule,
+    st: &VmState,
+    observer_seat: u8,
+    rng: &mut FastRng,
+) -> VmState {
     let mut cloned = *st;
     let obs_bit = 1u16 << observer_seat;
+
+    // 1. Hidden Card Instances (`known_mask & obs_bit == 0`)
     let mut unknown_indices = [0u16; MAX_CARDS];
     let mut unknown_types = [0u8; MAX_CARDS];
     let mut u_len = 0usize;
@@ -310,25 +353,135 @@ pub fn resample_hidden_for_observer(_rule: &CompiledRule, st: &VmState, observer
     for i in (1..u_len).rev() {
         unknown_types.swap(i, rng.next_bounded(i + 1));
     }
-    unknown_indices[..u_len].sort_unstable_by_key(|&idx| cloned.instances[idx as usize].public_feasible.count_ones());
+    unknown_indices[..u_len]
+        .sort_unstable_by_key(|&idx| cloned.instances[idx as usize].public_feasible.count_ones());
+
+    let mut feas_masks = [0u128; MAX_CARDS];
+    for i in 0..u_len {
+        feas_masks[i] = cloned.instances[unknown_indices[i] as usize].public_feasible;
+    }
 
     for slot_pos in 0..u_len {
-        let inst_idx = unknown_indices[slot_pos] as usize;
-        let feas = cloned.instances[inst_idx].public_feasible;
-        let mut chosen_pos = slot_pos;
+        let feas = feas_masks[slot_pos];
+        let mut found = None;
         for cand_pos in slot_pos..u_len {
             if (feas & (1u128 << unknown_types[cand_pos])) != 0 {
-                chosen_pos = cand_pos;
+                found = Some(cand_pos);
                 break;
             }
         }
-        unknown_types.swap(slot_pos, chosen_pos);
+        if let Some(cp) = found {
+            unknown_types.swap(slot_pos, cp);
+        } else {
+            let mut visited = [false; MAX_CARDS];
+            visited[slot_pos] = true;
+            let _ = try_augment_slot(
+                &feas_masks[..u_len],
+                &mut unknown_types[..u_len],
+                slot_pos,
+                slot_pos,
+                u_len,
+                &mut visited,
+            );
+        }
+    }
+    for slot_pos in 0..u_len {
+        let inst_idx = unknown_indices[slot_pos] as usize;
         let tid = unknown_types[slot_pos];
         cloned.instances[inst_idx].type_id = tid;
         let z = cloned.instances[inst_idx].zone_id;
         add_histogram(&mut cloned, z, tid, 1);
     }
+
+    // 2. Hidden Seat Partitions / Secret Roles (`partition_known_mask[s] & obs_bit == 0`)
+    let n_seats = cloned.num_seats as usize;
+    let mut hid_p_seats = [0usize; MAX_SEATS];
+    let mut hp_len = 0usize;
+    for s in 0..n_seats {
+        if (cloned.partition_known_mask[s] & obs_bit) == 0 {
+            hid_p_seats[hp_len] = s;
+            hp_len += 1;
+        }
+    }
+    for i in (1..hp_len).rev() {
+        let j = rng.next_bounded(i + 1);
+        cloned.partition_group.swap(hid_p_seats[i], hid_p_seats[j]);
+    }
+
+    // 3. Hidden Per-Seat & Global Variables (`seat_reg_vis` / `reg_vis`)
+    for r in 0..MAX_SEAT_REGS {
+        let mut hid_s = [0usize; MAX_SEATS];
+        let mut hs_len = 0usize;
+        for s in 0..n_seats {
+            if (cloned.seat_reg_vis[s][r] & obs_bit) == 0 {
+                hid_s[hs_len] = s;
+                hs_len += 1;
+            }
+        }
+        if hs_len == 0 {
+            continue;
+        }
+        if let Some((lo, hi)) = rule.roll_seat_reg_bounds[r] {
+            let span = ((hi as i64 - lo as i64) + 1).max(1) as usize;
+            for &s in &hid_s[..hs_len] {
+                cloned.seat_regs[s][r] = lo + (rng.next_bounded(span) as i32);
+            }
+        } else {
+            for i in (1..hs_len).rev() {
+                let j = rng.next_bounded(i + 1);
+                let (sa, sb) = (hid_s[i], hid_s[j]);
+                let tmp = cloned.seat_regs[sa][r];
+                cloned.seat_regs[sa][r] = cloned.seat_regs[sb][r];
+                cloned.seat_regs[sb][r] = tmp;
+            }
+        }
+    }
+
+    let mut need_refresh_dyn = false;
+    for r in 0..MAX_REGS {
+        if (cloned.reg_vis[r] & obs_bit) == 0 {
+            if let Some((lo, hi)) = rule.roll_global_reg_bounds[r] {
+                let span = ((hi as i64 - lo as i64) + 1).max(1) as usize;
+                cloned.regs[r] = lo + (rng.next_bounded(span) as i32);
+                if (rule.dyn_attr_regs_mask & (1u16 << r)) != 0 {
+                    need_refresh_dyn = true;
+                }
+            }
+        }
+    }
+    if need_refresh_dyn {
+        crate::machine::refresh_dynamic_attrs(rule, &mut cloned);
+    }
+
+    // 4. Independent Future Nature PRNG Stream
+    cloned.rng_state = rng.next_u64() ^ 0x9E37_79B9_7F4A_7C15;
     cloned
+}
+
+/// Forks `num_worlds` particle states from `root` for Anytime IS-MCTS / Belief-SG search.
+/// When `observer_seat` is `Some(s)`, each particle undergoes full zero-cheat FOSG determinization;
+/// when `None`, clones the exact state with independent future Nature `rng_state` streams.
+pub fn fork_determinized_worlds(
+    rule: &CompiledRule,
+    root: &VmState,
+    observer_seat: Option<u8>,
+    num_worlds: usize,
+    seed: u64,
+) -> Vec<VmState> {
+    let mut rng = FastRng::from_seed(seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+    let obs_clamped = observer_seat.filter(|&s| s < root.num_seats);
+    let mut out = Vec::with_capacity(num_worlds);
+    for k in 0..num_worlds {
+        let mut st_k = match obs_clamped {
+            Some(s) => resample_hidden_for_observer(rule, root, s, &mut rng),
+            None => *root,
+        };
+        st_k.rng_state ^= rng
+            .next_u64()
+            .wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        out.push(st_k);
+    }
+    out
 }
 
 pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8>) -> PlayerObservation {

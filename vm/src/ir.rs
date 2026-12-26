@@ -17,7 +17,7 @@ pub const MAX_ZONES: usize = 40;
 pub const MAX_SEATS: usize = 10;
 pub const MAX_MEM_SLOTS: usize = 8;
 pub const MAX_REGS: usize = 16;
-pub const MAX_BLOCKS: usize = 240;
+pub const MAX_BLOCKS: usize = 254;
 
 fn default_max_steps() -> u16 {
     600
@@ -189,6 +189,9 @@ pub struct BoxDecl {
     pub vis_identity: BoxVisSpec,
     #[serde(default)]
     pub edges: Vec<(u16, u16)>,
+    /// Optional directed edge-colored graph rays `(from_site, to_site, dir_tag)` for multi-step ray/hurdle traversal.
+    #[serde(default)]
+    pub rays: Vec<(u16, u16, u8)>,
 }
 
 /// Addressable container (`Box`) reference — either a global box (`0..10`) or a per-seat box slot (`0..=2`).
@@ -264,7 +267,7 @@ pub enum AttachmentSpec {
     TwoPairsTotal,
 }
 
-/// Citizen 4a (`SubsetPattern`): Algebraic multiset subset extractor.
+/// Citizen 4a (`SubsetPattern`): Algebraic multiset subset solver.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SubsetPatternKind {
     AdjacencyChain {
@@ -310,15 +313,30 @@ pub enum PartitionPatternSpec {
         name: String,
         chain_groups_mask: u16,
         allow_triplets: bool,
+        #[serde(default = "default_one_u8")]
+        tier: u8,
     },
     UniformPairs {
         name: String,
         pair_count: u8,
         allow_quad_as_two: bool,
+        #[serde(default = "default_one_u8")]
+        tier: u8,
     },
     CoverSetPlusOneDup {
         name: String,
         required_ids: Vec<u8>,
+        #[serde(default = "default_one_u8")]
+        tier: u8,
+    },
+    DisjointDomainCover {
+        name: String,
+        allowed_ids: Vec<u8>,
+        total_count: u8,
+        #[serde(default)]
+        min_coord_gap: u8,
+        #[serde(default = "default_one_u8")]
+        tier: u8,
     },
 }
 
@@ -332,6 +350,8 @@ pub enum SeatRef {
     PriorOrderIndex(i8),
     /// Indirect seat register addressing (`regs[reg] mod num_seats`).
     FromGlobalVar(u8),
+    /// Vectorized SIMD lane seat (`0..num_seats`) inside multi-seat `AluCompute` or relational target predicates.
+    IterSeat,
 }
 
 /// Boolean predicate evaluated by `BlockKind::GuardJump`.
@@ -408,9 +428,20 @@ pub enum VarOperand {
     IsTerminalState,
     CardAttr { type_reg: u8, col: u8 },
     IsSeatActive(SeatRef),
+    IsSeatFinished(SeatRef),
+    IsPartitionReady(SeatRef),
     NextActiveSeat(SeatRef),
     ActiveSeatCount,
     ActiveGroupCount(u8),
+    SeatMult(SeatRef),
+    CapturedScore(SeatRef),
+    StagingScoreAcc,
+    BoxScoreSum(BoxAddr),
+    SeatAtFinishOrder(u8),
+    InterruptSourceSeat,
+    TrickWinnerSeat,
+    TrickTupleSize,
+    TrickChainLen,
     BoxHasAttrCol {
         box_addr: BoxAddr,
         col: u8,
@@ -471,48 +502,7 @@ pub struct DiscreteOptionSpec {
     pub min_var_gt: Option<VarOperand>,
 }
 
-/// Zero-sum / bilateral matrix settlement descriptor executed by `KeeperMicroOp::SettleMatrix`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MatrixSettleSpec {
-    PivotAsymmetricZeroSum {
-        unit_stake: i64,
-    },
-    PartitionFinishOrder {
-        both_top_stake: i64,
-        first_third_stake: i64,
-        first_last_stake: i64,
-    },
-    CapturedScoreDiff {
-        stake_per_point: i64,
-    },
-    ReadyPartitions {
-        stake: i64,
-    },
-    PartitionWin {
-        is_self: bool,
-        stake: i64,
-    },
-    InstantAllUnfinished {
-        stake: i64,
-    },
-    DirectInterruptEdge {
-        stake: i64,
-    },
-    CapturedTrickScores {
-        #[serde(default = "default_i32_two")]
-        aux0_mult_single: i32,
-        #[serde(default = "default_i32_four")]
-        aux0_mult_pair: i32,
-        non_pivot_target_score: i32,
-        #[serde(default = "default_score_step")]
-        score_step: i32,
-        unit_stake: i64,
-    },
-    WinningGroupZeroSum {
-        winning_group: VarOperand,
-        unit_stake: i64,
-    },
-}
+
 
 /// Citizen 5 (`Block`): Labeled Basic-Block node in the pure 7-instruction RISC/VPU CFG.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -669,6 +659,8 @@ pub enum KeeperMicroOp {
         #[serde(default)]
         to_site: SiteSel,
         #[serde(default)]
+        displace_to_box: Option<BoxAddr>,
+        #[serde(default)]
         ring_offset: Option<i8>,
         #[serde(default)]
         max_items: Option<CountSource>,
@@ -714,6 +706,10 @@ pub enum KeeperMicroOp {
         out_type_var: Option<VarDest>,
         #[serde(default)]
         out_rank_var: Option<VarDest>,
+        #[serde(default)]
+        out_group_var: Option<VarDest>,
+        #[serde(default)]
+        out_score_var: Option<VarDest>,
     },
     SetCurrentSeat {
         seat: SeatRef,
@@ -774,7 +770,7 @@ pub enum KeeperMicroOp {
         #[serde(default)]
         non_pivot_threshold_reg: Option<u8>,
         #[serde(default)]
-        opposite_priority_offset: Option<u8>,
+        ring_probe_offset: Option<u8>,
         #[serde(default)]
         collect_staging_score: bool,
     },
@@ -782,10 +778,24 @@ pub enum KeeperMicroOp {
         #[serde(default)]
         collect_staging_score: bool,
         #[serde(default)]
-        opposite_priority_offset: Option<u8>,
+        ring_probe_offset: Option<u8>,
     },
-    SettleMatrix {
-        rule: MatrixSettleSpec,
+    /// Universal rank-1 bilateral zero-sum ledger settlement over signed seat weights `seat_regs[s][weight_seat_reg]`.
+    SettleBilateral {
+        weight_seat_reg: u8,
+        unit_stake: VarOperand,
+        #[serde(default)]
+        scale_by_global_mult: bool,
+        #[serde(default)]
+        pair_equal_sides: bool,
+        #[serde(default)]
+        award_pot_to_positive: bool,
+    },
+    MarkSeatFinished {
+        seat: SeatRef,
+    },
+    FlushStagingScore {
+        to_seat: SeatRef,
     },
     AdvanceNextUnfinished {
         #[serde(default)]
@@ -831,6 +841,24 @@ pub enum SiteFilter {
         #[serde(default)]
         allow_occupied: bool,
     },
+    /// Universal graph/ray reachability filter supporting 1-step edges, multi-step directional rays, hurdle jumps, and enemy-only capture.
+    ReachableAlongGraph {
+        box_decl_slot: u8,
+        #[serde(default)]
+        per_seat: bool,
+        from_site_var: VarOperand,
+        #[serde(default = "default_one_u8")]
+        max_steps: u8,
+        #[serde(default)]
+        follow_same_dir: bool,
+        #[serde(default)]
+        exact_hurdles: u8,
+        /// `0` = empty only, `1` = occupied only, `2` = empty or occupied.
+        #[serde(default)]
+        dest_occupancy: u8,
+        #[serde(default)]
+        exclude_occupant_group: Option<VarOperand>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -861,6 +889,8 @@ pub enum YieldDomain {
         move_from_box: Option<BoxAddr>,
         #[serde(default)]
         move_from_site: SiteSel,
+        #[serde(default)]
+        displace_to_box: Option<BoxAddr>,
         #[serde(default)]
         allow_pass: bool,
         out_site_var: VarDest,
@@ -896,7 +926,7 @@ pub enum YieldDomain {
         #[serde(default)]
         dynamic_attr_filter: Option<(u8, VarOperand)>,
         #[serde(default)]
-        filters: Vec<ItemTargetFilter>,
+        rules: Vec<ItemTargetRule>,
         out_card_var: VarDest,
         #[serde(default)]
         out_target_var: Option<VarDest>,
@@ -906,51 +936,60 @@ pub enum YieldDomain {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TargetScope {
+pub enum SiteSource {
     #[default]
-    SelfSeat,
-    OtherActive,
-    OtherActiveNonEmpty,
-    OtherActiveWithPublicSite {
-        site: u16,
-        occupied: bool,
-        #[serde(default)]
-        require_subtarget_within_reg: Option<u8>,
-    },
-    EmptyPublicSiteFromAttr1 {
-        #[serde(default)]
-        self_only: bool,
-    },
+    Any,
+    Top,
+    Bottom,
+    Const(u16),
+    CardAttrCol(u8),
+    GlobalVar(u8),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DistLimit {
+pub enum TargetSeatScope {
     #[default]
-    Unbounded,
-    MaxConst(u8),
-    MaxActorSeatVar(u8),
+    SelfSeat,
+    OtherActive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetBoxCond {
+    AnySeatBoxNonEmpty,
+    SiteOccupancy {
+        box_addr: BoxAddr,
+        site: SiteSource,
+        occupied: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ItemTargetFilter {
-    pub match_attr0: i16,
+pub struct ItemTargetRule {
     #[serde(default)]
-    pub actor_reg_lt_reg: Option<(u8, u8)>,
+    pub card_attr_eq: Option<(u8, i16)>,
     #[serde(default)]
-    pub actor_reg_lt_const: Option<(u8, i32)>,
+    pub actor_cond: Option<(CmpOp, VarOperand, VarOperand)>,
     #[serde(default)]
-    pub bypass_nonzero_reg: Option<u8>,
+    pub actor_or_cond: Option<(CmpOp, VarOperand, VarOperand)>,
     #[serde(default)]
-    pub target_scope: TargetScope,
+    pub scope: TargetSeatScope,
     #[serde(default)]
-    pub dist_limit: DistLimit,
+    pub max_ring_dist: Option<VarOperand>,
     #[serde(default)]
-    pub dist_out_mod_reg: Option<u8>,
+    pub dist_out_seat_reg: Option<u8>,
     #[serde(default)]
-    pub dist_in_mod_reg: Option<u8>,
+    pub dist_in_seat_reg: Option<u8>,
     #[serde(default)]
-    pub install_to_target_public_site_attr1: bool,
+    pub target_cond: Option<TargetBoxCond>,
+    #[serde(default)]
+    pub subtarget_within_seat_reg: Option<u8>,
+    #[serde(default)]
+    pub dest_box: Option<BoxAddr>,
+    #[serde(default)]
+    pub dest_site: SiteSource,
+    #[serde(default)]
+    pub displace_existing_to_default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -988,15 +1027,6 @@ pub enum RandomMicroOp {
 
 fn default_i32_one() -> i32 {
     1
-}
-fn default_i32_two() -> i32 {
-    2
-}
-fn default_i32_four() -> i32 {
-    4
-}
-fn default_score_step() -> i32 {
-    40
 }
 fn default_true() -> bool {
     true

@@ -61,3 +61,8 @@
 
 - **编译期图灵完备沙箱硬配额（`src/ts_frontend.rs`）**：Oxc 语法/语义/转换三阶段输出精确 `file:line:col` + 出错源码行回显；Boa 模块求值强制开启 `RuntimeLimits`（`loop_iteration_limit = 500,000`、`recursion_limit = 128`、`stack_size_limit = 4,096`、`backtrace_limit = 32`），毫秒级拦截任何死循环或无限递归脚本。
 - **多阵营零和矩阵结算扩展**：`MatrixSettleSpec::WinningGroupZeroSum` 支持任意动态获胜阵营 `winning_group: VarOperand` 对其余阵营执行守恒零和划账并自动分配公共底池 `pot`。
+
+## `v1.1.0` 单原语 `SettleBilateral` 替代硬编码结算枚举
+
+- `v1.1.0` 彻底废除了 `MatrixSettleSpec` 的 9 个品类耦合变体，内核账本微指令收敛为唯一通用双边结算原语 `KeeperMicroOp::SettleBilateral { weight_seat_reg, unit_stake, scale_by_global_mult, pair_equal_sides, award_pot_to_positive }`。
+- 全部上层结算规则（1vN 非对称乘数、多阵营出完名次阶梯、抓分净差、流局查叫、自摸/点炮番数、升级抠底翻倍、多阵营存活胜负）100% 由外部 TypeScript `stdlib/flows.ts` 编译为 `AluCompute(IterSeat)` + `ReduceSeats` + `SettleBilateral` 基本块序列。

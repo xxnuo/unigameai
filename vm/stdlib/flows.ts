@@ -1,9 +1,10 @@
 import {
   Block, Box, Count, Dest, Guard, Op, Seat, Selector,
-  type BlockSpec, type CountSource, type DiscreteOptionSpec, type MatrixSettleSpec, type VarOperand,
+  type BlockSpec, type CountSource, type DiscreteOptionSpec, type VarOperand,
 } from "./core";
 
-export type LoopTransferSpec = MatrixSettleSpec;
+export type LoopTransferCompiler = (id: string) => BlockSpec[];
+export type LoopTransferSpec = LoopTransferCompiler;
 
 export const Flows = {
   priorOrderExchange(prefix: string, opts: {
@@ -368,13 +369,14 @@ export const Flows = {
     readonly nonPivotLeaveThresholdReg?: number | null;
     readonly lockedCardIds?: readonly number[];
     readonly revealPartitionOnEmitIds?: readonly number[];
+    readonly ringProbeOffset?: number | null;
     readonly oppositePriorityOffset?: number | null;
     readonly finishAllInGroup?: boolean;
-    readonly transfer: MatrixSettleSpec;
+    readonly transfer: LoopTransferCompiler;
   }): BlockSpec[] {
     const out: BlockSpec[] = [];
     const collectScore = opts.collectStagingScore ?? false;
-    const oppOff = opts.oppositePriorityOffset ?? null;
+    const ringOff = opts.ringProbeOffset ?? opts.oppositePriorityOffset ?? null;
     const pre: ((bid: string, nxt: string) => BlockSpec)[] = [];
     if (opts.lockedCardIds && opts.lockedCardIds.length > 0) {
       const ids = [...opts.lockedCardIds];
@@ -408,7 +410,7 @@ export const Flows = {
         elseBlock: hasTierScale ? `${id}_chkt` : `${id}_route`,
       }),
       Block.keeperOp(`${id}_pass`, {
-        op: { AdvanceSubsetPass: { collect_staging_score: collectScore, opposite_priority_offset: oppOff } },
+        op: { AdvanceSubsetPass: { collect_staging_score: collectScore, ring_probe_offset: ringOff } },
         nextBlock: `${id}_yield`,
       })
     );
@@ -424,7 +426,7 @@ export const Flows = {
     }
     out.push(
       Block.keeperOp(`${id}_route`, {
-        op: { RouteAfterSubsetEmit: { non_pivot_threshold_reg: opts.nonPivotLeaveThresholdReg ?? null, opposite_priority_offset: oppOff, collect_staging_score: collectScore } },
+        op: { RouteAfterSubsetEmit: { non_pivot_threshold_reg: opts.nonPivotLeaveThresholdReg ?? null, ring_probe_offset: ringOff, collect_staging_score: collectScore } },
         nextBlock: `${id}_done`,
       }),
       Block.guardJump(`${id}_done`, {
@@ -461,10 +463,7 @@ export const Flows = {
         Block.keeperOp(`${id}_do_sb`, { op: { ScaleMoney: { factor: Op.const(opts.singlePivotEmitBonusScale!), is_floor: false } }, nextBlock: `${id}_settle` })
       );
     }
-    out.push(
-      Block.keeperOp(`${id}_settle`, { op: { SettleMatrix: { rule: opts.transfer } }, nextBlock: `${id}_term` }),
-      Block.keeperOp(`${id}_term`, { op: { SetTerminal: { winning_group_var: null } }, nextBlock: "HALT" })
-    );
+    out.push(...opts.transfer(`${id}_settle`));
     return out;
   },
 
@@ -484,10 +483,18 @@ export const Flows = {
     const allow3 = opts.allowTripletClaim ?? true;
     const allow4 = opts.allowQuadClaim ?? true;
     const qStake = opts.quadInstantStake ?? 0;
+    const rStake = opts.sourceEmptyReadyStake ?? 0;
     const maxC = opts.maxCompletions ?? 1;
     return [
-      Block.guardJump(id, { cond: Guard.cmpVars("Gt", Op.boxCount(Box.global(0)), Op.const(0)), thenBlock: `${id}_draw`, elseBlock: `${id}_empty` }),
-      Block.keeperOp(`${id}_empty`, { op: { SettleMatrix: { rule: { ReadyPartitions: { stake: opts.sourceEmptyReadyStake ?? 0 } } } }, nextBlock: `${id}_term` }),
+      Block.guardJump(id, { cond: Guard.cmpVars("Gt", Op.boxCount(Box.global(0)), Op.const(0)), thenBlock: `${id}_draw`, elseBlock: `${id}_e0` }),
+      Block.keeperOp(`${id}_e0`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.const(1), rhs: Op.isSeatFinished(Seat.iter()), vis: "PublicAll" } }, nextBlock: `${id}_e1` }),
+      Block.keeperOp(`${id}_e1`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.isPartitionReady(Seat.iter()), vis: "PublicAll" } }, nextBlock: `${id}_e2` }),
+      Block.keeperOp(`${id}_e2`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(2), vis: "PublicAll" } }, nextBlock: `${id}_e3` }),
+      Block.keeperOp(`${id}_e3`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Add", lhs: Op.seat(Seat.iter(), 7), rhs: Op.isSeatFinished(Seat.iter()), vis: "PublicAll" } }, nextBlock: `${id}_e4` }),
+      Block.keeperOp(`${id}_e4`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_esb` }),
+      Block.keeperOp(`${id}_esb`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.const(rStake), scale_by_global_mult: false, pair_equal_sides: false, award_pot_to_positive: false } }, nextBlock: `${id}_ewg` }),
+      Block.guardJump(`${id}_ewg`, { cond: Guard.cmpVars("Eq", Op.finishCount(), Op.const(0)), thenBlock: `${id}_enw`, elseBlock: `${id}_term` }),
+      Block.keeperOp(`${id}_enw`, { op: { SetGlobalVar: { reg: 15, val: -1, add: false, vis: "PublicAll" } }, nextBlock: `${id}_term` }),
       Block.keeperOp(`${id}_draw`, {
         op: { MoveBox: { from_box: Box.global(0), to_box: Box.seatSlot(0, Seat.current()), from_site: "Top", to_site: "Any", ring_offset: null, max_items: Count.fixed(1), vis: "OwnerOnly", set_group_reg_from_last: null, set_pivot_to: null } },
         nextBlock: `${id}_turn`,
@@ -497,10 +504,17 @@ export const Flows = {
         domain: { VpuPartitionTurn: { allow_quad_claim: allow4 } },
         nextBlock: `${id}_aturn`,
       }),
-      Block.guardJump(`${id}_aturn`, { cond: Guard.cmpVars("Eq", Op.lastActionOpCode(), Op.const(5)), thenBlock: `${id}_swin`, elseBlock: `${id}_chk_sq` }),
-      Block.guardJump(`${id}_chk_sq`, { cond: Guard.cmpVars("Eq", Op.lastActionOpCode(), Op.const(4)), thenBlock: `${id}_squad`, elseBlock: `${id}_prep_c` }),
-      Block.keeperOp(`${id}_squad`, { op: { SettleMatrix: { rule: { InstantAllUnfinished: { stake: qStake } } } }, nextBlock: id }),
-      Block.keeperOp(`${id}_swin`, { op: { SettleMatrix: { rule: { PartitionWin: { is_self: true, stake: opts.selfPartitionStake } } } }, nextBlock: `${id}_cend` }),
+      Block.guardJump(`${id}_aturn`, { cond: Guard.cmpVars("Eq", Op.lastActionOpCode(), Op.const(5)), thenBlock: `${id}_sw0`, elseBlock: `${id}_chk_sq` }),
+      Block.guardJump(`${id}_chk_sq`, { cond: Guard.cmpVars("Eq", Op.lastActionOpCode(), Op.const(4)), thenBlock: `${id}_sq0`, elseBlock: `${id}_prep_c` }),
+      Block.keeperOp(`${id}_sq0`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.isSeatFinished(Seat.iter()), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_sq1` }),
+      Block.keeperOp(`${id}_sq1`, { op: { SetSeatVar: { target: { OneSeat: Seat.current() }, reg: 7, val: 1, add: false, vis: "PublicAll" } }, nextBlock: `${id}_sq2` }),
+      Block.keeperOp(`${id}_sq2`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.const(qStake), scale_by_global_mult: false, pair_equal_sides: false, award_pot_to_positive: false } }, nextBlock: id }),
+      Block.guardJump(`${id}_sw0`, { cond: Guard.cmpVars("Eq", Op.finishCount(), Op.const(0)), thenBlock: `${id}_sww`, elseBlock: `${id}_sw1` }),
+      Block.keeperOp(`${id}_sww`, { op: { AluCompute: { dst: Dest.global(15), op: "Add", lhs: Op.partitionGroupOf(Seat.current()), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_sw1` }),
+      Block.keeperOp(`${id}_sw1`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.isSeatFinished(Seat.iter()), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_sw2` }),
+      Block.keeperOp(`${id}_sw2`, { op: { AluCompute: { dst: Dest.seat({ OneSeat: Seat.current() }, 7), op: "Max", lhs: Op.lastActionTier(), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_sw3` }),
+      Block.keeperOp(`${id}_sw3`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.const(opts.selfPartitionStake), scale_by_global_mult: true, pair_equal_sides: false, award_pot_to_positive: true } }, nextBlock: `${id}_sw4` }),
+      Block.keeperOp(`${id}_sw4`, { op: { MarkSeatFinished: { seat: Seat.current() } }, nextBlock: `${id}_cend` }),
       Block.keeperOp(`${id}_prep_c`, {
         op: { PreparePartitionClaimInterrupt: { chain_groups_mask: cgMask, chain_next_seat_only: nextOnly, allow_triplet_claim: allow3, allow_quad_claim: allow4 } },
         nextBlock: `${id}_has_c`,
@@ -512,14 +526,25 @@ export const Flows = {
         domain: { VpuPartitionClaim: { chain_groups_mask: cgMask, chain_next_seat_only: nextOnly, allow_triplet_claim: allow3, allow_quad_claim: allow4 } },
         nextBlock: `${id}_aclaim`,
       }),
-      Block.guardJump(`${id}_aclaim`, { cond: Guard.cmpVars("Eq", Op.lastActionOpCode(), Op.const(5)), thenBlock: `${id}_cwin`, elseBlock: `${id}_chk_cq` }),
-      Block.keeperOp(`${id}_cwin`, { op: { SettleMatrix: { rule: { PartitionWin: { is_self: false, stake: opts.claimPartitionStake } } } }, nextBlock: `${id}_cend` }),
-      Block.guardJump(`${id}_chk_cq`, { cond: Guard.cmpVars("Eq", Op.lastActionParam(), Op.const(3)), thenBlock: `${id}_cquad`, elseBlock: `${id}_turn` }),
-      Block.keeperOp(`${id}_cquad`, { op: { SettleMatrix: { rule: { DirectInterruptEdge: { stake: qStake } } } }, nextBlock: id }),
+      Block.guardJump(`${id}_aclaim`, { cond: Guard.cmpVars("Eq", Op.lastActionOpCode(), Op.const(5)), thenBlock: `${id}_cw0`, elseBlock: `${id}_chk_cq` }),
+      Block.guardJump(`${id}_cw0`, { cond: Guard.cmpVars("Eq", Op.finishCount(), Op.const(0)), thenBlock: `${id}_cww`, elseBlock: `${id}_cw1` }),
+      Block.keeperOp(`${id}_cww`, { op: { AluCompute: { dst: Dest.global(15), op: "Add", lhs: Op.partitionGroupOf(Seat.current()), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_cw1` }),
+      Block.keeperOp(`${id}_cw1`, { op: { SetSeatVar: { target: "AllSeats", reg: 7, val: 0, add: false, vis: "PublicAll" } }, nextBlock: `${id}_cw2` }),
+      Block.keeperOp(`${id}_cw2`, { op: { AluCompute: { dst: Dest.global(14), op: "Add", lhs: Op.interruptSourceSeat(), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_cw3` }),
+      Block.keeperOp(`${id}_cw3`, { op: { SetSeatVar: { target: { OneSeat: Seat.fromVar(14) }, reg: 7, val: -1, add: false, vis: "PublicAll" } }, nextBlock: `${id}_cw4` }),
+      Block.keeperOp(`${id}_cw4`, { op: { AluCompute: { dst: Dest.seat({ OneSeat: Seat.current() }, 7), op: "Max", lhs: Op.lastActionTier(), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_cw5` }),
+      Block.keeperOp(`${id}_cw5`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.const(opts.claimPartitionStake), scale_by_global_mult: true, pair_equal_sides: false, award_pot_to_positive: true } }, nextBlock: `${id}_cw6` }),
+      Block.keeperOp(`${id}_cw6`, { op: { MarkSeatFinished: { seat: Seat.current() } }, nextBlock: `${id}_cend` }),
+      Block.guardJump(`${id}_chk_cq`, { cond: Guard.cmpVars("Eq", Op.lastActionParam(), Op.const(3)), thenBlock: `${id}_cq0`, elseBlock: `${id}_turn` }),
+      Block.keeperOp(`${id}_cq0`, { op: { SetSeatVar: { target: "AllSeats", reg: 7, val: 0, add: false, vis: "PublicAll" } }, nextBlock: `${id}_cq1` }),
+      Block.keeperOp(`${id}_cq1`, { op: { AluCompute: { dst: Dest.global(14), op: "Add", lhs: Op.interruptSourceSeat(), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_cq2` }),
+      Block.keeperOp(`${id}_cq2`, { op: { SetSeatVar: { target: { OneSeat: Seat.fromVar(14) }, reg: 7, val: -1, add: false, vis: "PublicAll" } }, nextBlock: `${id}_cq3` }),
+      Block.keeperOp(`${id}_cq3`, { op: { SetSeatVar: { target: { OneSeat: Seat.current() }, reg: 7, val: 1, add: false, vis: "PublicAll" } }, nextBlock: `${id}_cq4` }),
+      Block.keeperOp(`${id}_cq4`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.const(qStake), scale_by_global_mult: false, pair_equal_sides: false, award_pot_to_positive: false } }, nextBlock: id }),
       Block.guardJump(`${id}_cend`, { cond: Guard.cmpVars("Ge", Op.finishCount(), Op.const(maxC)), thenBlock: `${id}_term`, elseBlock: `${id}_c1l` }),
       Block.guardJump(`${id}_c1l`, { cond: Guard.cmpVars("Le", Op.unfinishedCount(), Op.const(1)), thenBlock: `${id}_term`, elseBlock: `${id}_advw` }),
       Block.keeperOp(`${id}_advw`, { op: { AdvanceNextUnfinished: { from_interrupt_source: false } }, nextBlock: id }),
-      Block.keeperOp(`${id}_term`, { op: { SetTerminal: { winning_group_var: null } }, nextBlock: "HALT" }),
+      Block.keeperOp(`${id}_term`, { op: { SetTerminal: { winning_group_var: Op.global(15) } }, nextBlock: "HALT" }),
     ];
   },
 
@@ -531,18 +556,53 @@ export const Flows = {
     readonly scoreStep?: number;
     readonly unitStake: number;
   }): BlockSpec[] {
+    const mSingle = Math.max(1, opts.aux0MultSingle ?? 2);
+    const mPair = Math.max(1, opts.aux0MultPair ?? 4);
+    const target = opts.nonPivotTargetScore;
+    const step = Math.max(1, opts.scoreStep ?? 40);
+    const uStake = opts.unitStake;
     return [
       Block.keeperOp(id, { op: { ResetTrickRound: { set_leader_to_pivot: true } }, nextBlock: `${id}_rem` }),
-      Block.guardJump(`${id}_rem`, { cond: Guard.cmpVars("Gt", Op.boxCount(Box.seatSlot(0, Seat.current())), Op.const(0)), thenBlock: `${id}_play`, elseBlock: `${id}_settle` }),
+      Block.guardJump(`${id}_rem`, { cond: Guard.cmpVars("Gt", Op.boxCount(Box.seatSlot(0, Seat.current())), Op.const(0)), thenBlock: `${id}_play`, elseBlock: `${id}_ex0` }),
       Block.playerYield(`${id}_play`, { schedule: { Single: Seat.current() }, domain: { VpuGroupTrickPlay: { dominant_group: opts.dominantGroup } }, nextBlock: `${id}_chkt` }),
       Block.guardJump(`${id}_chkt`, { cond: Guard.cmpVars("Ge", Op.trickPlaysTaken(), Op.numSeats()), thenBlock: `${id}_comp`, elseBlock: `${id}_step` }),
       Block.keeperOp(`${id}_step`, { op: { SetCurrentSeat: { seat: Seat.current(), step_offset: 1 } }, nextBlock: `${id}_play` }),
       Block.keeperOp(`${id}_comp`, { op: "CompleteTrickRound", nextBlock: `${id}_rem` }),
-      Block.keeperOp(`${id}_settle`, {
-        op: { SettleMatrix: { rule: { CapturedTrickScores: { aux0_mult_single: opts.aux0MultSingle ?? 2, aux0_mult_pair: opts.aux0MultPair ?? 4, non_pivot_target_score: opts.nonPivotTargetScore, score_step: opts.scoreStep ?? 40, unit_stake: opts.unitStake } } } },
-        nextBlock: `${id}_term`,
-      }),
-      Block.keeperOp(`${id}_term`, { op: { SetTerminal: { winning_group_var: null } }, nextBlock: "HALT" }),
+      Block.keeperOp(`${id}_ex0`, { op: { ExposeBox: { target_box: Box.global(2), vis: "PublicAll" } }, nextBlock: `${id}_tw` }),
+      Block.keeperOp(`${id}_tw`, { op: { AluCompute: { dst: Dest.global(14), op: "Add", lhs: Op.trickWinnerSeat(), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_z12` }),
+      Block.keeperOp(`${id}_z12`, { op: { SetGlobalVar: { reg: 12, val: 0, add: false, vis: "PublicAll" } }, nextBlock: `${id}_ckb` }),
+      Block.guardJump(`${id}_ckb`, { cond: Guard.cmpVars("Ne", Op.partitionGroupOf(Seat.fromVar(14)), Op.partitionGroupOf(Seat.pivot())), thenBlock: `${id}_ckt`, elseBlock: `${id}_np0` }),
+      Block.guardJump(`${id}_ckt`, { cond: Guard.cmpVars("Ge", Op.trickTupleSize(), Op.const(2)), thenBlock: `${id}_kbp`, elseBlock: `${id}_kbs` }),
+      Block.keeperOp(`${id}_kbp`, { op: { AluCompute: { dst: Dest.global(12), op: "Max", lhs: Op.trickChainLen(), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_kbp2` }),
+      Block.keeperOp(`${id}_kbp2`, { op: { AluCompute: { dst: Dest.global(12), op: "Mul", lhs: Op.global(12), rhs: Op.const(mPair), vis: "PublicAll" } }, nextBlock: `${id}_kbm` }),
+      Block.keeperOp(`${id}_kbs`, { op: { SetGlobalVar: { reg: 12, val: mSingle, add: false, vis: "PublicAll" } }, nextBlock: `${id}_kbm` }),
+      Block.keeperOp(`${id}_kbm`, { op: { AluCompute: { dst: Dest.global(12), op: "Mul", lhs: Op.global(12), rhs: Op.boxScoreSum(Box.global(2)), vis: "PublicAll" } }, nextBlock: `${id}_np0` }),
+      Block.keeperOp(`${id}_np0`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "CmpEq", lhs: Op.partitionGroupOf(Seat.iter()), rhs: Op.partitionGroupOf(Seat.pivot()), vis: "PublicAll" } }, nextBlock: `${id}_np1` }),
+      Block.keeperOp(`${id}_np1`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.const(1), rhs: Op.seat(Seat.iter(), 7), vis: "PublicAll" } }, nextBlock: `${id}_npg0` }),
+      Block.keeperOp(`${id}_npg0`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.capturedScore(Seat.iter()), vis: "PublicAll" } }, nextBlock: `${id}_nprd` }),
+      Block.keeperOp(`${id}_nprd`, { op: { ReduceSeats: { dst: Dest.global(13), reg: 7, mode: "Sum" } }, nextBlock: `${id}_npa` }),
+      Block.keeperOp(`${id}_npa`, { op: { AluCompute: { dst: Dest.global(13), op: "Add", lhs: Op.global(13), rhs: Op.global(12), vis: "PublicAll" } }, nextBlock: `${id}_npg1` }),
+      Block.keeperOp(`${id}_npg1`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "CmpEq", lhs: Op.partitionGroupOf(Seat.iter()), rhs: Op.partitionGroupOf(Seat.pivot()), vis: "PublicAll" } }, nextBlock: `${id}_npg2` }),
+      Block.keeperOp(`${id}_npg2`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.const(1), rhs: Op.seat(Seat.iter(), 7), vis: "PublicAll" } }, nextBlock: `${id}_npg3` }),
+      Block.keeperOp(`${id}_npg3`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.partitionGroupOf(Seat.iter()), vis: "PublicAll" } }, nextBlock: `${id}_npg4` }),
+      Block.keeperOp(`${id}_npg4`, { op: { ReduceSeats: { dst: Dest.global(11), reg: 7, mode: "Max" } }, nextBlock: `${id}_ckw` }),
+      Block.guardJump(`${id}_ckw`, { cond: Guard.cmpVars("Ge", Op.global(13), Op.const(target)), thenBlock: `${id}_wnp`, elseBlock: `${id}_wpv` }),
+      Block.keeperOp(`${id}_wnp`, { op: { AluCompute: { dst: Dest.global(15), op: "Add", lhs: Op.global(11), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_wnp1` }),
+      Block.keeperOp(`${id}_wnp1`, { op: { AluCompute: { dst: Dest.global(12), op: "Sub", lhs: Op.global(13), rhs: Op.const(target), vis: "PublicAll" } }, nextBlock: `${id}_wnp2` }),
+      Block.keeperOp(`${id}_wnp2`, { op: { AluCompute: { dst: Dest.global(12), op: "Div", lhs: Op.global(12), rhs: Op.const(step), vis: "PublicAll" } }, nextBlock: `${id}_wnp3` }),
+      Block.keeperOp(`${id}_wnp3`, { op: { AluCompute: { dst: Dest.global(12), op: "Add", lhs: Op.global(12), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_st0` }),
+      Block.keeperOp(`${id}_wpv`, { op: { AluCompute: { dst: Dest.global(15), op: "Add", lhs: Op.partitionGroupOf(Seat.pivot()), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_ckz` }),
+      Block.guardJump(`${id}_ckz`, { cond: Guard.cmpVars("Eq", Op.global(13), Op.const(0)), thenBlock: `${id}_lv3`, elseBlock: `${id}_wpv1` }),
+      Block.keeperOp(`${id}_lv3`, { op: { SetGlobalVar: { reg: 12, val: 3, add: false, vis: "PublicAll" } }, nextBlock: `${id}_st0` }),
+      Block.keeperOp(`${id}_wpv1`, { op: { AluCompute: { dst: Dest.global(12), op: "Sub", lhs: Op.const(target - 1), rhs: Op.global(13), vis: "PublicAll" } }, nextBlock: `${id}_wpv2` }),
+      Block.keeperOp(`${id}_wpv2`, { op: { AluCompute: { dst: Dest.global(12), op: "Div", lhs: Op.global(12), rhs: Op.const(step), vis: "PublicAll" } }, nextBlock: `${id}_wpv3` }),
+      Block.keeperOp(`${id}_wpv3`, { op: { AluCompute: { dst: Dest.global(12), op: "Add", lhs: Op.global(12), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_st0` }),
+      Block.keeperOp(`${id}_st0`, { op: { AluCompute: { dst: Dest.global(12), op: "Mul", lhs: Op.global(12), rhs: Op.const(uStake), vis: "PublicAll" } }, nextBlock: `${id}_st1` }),
+      Block.keeperOp(`${id}_st1`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "CmpEq", lhs: Op.partitionGroupOf(Seat.iter()), rhs: Op.global(15), vis: "PublicAll" } }, nextBlock: `${id}_st2` }),
+      Block.keeperOp(`${id}_st2`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(2), vis: "PublicAll" } }, nextBlock: `${id}_st3` }),
+      Block.keeperOp(`${id}_st3`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_sb` }),
+      Block.keeperOp(`${id}_sb`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.global(12), scale_by_global_mult: true, pair_equal_sides: true, award_pot_to_positive: true } }, nextBlock: `${id}_term` }),
+      Block.keeperOp(`${id}_term`, { op: { SetTerminal: { winning_group_var: Op.global(15) } }, nextBlock: "HALT" }),
     ];
   },
 
@@ -589,16 +649,82 @@ export const Flows = {
 } as const;
 
 export const Transfers = {
-  pivotAsymmetric(unitStake: number): MatrixSettleSpec {
-    return { PivotAsymmetricZeroSum: { unit_stake: unitStake } };
+  pivotAsymmetric(unitStake: number): LoopTransferCompiler {
+    return (id: string): BlockSpec[] => [
+      Block.keeperOp(id, { op: { AluCompute: { dst: Dest.global(14), op: "Add", lhs: Op.seatAtFinishOrder(0), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_wg` }),
+      Block.keeperOp(`${id}_wg`, { op: { AluCompute: { dst: Dest.global(15), op: "Add", lhs: Op.partitionGroupOf(Seat.fromVar(14)), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_w0` }),
+      Block.keeperOp(`${id}_w0`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "CmpEq", lhs: Op.partitionGroupOf(Seat.iter()), rhs: Op.global(15), vis: "PublicAll" } }, nextBlock: `${id}_w1` }),
+      Block.keeperOp(`${id}_w1`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(2), vis: "PublicAll" } }, nextBlock: `${id}_w2` }),
+      Block.keeperOp(`${id}_w2`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_w3` }),
+      Block.keeperOp(`${id}_w3`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.seatMult(Seat.iter()), vis: "PublicAll" } }, nextBlock: `${id}_sb` }),
+      Block.keeperOp(`${id}_sb`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.const(unitStake), scale_by_global_mult: true, pair_equal_sides: false, award_pot_to_positive: true } }, nextBlock: `${id}_term` }),
+      Block.keeperOp(`${id}_term`, { op: { SetTerminal: { winning_group_var: Op.global(15) } }, nextBlock: "HALT" }),
+    ];
   },
-  groupFinishOrder(bothTop: number, firstThird: number, firstLast: number): MatrixSettleSpec {
-    return { PartitionFinishOrder: { both_top_stake: bothTop, first_third_stake: firstThird, first_last_stake: firstLast } };
+
+  groupFinishOrder(bothTop: number, firstThird: number, firstLast: number): LoopTransferCompiler {
+    const emitStakeTier = (id: string, tag: string, stake: number): BlockSpec[] => [
+      Block.guardJump(`${id}_use${tag}`, { cond: Guard.cmpVars("Eq", Op.global(11), Op.numSeats()), thenBlock: `${id}_eq${tag}`, elseBlock: `${id}_ne${tag}` }),
+      Block.keeperOp(`${id}_eq${tag}`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.const(stake), scale_by_global_mult: true, pair_equal_sides: true, award_pot_to_positive: true } }, nextBlock: `${id}_term` }),
+      Block.keeperOp(`${id}_ne${tag}`, { op: { AluCompute: { dst: Dest.global(12), op: "Div", lhs: Op.const(stake), rhs: Op.global(13), vis: "PublicAll" } }, nextBlock: `${id}_nm${tag}` }),
+      Block.keeperOp(`${id}_nm${tag}`, { op: { AluCompute: { dst: Dest.global(12), op: "Max", lhs: Op.global(12), rhs: Op.const(stake > 0 ? 1 : 0), vis: "PublicAll" } }, nextBlock: `${id}_ns${tag}` }),
+      Block.keeperOp(`${id}_ns${tag}`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.global(12), scale_by_global_mult: true, pair_equal_sides: false, award_pot_to_positive: true } }, nextBlock: `${id}_term` }),
+    ];
+    return (id: string): BlockSpec[] => [
+      Block.keeperOp(id, { op: { AluCompute: { dst: Dest.global(14), op: "Add", lhs: Op.seatAtFinishOrder(0), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_wg` }),
+      Block.keeperOp(`${id}_wg`, { op: { AluCompute: { dst: Dest.global(15), op: "Add", lhs: Op.partitionGroupOf(Seat.fromVar(14)), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_w0` }),
+      Block.keeperOp(`${id}_w0`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "CmpEq", lhs: Op.partitionGroupOf(Seat.iter()), rhs: Op.global(15), vis: "PublicAll" } }, nextBlock: `${id}_nw` }),
+      Block.keeperOp(`${id}_nw`, { op: { ReduceSeats: { dst: Dest.global(13), reg: 7, mode: "Sum" } }, nextBlock: `${id}_nwm` }),
+      Block.keeperOp(`${id}_nwm`, { op: { AluCompute: { dst: Dest.global(13), op: "Max", lhs: Op.global(13), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_nw2` }),
+      Block.keeperOp(`${id}_nw2`, { op: { AluCompute: { dst: Dest.global(11), op: "Mul", lhs: Op.global(13), rhs: Op.const(2), vis: "PublicAll" } }, nextBlock: `${id}_w1` }),
+      Block.keeperOp(`${id}_w1`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(2), vis: "PublicAll" } }, nextBlock: `${id}_w2` }),
+      Block.keeperOp(`${id}_w2`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_c1` }),
+      Block.guardJump(`${id}_c1`, { cond: Guard.cmpVars("Ge", Op.finishCount(), Op.const(2)), thenBlock: `${id}_g1`, elseBlock: `${id}_use3` }),
+      Block.keeperOp(`${id}_g1`, { op: { AluCompute: { dst: Dest.global(14), op: "Add", lhs: Op.seatAtFinishOrder(1), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_m1` }),
+      Block.guardJump(`${id}_m1`, { cond: Guard.cmpVars("Eq", Op.partitionGroupOf(Seat.fromVar(14)), Op.global(15)), thenBlock: `${id}_use1`, elseBlock: `${id}_c2` }),
+      Block.guardJump(`${id}_c2`, { cond: Guard.cmpVars("Ge", Op.finishCount(), Op.const(3)), thenBlock: `${id}_g2`, elseBlock: `${id}_use3` }),
+      Block.keeperOp(`${id}_g2`, { op: { AluCompute: { dst: Dest.global(14), op: "Add", lhs: Op.seatAtFinishOrder(2), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_m2` }),
+      Block.guardJump(`${id}_m2`, { cond: Guard.cmpVars("Eq", Op.partitionGroupOf(Seat.fromVar(14)), Op.global(15)), thenBlock: `${id}_use2`, elseBlock: `${id}_use3` }),
+      ...emitStakeTier(id, "1", bothTop),
+      ...emitStakeTier(id, "2", firstThird),
+      ...emitStakeTier(id, "3", firstLast),
+      Block.keeperOp(`${id}_term`, { op: { SetTerminal: { winning_group_var: Op.global(15) } }, nextBlock: "HALT" }),
+    ];
   },
-  capturedScoreDiff(stakePerPoint: number): MatrixSettleSpec {
-    return { CapturedScoreDiff: { stake_per_point: stakePerPoint } };
+
+  capturedScoreDiff(stakePerPoint: number): LoopTransferCompiler {
+    return (id: string): BlockSpec[] => [
+      Block.keeperOp(id, { op: { AluCompute: { dst: Dest.global(13), op: "Add", lhs: Op.lastActionActor(), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_fl` }),
+      Block.keeperOp(`${id}_fl`, { op: { FlushStagingScore: { to_seat: Seat.fromVar(13) } }, nextBlock: `${id}_f0` }),
+      Block.keeperOp(`${id}_f0`, { op: { AluCompute: { dst: Dest.global(14), op: "Add", lhs: Op.seatAtFinishOrder(0), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_wg` }),
+      Block.keeperOp(`${id}_wg`, { op: { AluCompute: { dst: Dest.global(15), op: "Add", lhs: Op.partitionGroupOf(Seat.fromVar(14)), rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_s0` }),
+      Block.keeperOp(`${id}_s0`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "CmpEq", lhs: Op.partitionGroupOf(Seat.iter()), rhs: Op.global(15), vis: "PublicAll" } }, nextBlock: `${id}_s1` }),
+      Block.keeperOp(`${id}_s1`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(2), vis: "PublicAll" } }, nextBlock: `${id}_s2` }),
+      Block.keeperOp(`${id}_s2`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_sc` }),
+      Block.keeperOp(`${id}_sc`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.capturedScore(Seat.iter()), vis: "PublicAll" } }, nextBlock: `${id}_rd` }),
+      Block.keeperOp(`${id}_rd`, { op: { ReduceSeats: { dst: Dest.global(12), reg: 7, mode: "Sum" } }, nextBlock: `${id}_mx` }),
+      Block.keeperOp(`${id}_mx`, { op: { AluCompute: { dst: Dest.global(12), op: "Max", lhs: Op.global(12), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_ml` }),
+      Block.keeperOp(`${id}_ml`, { op: { AluCompute: { dst: Dest.global(12), op: "Mul", lhs: Op.global(12), rhs: Op.const(stakePerPoint), vis: "PublicAll" } }, nextBlock: `${id}_w0` }),
+      Block.keeperOp(`${id}_w0`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "CmpEq", lhs: Op.partitionGroupOf(Seat.iter()), rhs: Op.global(15), vis: "PublicAll" } }, nextBlock: `${id}_w1` }),
+      Block.keeperOp(`${id}_w1`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(2), vis: "PublicAll" } }, nextBlock: `${id}_w2` }),
+      Block.keeperOp(`${id}_w2`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_sb` }),
+      Block.keeperOp(`${id}_sb`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.global(12), scale_by_global_mult: true, pair_equal_sides: true, award_pot_to_positive: true } }, nextBlock: `${id}_term` }),
+      Block.keeperOp(`${id}_term`, { op: { SetTerminal: { winning_group_var: Op.global(15) } }, nextBlock: "HALT" }),
+    ];
   },
-  winningGroupZeroSum(winningGroup: VarOperand, unitStake: number): MatrixSettleSpec {
-    return { WinningGroupZeroSum: { winning_group: winningGroup, unit_stake: unitStake } };
+
+  winningGroupZeroSum(winningGroup: VarOperand, unitStake: number): LoopTransferCompiler {
+    return (id: string): BlockSpec[] => [
+      Block.keeperOp(id, { op: { AluCompute: { dst: Dest.global(15), op: "Add", lhs: winningGroup, rhs: Op.const(0), vis: "PublicAll" } }, nextBlock: `${id}_w0` }),
+      Block.keeperOp(`${id}_w0`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "CmpEq", lhs: Op.partitionGroupOf(Seat.iter()), rhs: Op.global(15), vis: "PublicAll" } }, nextBlock: `${id}_nw` }),
+      Block.keeperOp(`${id}_nw`, { op: { ReduceSeats: { dst: Dest.global(13), reg: 7, mode: "Sum" } }, nextBlock: `${id}_nwm` }),
+      Block.keeperOp(`${id}_nwm`, { op: { AluCompute: { dst: Dest.global(13), op: "Max", lhs: Op.global(13), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_dv` }),
+      Block.keeperOp(`${id}_dv`, { op: { AluCompute: { dst: Dest.global(12), op: "Div", lhs: Op.const(unitStake), rhs: Op.global(13), vis: "PublicAll" } }, nextBlock: `${id}_dvm` }),
+      Block.keeperOp(`${id}_dvm`, { op: { AluCompute: { dst: Dest.global(12), op: "Max", lhs: Op.global(12), rhs: Op.const(unitStake > 0 ? 1 : 0), vis: "PublicAll" } }, nextBlock: `${id}_w1` }),
+      Block.keeperOp(`${id}_w1`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Mul", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(2), vis: "PublicAll" } }, nextBlock: `${id}_w2` }),
+      Block.keeperOp(`${id}_w2`, { op: { AluCompute: { dst: Dest.seat("AllSeats", 7), op: "Sub", lhs: Op.seat(Seat.iter(), 7), rhs: Op.const(1), vis: "PublicAll" } }, nextBlock: `${id}_sb` }),
+      Block.keeperOp(`${id}_sb`, { op: { SettleBilateral: { weight_seat_reg: 7, unit_stake: Op.global(12), scale_by_global_mult: true, pair_equal_sides: false, award_pot_to_positive: true } }, nextBlock: `${id}_term` }),
+      Block.keeperOp(`${id}_term`, { op: { SetTerminal: { winning_group_var: Op.global(15) } }, nextBlock: "HALT" }),
+    ];
   },
 } as const;

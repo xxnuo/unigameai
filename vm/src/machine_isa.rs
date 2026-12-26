@@ -9,10 +9,13 @@ use crate::ir::*;
 use crate::machine::{
     count_unfinished_seats_public, enter_block_public, expose_zone_to_mask_public,
     find_partner_or_next_unfinished_public, move_cards_by_type_public, move_inst_direct_public,
-    next_unfinished_seat_public, refresh_dynamic_attrs, resolve_seat_ref_public,
+    next_unfinished_seat_public, refresh_dynamic_attrs, resolve_seat_ref_iter_public,
+    resolve_seat_ref_public,
 };
 use crate::machine_automaton::{resolve_box_addr, resolve_seat_targets, resolve_vis_mask};
-use crate::pattern::{generate_subset_actions, is_ready_for_partition, matches_any_partition};
+use crate::pattern::{
+    best_partition_tier, generate_subset_actions, is_ready_for_partition, matches_any_partition,
+};
 use crate::state::*;
 
 #[inline(always)]
@@ -88,12 +91,30 @@ pub fn eval_var_operand(
     op: VarOperand,
     actor_override: Option<u8>,
 ) -> i32 {
+    eval_var_operand_lane(rule, st, op, actor_override, None)
+}
+
+#[inline]
+pub fn eval_var_operand_lane(
+    rule: &CompiledRule,
+    st: &VmState,
+    op: VarOperand,
+    actor_override: Option<u8>,
+    iter_seat: Option<u8>,
+) -> i32 {
     let res_sr = |sr: SeatRef| -> u8 {
-        match (sr, actor_override) {
-            (SeatRef::CurrentActor, Some(ov)) => ov.min(st.num_seats.saturating_sub(1)),
-            _ => resolve_seat_ref_public(rule, st, sr),
+        match sr {
+            SeatRef::CurrentActor => actor_override
+                .unwrap_or(st.current_seat)
+                .min(st.num_seats.saturating_sub(1)),
+            SeatRef::IterSeat => iter_seat
+                .or(actor_override)
+                .unwrap_or(st.current_seat)
+                .min(st.num_seats.saturating_sub(1)),
+            _ => resolve_seat_ref_iter_public(rule, st, sr, iter_seat.or(actor_override)),
         }
     };
+    let box_ov = iter_seat.or(actor_override);
     match op {
         VarOperand::Const(v) => v,
         VarOperand::GlobalVar(r) => st.regs.get(r as usize).copied().unwrap_or(0),
@@ -111,7 +132,7 @@ pub fn eval_var_operand(
         }
         VarOperand::MoneyPot => st.money.pot.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
         VarOperand::BoxCount(addr) => {
-            let (z, _) = resolve_box_addr(rule, st, addr, actor_override);
+            let (z, _) = resolve_box_addr(rule, st, addr, box_ov);
             if z == ZONE_SOURCE {
                 st.source_end.saturating_sub(st.source_cursor) as i32
             } else {
@@ -161,17 +182,54 @@ pub fn eval_var_operand(
             }
         }
         VarOperand::IsSeatActive(sr) => i32::from(is_seat_active(st, res_sr(sr))),
+        VarOperand::IsSeatFinished(sr) => {
+            let s = res_sr(sr);
+            i32::from((st.finished_mask & (1u16 << s)) != 0)
+        }
+        VarOperand::IsPartitionReady(sr) => {
+            let s = res_sr(sr);
+            let hz = zone_seat_private(s) as usize;
+            i32::from(is_ready_for_partition(rule, &st.zone_counts[hz], st.wild_mask))
+        }
         VarOperand::NextActiveSeat(sr) => next_active_seat(st, res_sr(sr)) as i32,
         VarOperand::ActiveSeatCount => (st.active_mask & !st.eliminated_mask).count_ones() as i32,
         VarOperand::ActiveGroupCount(grp) => (0..st.num_seats)
             .filter(|&s| is_seat_active(st, s) && st.partition_group[s as usize] == grp)
             .count() as i32,
+        VarOperand::SeatMult(sr) => st.money.seat_mult[res_sr(sr) as usize],
+        VarOperand::CapturedScore(sr) => st.captured_scores[res_sr(sr) as usize],
+        VarOperand::StagingScoreAcc => st.staging_score_acc,
+        VarOperand::BoxScoreSum(addr) => {
+            let (z, _) = resolve_box_addr(rule, st, addr, box_ov);
+            let mut pm = st.zone_presence[z as usize];
+            let mut pts = 0i32;
+            while pm != 0 {
+                let tid = pm.trailing_zeros() as usize;
+                pm &= pm - 1;
+                if tid < rule.num_types {
+                    pts += (rule.spec.cards[tid].score as i32)
+                        * (st.zone_counts[z as usize][tid] as i32);
+                }
+            }
+            pts
+        }
+        VarOperand::SeatAtFinishOrder(rank) => {
+            if rank < st.finish_count && (rank as usize) < MAX_SEATS {
+                st.finish_order[rank as usize] as i32
+            } else {
+                -1
+            }
+        }
+        VarOperand::InterruptSourceSeat => st.interrupt_source_seat as i32,
+        VarOperand::TrickWinnerSeat => st.trick_best_seat as i32,
+        VarOperand::TrickTupleSize => st.trick_tuple_size as i32,
+        VarOperand::TrickChainLen => st.trick_chain_len as i32,
         VarOperand::BoxHasAttrCol {
             box_addr,
             col,
             val,
         } => {
-            let (z, _) = resolve_box_addr(rule, st, box_addr, actor_override);
+            let (z, _) = resolve_box_addr(rule, st, box_addr, box_ov);
             let mut pm = st.zone_presence[z as usize];
             let mut sum = 0i32;
             while pm != 0 {
@@ -381,12 +439,35 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
             lhs,
             rhs,
             vis,
-        } => {
-            let a = eval_var_operand(rule, st, lhs, None);
-            let b = eval_var_operand(rule, st, rhs, None);
-            let res = eval_alu_binop(bin, a, b);
-            write_var_dest(rule, st, dst, res, Some(vis), None);
-        }
+        } => match dst {
+            VarDest::GlobalVar(_) => {
+                let a = eval_var_operand(rule, st, lhs, None);
+                let b = eval_var_operand(rule, st, rhs, None);
+                let res = eval_alu_binop(bin, a, b);
+                write_var_dest(rule, st, dst, res, Some(vis), None);
+            }
+            VarDest::SeatVar { target, reg } => {
+                if (reg as usize) >= MAX_SEAT_REGS {
+                    return;
+                }
+                let mask = resolve_seat_targets(rule, st, target);
+                let mut staged = [0i32; MAX_SEATS];
+                for s in 0..st.num_seats {
+                    if (mask & (1u16 << s)) != 0 {
+                        let a = eval_var_operand_lane(rule, st, lhs, None, Some(s));
+                        let b = eval_var_operand_lane(rule, st, rhs, None, Some(s));
+                        staged[s as usize] = eval_alu_binop(bin, a, b);
+                    }
+                }
+                for s in 0..st.num_seats {
+                    if (mask & (1u16 << s)) != 0 {
+                        st.seat_regs[s as usize][reg as usize] = staged[s as usize];
+                        st.seat_reg_vis[s as usize][reg as usize] =
+                            resolve_vis_mask(st, vis, Some(s), Some(s));
+                    }
+                }
+            }
+        },
         &KeeperMicroOp::ReduceSeats {
             dst,
             reg,
@@ -512,6 +593,8 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
             site,
             out_type_var,
             out_rank_var,
+            out_group_var,
+            out_score_var,
         } => {
             let sv = eval_var_operand(rule, st, site, None);
             let (z, _) = resolve_box_addr(rule, st, box_addr, None);
@@ -531,6 +614,14 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
                 let rnk = hit.map_or(-1, |t| st.eff_rank[t as usize] as i32);
                 write_var_dest(rule, st, rdst, rnk, None, None);
             }
+            if let Some(gdst) = out_group_var {
+                let grp = hit.map_or(-1, |t| st.eff_group[t as usize] as i32);
+                write_var_dest(rule, st, gdst, grp, None, None);
+            }
+            if let Some(sdst) = out_score_var {
+                let sc = hit.map_or(0, |t| rule.spec.cards[t as usize].score as i32);
+                write_var_dest(rule, st, sdst, sc, None, None);
+            }
         }
         &KeeperMicroOp::SetCurrentSeat { seat, step_offset } => {
             let base = resolve_seat_ref_public(rule, st, seat) as i32;
@@ -540,6 +631,10 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
         &KeeperMicroOp::SetTerminal { winning_group_var } => {
             if let Some(wv) = winning_group_var {
                 st.winning_group = eval_var_operand(rule, st, wv, None).clamp(-1, 127) as i8;
+            }
+            let pub_all = st.public_mask_all();
+            for s in 0..(st.num_seats as usize) {
+                st.partition_known_mask[s] = pub_all;
             }
             st.pending_mode = PendingMode::Terminal;
         }
@@ -653,14 +748,14 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
         &KeeperMicroOp::ResetSubsetRound { set_actor_to_pivot } => {
             st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot::default();
             st.consecutive_passes = 0;
-            st.opposite_tried = false;
+            st.ring_probe_tried = false;
             if set_actor_to_pivot {
                 st.current_seat = st.pivot_seat;
             }
         }
         &KeeperMicroOp::RouteAfterSubsetEmit {
             non_pivot_threshold_reg,
-            opposite_priority_offset,
+            ring_probe_offset,
             collect_staging_score,
         } => {
             let actor = st.last_action_actor;
@@ -681,11 +776,11 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
                     st.staging_score_acc = 0;
                 }
             }
-            if let Some(off) = opposite_priority_offset {
-                let opp = (actor + off) % st.num_seats;
-                if opp != actor && (st.finished_mask & (1u16 << opp)) == 0 {
-                    st.opposite_tried = true;
-                    st.current_seat = opp;
+            if let Some(off) = ring_probe_offset {
+                let probe = (actor + off) % st.num_seats;
+                if probe != actor && (st.finished_mask & (1u16 << probe)) == 0 {
+                    st.ring_probe_tried = true;
+                    st.current_seat = probe;
                     return;
                 }
             }
@@ -693,7 +788,7 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
         }
         &KeeperMicroOp::AdvanceSubsetPass {
             collect_staging_score,
-            opposite_priority_offset,
+            ring_probe_offset,
         } => {
             let actor = st.last_action_actor;
             let active_not_finished = count_unfinished_seats_public(st);
@@ -711,13 +806,13 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
                 }
                 st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot::default();
                 st.consecutive_passes = 0;
-                st.opposite_tried = false;
+                st.ring_probe_tried = false;
                 st.current_seat = if (st.finished_mask & (1u16 << owner)) != 0 {
                     find_partner_or_next_unfinished_public(st, owner)
                 } else {
                     owner
                 };
-            } else if st.opposite_tried && st.consecutive_passes == 1 {
+            } else if st.ring_probe_tried && st.consecutive_passes == 1 {
                 let mut nxt = next_unfinished_seat_public(st, owner);
                 if nxt == actor {
                     nxt = next_unfinished_seat_public(st, actor);
@@ -725,19 +820,48 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
                 st.current_seat = nxt;
             } else {
                 let mut nxt = next_unfinished_seat_public(st, actor);
-                if st.opposite_tried {
-                    if let Some(off) = opposite_priority_offset {
-                        let opp = (owner + off) % st.num_seats;
-                        if nxt == opp {
-                            nxt = next_unfinished_seat_public(st, opp);
+                if st.ring_probe_tried {
+                    if let Some(off) = ring_probe_offset {
+                        let probe = (owner + off) % st.num_seats;
+                        if nxt == probe {
+                            nxt = next_unfinished_seat_public(st, probe);
                         }
                     }
                 }
                 st.current_seat = nxt;
             }
         }
-        &KeeperMicroOp::SettleMatrix { rule: spec_m } => {
-            exec_settle_matrix(rule, st, spec_m);
+        &KeeperMicroOp::SettleBilateral {
+            weight_seat_reg,
+            unit_stake,
+            scale_by_global_mult,
+            pair_equal_sides,
+            award_pot_to_positive,
+        } => {
+            exec_settle_bilateral(
+                rule,
+                st,
+                weight_seat_reg,
+                unit_stake,
+                scale_by_global_mult,
+                pair_equal_sides,
+                award_pot_to_positive,
+            );
+        }
+        &KeeperMicroOp::MarkSeatFinished { seat } => {
+            let s = resolve_seat_ref_public(rule, st, seat);
+            if s < st.num_seats && (st.finished_mask & (1u16 << s)) == 0 {
+                st.finished_mask |= 1u16 << s;
+                st.finish_order[st.finish_count as usize] = s;
+                st.finish_count += 1;
+            }
+        }
+        &KeeperMicroOp::FlushStagingScore { to_seat } => {
+            let s = resolve_seat_ref_public(rule, st, to_seat) as usize;
+            if s < (st.num_seats as usize) && st.staging_score_acc != 0 {
+                st.captured_scores[s] = st.captured_scores[s].saturating_add(st.staging_score_acc);
+                st.staging_score_acc = 0;
+            }
         }
         &KeeperMicroOp::AdvanceNextUnfinished {
             from_interrupt_source,
@@ -801,257 +925,61 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
     }
 }
 
-fn exec_settle_matrix(rule: &CompiledRule, st: &mut VmState, spec_m: MatrixSettleSpec) {
-    match spec_m {
-        MatrixSettleSpec::PivotAsymmetricZeroSum { unit_stake } => {
-            let first_winner = st.finish_order[0];
-            let win_grp = st.partition_group[first_winner as usize];
-            st.winning_group = win_grp as i8;
-            let pivot = st.pivot_seat as usize;
-            let pivot_won = st.partition_group[pivot] == win_grp;
-            let mut raw_owed = [[0i64; MAX_SEATS]; MAX_SEATS];
-            let mut winner_mask = 0u16;
-            for s in 0..(st.num_seats as usize) {
-                if st.partition_group[s] == win_grp {
-                    winner_mask |= 1u16 << s;
-                }
-                if s == pivot {
-                    continue;
-                }
-                let edge_stake = unit_stake
-                    .saturating_mul(st.money.global_mult as i64)
-                    .saturating_mul(st.money.seat_mult[pivot] as i64)
-                    .saturating_mul(st.money.seat_mult[s] as i64);
-                if pivot_won {
-                    raw_owed[s][pivot] = edge_stake;
-                } else {
-                    raw_owed[pivot][s] = edge_stake;
-                }
-            }
-            st.money.transfer_matrix(&rule.spec.money, &raw_owed);
-            st.money.award_pot(winner_mask);
+fn exec_settle_bilateral(
+    rule: &CompiledRule,
+    st: &mut VmState,
+    weight_seat_reg: u8,
+    unit_stake: VarOperand,
+    scale_by_global_mult: bool,
+    pair_equal_sides: bool,
+    award_pot_to_positive: bool,
+) {
+    if (weight_seat_reg as usize) >= MAX_SEAT_REGS {
+        return;
+    }
+    let mut base_stake = (eval_var_operand(rule, st, unit_stake, None) as i64).max(0);
+    if scale_by_global_mult {
+        base_stake = base_stake.saturating_mul(st.money.global_mult.max(1) as i64);
+    }
+    let mut pos = [0usize; MAX_SEATS];
+    let mut neg = [0usize; MAX_SEATS];
+    let (mut np, mut nn) = (0usize, 0usize);
+    let mut pos_mask = 0u16;
+    let wreg = weight_seat_reg as usize;
+    for s in 0..(st.num_seats as usize) {
+        let w = st.seat_regs[s][wreg];
+        if w > 0 {
+            pos[np] = s;
+            np += 1;
+            pos_mask |= 1u16 << s;
+        } else if w < 0 {
+            neg[nn] = s;
+            nn += 1;
         }
-        MatrixSettleSpec::PartitionFinishOrder {
-            both_top_stake,
-            first_third_stake,
-            first_last_stake,
-        } => {
-            let first_winner = st.finish_order[0];
-            let win_grp = st.partition_group[first_winner as usize];
-            st.winning_group = win_grp as i8;
-            let mut partner_rank = 3usize;
-            for r in 1..(st.finish_count as usize) {
-                if st.partition_group[st.finish_order[r] as usize] == win_grp {
-                    partner_rank = r;
-                    break;
-                }
+    }
+    if base_stake > 0 && np > 0 && nn > 0 {
+        let mut owed = [[0i64; MAX_SEATS]; MAX_SEATS];
+        if pair_equal_sides && np == nn {
+            for i in 0..nn {
+                let u = neg[i];
+                let v = pos[i];
+                let wu = (-st.seat_regs[u][wreg]) as i64;
+                let wv = st.seat_regs[v][wreg] as i64;
+                owed[u][v] = base_stake.saturating_mul(wu).saturating_mul(wv);
             }
-            let pts = (match partner_rank {
-                1 => both_top_stake,
-                2 => first_third_stake,
-                _ => first_last_stake,
-            })
-            .saturating_mul(st.money.global_mult as i64);
-            let mut raw_owed = [[0i64; MAX_SEATS]; MAX_SEATS];
-            let mut winners = [0usize; MAX_SEATS];
-            let mut losers = [0usize; MAX_SEATS];
-            let (mut nw, mut nl) = (0usize, 0usize);
-            let mut winner_mask = 0u16;
-            for s in 0..(st.num_seats as usize) {
-                if st.partition_group[s] == win_grp {
-                    winners[nw] = s;
-                    nw += 1;
-                    winner_mask |= 1u16 << s;
-                } else {
-                    losers[nl] = s;
-                    nl += 1;
+        } else {
+            for &u in &neg[..nn] {
+                let wu = (-st.seat_regs[u][wreg]) as i64;
+                for &v in &pos[..np] {
+                    let wv = st.seat_regs[v][wreg] as i64;
+                    owed[u][v] = base_stake.saturating_mul(wu).saturating_mul(wv);
                 }
-            }
-            if nw == nl {
-                for i in 0..nl {
-                    raw_owed[losers[i]][winners[i]] = pts;
-                }
-            } else if nw > 0 {
-                let each = (pts / (nw as i64)).max(1);
-                for &l in &losers[..nl] {
-                    for &w in &winners[..nw] {
-                        raw_owed[l][w] = each;
-                    }
-                }
-            }
-            st.money.transfer_matrix(&rule.spec.money, &raw_owed);
-            st.money.award_pot(winner_mask);
-        }
-        MatrixSettleSpec::CapturedScoreDiff { stake_per_point } => {
-            if st.staging_score_acc != 0 {
-                st.captured_scores[st.last_action_actor as usize] += st.staging_score_acc;
-                st.staging_score_acc = 0;
-            }
-            let first_winner = st.finish_order[0];
-            let win_grp = st.partition_group[first_winner as usize];
-            st.winning_group = win_grp as i8;
-            let (mut win_pts, mut lose_pts) = (0i64, 0i64);
-            let mut winners = [0usize; MAX_SEATS];
-            let mut losers = [0usize; MAX_SEATS];
-            let (mut nw, mut nl) = (0usize, 0usize);
-            let mut winner_mask = 0u16;
-            for s in 0..(st.num_seats as usize) {
-                if st.partition_group[s] == win_grp {
-                    win_pts += st.captured_scores[s] as i64;
-                    winners[nw] = s;
-                    nw += 1;
-                    winner_mask |= 1u16 << s;
-                } else {
-                    lose_pts += st.captured_scores[s] as i64;
-                    losers[nl] = s;
-                    nl += 1;
-                }
-            }
-            let stake = (win_pts - lose_pts)
-                .max(1)
-                .saturating_mul(stake_per_point)
-                .saturating_mul(st.money.global_mult as i64);
-            let mut raw_owed = [[0i64; MAX_SEATS]; MAX_SEATS];
-            if nw > 0 {
-                for (idx, &l) in losers[..nl].iter().enumerate() {
-                    raw_owed[l][winners[idx % nw]] = stake;
-                }
-            }
-            st.money.transfer_matrix(&rule.spec.money, &raw_owed);
-            st.money.award_pot(winner_mask);
-        }
-        MatrixSettleSpec::ReadyPartitions { stake } => {
-            if stake > 0 {
-                let mut ready_mask = 0u16;
-                let mut unready_mask = 0u16;
-                for s in 0..st.num_seats {
-                    if (st.finished_mask & (1u16 << s)) != 0 {
-                        continue;
-                    }
-                    let hz = zone_seat_private(s) as usize;
-                    if is_ready_for_partition(rule, &st.zone_counts[hz], st.wild_mask) {
-                        ready_mask |= 1u16 << s;
-                    } else {
-                        unready_mask |= 1u16 << s;
-                    }
-                }
-                if ready_mask != 0 && unready_mask != 0 {
-                    let mut mat = [[0i64; MAX_SEATS]; MAX_SEATS];
-                    for u in 0..(st.num_seats as usize) {
-                        if (unready_mask & (1u16 << u)) != 0 {
-                            for r in 0..(st.num_seats as usize) {
-                                if (ready_mask & (1u16 << r)) != 0 {
-                                    mat[u][r] = stake;
-                                }
-                            }
-                        }
-                    }
-                    st.money.transfer_matrix(&rule.spec.money, &mat);
-                }
-            }
-            if st.finish_count == 0 {
-                st.winning_group = -1;
             }
         }
-        MatrixSettleSpec::PartitionWin { is_self, stake } => {
-            let winner = st.current_seat;
-            if st.finish_count == 0 {
-                st.winning_group = st.partition_group[winner as usize] as i8;
-            }
-            let pts = stake.saturating_mul(st.money.global_mult as i64);
-            if is_self {
-                let mut mat = [[0i64; MAX_SEATS]; MAX_SEATS];
-                for s in 0..(st.num_seats as usize) {
-                    if s as u8 != winner && (st.finished_mask & (1u16 << s)) == 0 {
-                        mat[s][winner as usize] = pts;
-                    }
-                }
-                st.money.transfer_matrix(&rule.spec.money, &mat);
-            } else {
-                let emitter = st.interrupt_source_seat;
-                st.money.transfer_single(&rule.spec.money, emitter, winner, pts);
-            }
-            st.money.award_pot(1u16 << winner);
-            if (st.finished_mask & (1u16 << winner)) == 0 {
-                st.finished_mask |= 1u16 << winner;
-                st.finish_order[st.finish_count as usize] = winner;
-                st.finish_count += 1;
-            }
-        }
-        MatrixSettleSpec::InstantAllUnfinished { stake } => {
-            if stake > 0 {
-                let actor = st.current_seat;
-                let mut mat = [[0i64; MAX_SEATS]; MAX_SEATS];
-                for s in 0..(st.num_seats as usize) {
-                    if s as u8 != actor && (st.finished_mask & (1u16 << s)) == 0 {
-                        mat[s][actor as usize] = stake;
-                    }
-                }
-                st.money.transfer_matrix(&rule.spec.money, &mat);
-            }
-        }
-        MatrixSettleSpec::DirectInterruptEdge { stake } => {
-            if stake > 0 {
-                let emitter = st.interrupt_source_seat;
-                let winner = st.current_seat;
-                st.money
-                    .transfer_single(&rule.spec.money, emitter, winner, stake);
-            }
-        }
-        MatrixSettleSpec::CapturedTrickScores {
-            aux0_mult_single,
-            aux0_mult_pair,
-            non_pivot_target_score,
-            score_step,
-            unit_stake,
-        } => {
-            crate::machine_trick::settle_captured_trick_scores(
-                rule,
-                st,
-                aux0_mult_single,
-                aux0_mult_pair,
-                non_pivot_target_score,
-                score_step,
-                unit_stake,
-            );
-        }
-        MatrixSettleSpec::WinningGroupZeroSum {
-            winning_group,
-            unit_stake,
-        } => {
-            let wg = eval_var_operand(rule, st, winning_group, None).clamp(0, 255) as u8;
-            let pub_all = st.public_mask_all();
-            for s in 0..(st.num_seats as usize) {
-                st.partition_known_mask[s] = pub_all;
-            }
-            st.winning_group = wg as i8;
-            let stake = unit_stake.saturating_mul(st.money.global_mult as i64);
-            let mut owed = [[0i64; MAX_SEATS]; MAX_SEATS];
-            let mut winners = [0usize; MAX_SEATS];
-            let mut losers = [0usize; MAX_SEATS];
-            let (mut nw, mut nl) = (0usize, 0usize);
-            let mut winner_mask = 0u16;
-            for s in 0..(st.num_seats as usize) {
-                if st.partition_group[s] == wg {
-                    winners[nw] = s;
-                    nw += 1;
-                    winner_mask |= 1u16 << s;
-                } else {
-                    losers[nl] = s;
-                    nl += 1;
-                }
-            }
-            if nw > 0 && stake > 0 {
-                let each = (stake / (nw as i64)).max(1);
-                for &l in &losers[..nl] {
-                    for &w in &winners[..nw] {
-                        owed[l][w] = each;
-                    }
-                }
-            }
-            st.money.transfer_matrix(&rule.spec.money, &owed);
-            st.money.award_pot(winner_mask);
-        }
+        st.money.transfer_matrix(&rule.spec.money, &owed);
+    }
+    if award_pot_to_positive && pos_mask != 0 {
+        st.money.award_pot(pos_mask);
     }
 }
 
@@ -1269,14 +1197,135 @@ pub fn legal_actions_player_yield(
                 out.push(VmAction::empty(ActionOp::Pass, actor));
             }
             let (tz, _) = resolve_box_addr(rule, st, target_box, Some(actor));
-            let n_sites = st.box_sites[tz as usize].max(1);
+            let lim = st.box_sites[tz as usize].max(1).min(512);
             let mut occ = [false; 512];
+            let mut occ_grp = [-1i16; 512];
             for inst in &st.instances[..(st.num_cards as usize)] {
                 if inst.zone_id == tz && (inst.site_id as usize) < 512 {
-                    occ[inst.site_id as usize] = true;
+                    let su = inst.site_id as usize;
+                    occ[su] = true;
+                    occ_grp[su] = st.eff_group[inst.type_id as usize];
                 }
             }
-            for s_id in 0..n_sites.min(512) {
+            let mut reach_ok = [false; 512];
+            if let SiteFilter::ReachableAlongGraph {
+                box_decl_slot,
+                per_seat,
+                from_site_var,
+                max_steps,
+                follow_same_dir,
+                exact_hurdles,
+                dest_occupancy,
+                exclude_occupant_group,
+            } = site_filter
+            {
+                let from_s = eval_var_operand(rule, st, from_site_var, Some(actor));
+                let excl_g = exclude_occupant_group
+                    .map(|vo| eval_var_operand(rule, st, vo, Some(actor)) as i16);
+                if from_s >= 0 && (from_s as u16) < lim {
+                    if let Some(bdecl) = rule
+                        .spec
+                        .setup
+                        .boxes
+                        .iter()
+                        .find(|b| b.slot == box_decl_slot && b.per_seat == per_seat)
+                    {
+                        let fs = from_s as u16;
+                        let max_k = max_steps.max(1);
+                        if follow_same_dir {
+                            for &(u0, v0, dir) in &bdecl.rays {
+                                if u0 != fs || v0 >= lim {
+                                    continue;
+                                }
+                                let mut cur = v0;
+                                let mut steps_taken = 1u8;
+                                let mut hurdles = 0u8;
+                                loop {
+                                    let cur_occ = occ[cur as usize];
+                                    if hurdles == exact_hurdles {
+                                        reach_ok[cur as usize] = true;
+                                    }
+                                    if cur_occ {
+                                        hurdles = hurdles.saturating_add(1);
+                                        if hurdles > exact_hurdles {
+                                            break;
+                                        }
+                                    }
+                                    if steps_taken >= max_k {
+                                        break;
+                                    }
+                                    if let Some(&(_, nxt, _)) = bdecl
+                                        .rays
+                                        .iter()
+                                        .find(|&&(ru, rv, rd)| ru == cur && rd == dir && rv < lim)
+                                    {
+                                        cur = nxt;
+                                        steps_taken += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            // Undirected graph / multi-step network traversal up to `max_k` with `<= exact_hurdles`
+                            let mut best_h = [u8::MAX; 512];
+                            let mut queue = [(0u16, 0u8, 0u8); 512];
+                            let (mut qh, mut qt) = (0usize, 0usize);
+                            best_h[fs as usize] = 0;
+                            queue[qt] = (fs, 0, 0);
+                            qt += 1;
+                            while qh < qt {
+                                let (u, dist, h_used) = queue[qh];
+                                qh += 1;
+                                if dist >= max_k {
+                                    continue;
+                                }
+                                let mut visit_nb = |v: u16| {
+                                    if v >= lim || v == fs {
+                                        return;
+                                    }
+                                    if h_used == exact_hurdles {
+                                        reach_ok[v as usize] = true;
+                                    }
+                                    let nh = h_used.saturating_add(u8::from(occ[v as usize]));
+                                    if nh <= exact_hurdles && nh < best_h[v as usize] && qt < 512 {
+                                        best_h[v as usize] = nh;
+                                        queue[qt] = (v, dist + 1, nh);
+                                        qt += 1;
+                                    }
+                                };
+                                for &(eu, ev) in &bdecl.edges {
+                                    if eu == u {
+                                        visit_nb(ev);
+                                    } else if ev == u {
+                                        visit_nb(eu);
+                                    }
+                                }
+                                for &(ru, rv, _) in &bdecl.rays {
+                                    if ru == u {
+                                        visit_nb(rv);
+                                    }
+                                }
+                            }
+                        }
+                        for s_id in 0..lim {
+                            if !reach_ok[s_id as usize] {
+                                continue;
+                            }
+                            let is_occ = occ[s_id as usize];
+                            let occ_match = match dest_occupancy {
+                                0 => !is_occ,
+                                1 => is_occ,
+                                _ => true,
+                            };
+                            let grp_match = !is_occ
+                                || excl_g.is_none_or(|eg| occ_grp[s_id as usize] != eg);
+                            reach_ok[s_id as usize] = occ_match && grp_match;
+                        }
+                    }
+                }
+            }
+            for s_id in 0..lim {
                 let is_occ = occ[s_id as usize];
                 let ok = match site_filter {
                     SiteFilter::EmptyOnly => !is_occ,
@@ -1306,6 +1355,7 @@ pub fn legal_actions_player_yield(
                                     })
                         }
                     }
+                    SiteFilter::ReachableAlongGraph { .. } => reach_ok[s_id as usize],
                 };
                 if ok {
                     let mut a = VmAction::empty(ActionOp::SelectOption, actor);
@@ -1347,9 +1397,11 @@ pub fn legal_actions_player_yield(
         &YieldDomain::VpuPartitionTurn { allow_quad_claim } => {
             let hz = zone_seat_private(actor) as usize;
             let hcounts = &st.zone_counts[hz];
-            if matches_any_partition(rule, hcounts, None, st.wild_mask) {
+            if let Some(ptier) = best_partition_tier(rule, hcounts, None, st.wild_mask) {
                 let mut a = VmAction::empty(ActionOp::DeclarePartition, actor);
                 a.param = 0;
+                a.declared_tier = ptier;
+                a.declared_key = ptier as i16;
                 a.macro_bucket = 31;
                 out.push(a);
             }
@@ -1387,10 +1439,11 @@ pub fn legal_actions_player_yield(
             let hcounts = &st.zone_counts[zone_seat_private(actor) as usize];
             let card = st.interrupt_card_type;
             out.push(VmAction::empty(ActionOp::Pass, actor));
-            if matches_any_partition(rule, hcounts, Some(card), st.wild_mask) {
+            if let Some(ptier) = best_partition_tier(rule, hcounts, Some(card), st.wild_mask) {
                 let mut a = VmAction::empty(ActionOp::DeclarePartition, actor);
                 a.param = 1;
-                a.declared_tier = 3;
+                a.declared_tier = ptier.max(1).saturating_add(2);
+                a.declared_key = ptier as i16;
                 a.macro_bucket = 31;
                 a.push_card(card, 1);
                 out.push(a);
@@ -1451,7 +1504,7 @@ pub fn legal_actions_player_yield(
             from_box,
             allow_pass,
             dynamic_attr_filter,
-            filters,
+            rules,
             ..
         } => {
             if *allow_pass || is_intr {
@@ -1483,6 +1536,14 @@ pub fn legal_actions_player_yield(
                     }
                 }
             } else {
+                let eval_site_src = |ss: SiteSource, cdef: &CardDef| -> i32 {
+                    match ss {
+                        SiteSource::Const(k) => k as i32,
+                        SiteSource::CardAttrCol(col) => read_card_col(cdef, col).max(0),
+                        SiteSource::GlobalVar(r) => st.regs.get(r as usize).copied().unwrap_or(0).max(0),
+                        _ => 0,
+                    }
+                };
                 let mut pm = st.zone_presence[src_z as usize];
                 while pm != 0 {
                     let tid = pm.trailing_zeros() as usize;
@@ -1491,170 +1552,121 @@ pub fn legal_actions_player_yield(
                         continue;
                     }
                     let cdef = &rule.spec.cards[tid];
-                    for (f_idx, flt) in filters.iter().enumerate() {
-                        if flt.match_attr0 >= 0 && cdef.attrs[0] != flt.match_attr0 {
-                            continue;
+                    for (r_idx, rl) in rules.iter().enumerate() {
+                        if let Some((col, want_v)) = rl.card_attr_eq {
+                            if read_card_col(cdef, col) != (want_v as i32) {
+                                continue;
+                            }
                         }
-                        let bypassed = flt.bypass_nonzero_reg.is_some_and(|br| {
-                            (br as usize) < MAX_SEAT_REGS
-                                && st.seat_regs[actor as usize][br as usize] > 0
+                        if let Some((cop, lhs, rhs)) = rl.actor_cond {
+                            let ok1 = eval_cmp_op(
+                                cop,
+                                eval_var_operand_lane(rule, st, lhs, Some(actor), Some(actor)),
+                                eval_var_operand_lane(rule, st, rhs, Some(actor), Some(actor)),
+                            );
+                            if !ok1 {
+                                let ok2 = rl.actor_or_cond.is_some_and(|(oc, ol, orh)| {
+                                    eval_cmp_op(
+                                        oc,
+                                        eval_var_operand_lane(rule, st, ol, Some(actor), Some(actor)),
+                                        eval_var_operand_lane(rule, st, orh, Some(actor), Some(actor)),
+                                    )
+                                });
+                                if !ok2 {
+                                    continue;
+                                }
+                            }
+                        }
+                        let max_d = rl.max_ring_dist.map(|vo| {
+                            eval_var_operand_lane(rule, st, vo, Some(actor), Some(actor)).max(1)
                         });
-                        if !bypassed {
-                            if let Some((ra, rb)) = flt.actor_reg_lt_reg {
-                                if (ra as usize) < MAX_SEAT_REGS
-                                    && (rb as usize) < MAX_SEAT_REGS
-                                    && st.seat_regs[actor as usize][ra as usize]
-                                        >= st.seat_regs[actor as usize][rb as usize]
-                                {
-                                    continue;
-                                }
-                            }
-                            if let Some((ra, bound)) = flt.actor_reg_lt_const {
-                                if (ra as usize) < MAX_SEAT_REGS
-                                    && st.seat_regs[actor as usize][ra as usize] >= bound
-                                {
-                                    continue;
-                                }
-                            }
-                        }
-                        let max_d: Option<i32> = match flt.dist_limit {
-                            DistLimit::Unbounded => None,
-                            DistLimit::MaxConst(k) => Some(k as i32),
-                            DistLimit::MaxActorSeatVar(r) => {
-                                let v = st
-                                    .seat_regs
-                                    .get(actor as usize)
-                                    .and_then(|row| row.get(r as usize).copied())
-                                    .unwrap_or(1);
-                                Some(v.max(1))
-                            }
-                        };
-                        let dist_ok = |t: u8| -> bool {
-                            max_d.is_none_or(|md| {
-                                active_ring_distance(
+                        let check_target = |t: u8| -> Option<i16> {
+                            if let Some(md) = max_d {
+                                if active_ring_distance(
                                     st,
                                     actor,
                                     t,
-                                    flt.dist_out_mod_reg,
-                                    flt.dist_in_mod_reg,
-                                ) <= md
-                            })
+                                    rl.dist_out_seat_reg,
+                                    rl.dist_in_seat_reg,
+                                ) > md
+                                {
+                                    return None;
+                                }
+                            }
+                            if let Some(tcond) = rl.target_cond {
+                                match tcond {
+                                    TargetBoxCond::AnySeatBoxNonEmpty => {
+                                        if st.zone_totals[zone_seat_private(t) as usize] == 0
+                                            && st.zone_totals[zone_seat_public(t) as usize] == 0
+                                        {
+                                            return None;
+                                        }
+                                    }
+                                    TargetBoxCond::SiteOccupancy {
+                                        box_addr,
+                                        site,
+                                        occupied,
+                                    } => {
+                                        let (bz, _) = resolve_box_addr(rule, st, box_addr, Some(t));
+                                        let sv = eval_site_src(site, cdef) as u16;
+                                        let is_occ = st.zone_totals[bz as usize] > 0
+                                            && st.instances[..(st.num_cards as usize)]
+                                                .iter()
+                                                .any(|inst| inst.zone_id == bz && inst.site_id == sv);
+                                        if is_occ != occupied {
+                                            return None;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(sreg) = rl.subtarget_within_seat_reg {
+                                let reach = st.seat_regs[t as usize]
+                                    .get(sreg as usize)
+                                    .copied()
+                                    .unwrap_or(1)
+                                    .max(1);
+                                let sub = (0..st.num_seats).find(|&v| {
+                                    v != t
+                                        && is_seat_active(st, v)
+                                        && active_ring_distance(
+                                            st,
+                                            t,
+                                            v,
+                                            rl.dist_out_seat_reg,
+                                            rl.dist_in_seat_reg,
+                                        ) <= reach
+                                })?;
+                                Some(sub as i16)
+                            } else {
+                                Some(0)
+                            }
                         };
-                        let mut push_act = |tgt: u8, sub_p: i16| {
-                            let aop = if flt.install_to_target_public_site_attr1 {
+                        let mut emit_cand = |tgt: u8, sub_p: i16| {
+                            let aop = if rl.dest_box.is_some() {
                                 ActionOp::ExposeTuple
                             } else {
                                 ActionOp::EmitSubset
                             };
                             let mut a = VmAction::empty(aop, actor);
                             a.target_seat = tgt as i8;
-                            a.param = if flt.install_to_target_public_site_attr1 {
-                                cdef.attrs[1]
-                            } else {
-                                sub_p
-                            };
-                            a.macro_bucket = ((f_idx as u8) & 15) + 1;
+                            a.param = sub_p;
+                            a.declared_tier = (r_idx as u8).saturating_add(1);
+                            a.macro_bucket = ((r_idx as u8) & 15) + 1;
                             a.declared_key = cdef.rank;
                             a.push_card(tid as u8, 1);
                             out.push(a);
                         };
-                        match flt.target_scope {
-                            TargetScope::SelfSeat => push_act(actor, 0),
-                            TargetScope::OtherActive => {
-                                for t in 0..st.num_seats {
-                                    if t != actor && is_seat_active(st, t) && dist_ok(t) {
-                                        push_act(t, 0);
-                                    }
+                        match rl.scope {
+                            TargetSeatScope::SelfSeat => {
+                                if let Some(sub_p) = check_target(actor) {
+                                    emit_cand(actor, sub_p);
                                 }
                             }
-                            TargetScope::OtherActiveNonEmpty => {
+                            TargetSeatScope::OtherActive => {
                                 for t in 0..st.num_seats {
-                                    if t != actor
-                                        && is_seat_active(st, t)
-                                        && dist_ok(t)
-                                        && (st.zone_totals[zone_seat_private(t) as usize] > 0
-                                            || st.zone_totals[zone_seat_public(t) as usize] > 0)
-                                    {
-                                        push_act(t, 0);
-                                    }
-                                }
-                            }
-                            TargetScope::OtherActiveWithPublicSite {
-                                site,
-                                occupied,
-                                require_subtarget_within_reg,
-                            } => {
-                                for t in 0..st.num_seats {
-                                    if t == actor || !is_seat_active(st, t) || !dist_ok(t) {
-                                        continue;
-                                    }
-                                    let occ = is_box_site_occupied(
-                                        rule,
-                                        st,
-                                        BoxAddr::SeatSlot {
-                                            slot: 1,
-                                            seat: SeatRef::Fixed(t),
-                                        },
-                                        site as i32,
-                                    );
-                                    if occ != occupied {
-                                        continue;
-                                    }
-                                    if let Some(rreg) = require_subtarget_within_reg {
-                                        let reach = st.seat_regs[t as usize]
-                                            .get(rreg as usize)
-                                            .copied()
-                                            .unwrap_or(1)
-                                            .max(1);
-                                        if let Some(v) = (0..st.num_seats).find(|&v| {
-                                            v != t
-                                                && is_seat_active(st, v)
-                                                && active_ring_distance(
-                                                    st,
-                                                    t,
-                                                    v,
-                                                    flt.dist_out_mod_reg,
-                                                    flt.dist_in_mod_reg,
-                                                ) <= reach
-                                        }) {
-                                            push_act(t, v as i16);
-                                        }
-                                    } else {
-                                        push_act(t, 0);
-                                    }
-                                }
-                            }
-                            TargetScope::EmptyPublicSiteFromAttr1 { self_only } => {
-                                let slot_site = cdef.attrs[1].max(0) as i32;
-                                if self_only {
-                                    let occ = is_box_site_occupied(
-                                        rule,
-                                        st,
-                                        BoxAddr::SeatSlot {
-                                            slot: 1,
-                                            seat: SeatRef::Fixed(actor),
-                                        },
-                                        slot_site,
-                                    );
-                                    if !occ {
-                                        push_act(actor, slot_site as i16);
-                                    }
-                                } else {
-                                    for t in 0..st.num_seats {
-                                        if t == actor || !is_seat_active(st, t) || !dist_ok(t) {
-                                            continue;
-                                        }
-                                        let occ = is_box_site_occupied(
-                                            rule,
-                                            st,
-                                            BoxAddr::SeatSlot {
-                                                slot: 1,
-                                                seat: SeatRef::Fixed(t),
-                                            },
-                                            slot_site,
-                                        );
-                                        if !occ {
-                                            push_act(t, slot_site as i16);
+                                    if t != actor && is_seat_active(st, t) {
+                                        if let Some(sub_p) = check_target(t) {
+                                            emit_cand(t, sub_p);
                                         }
                                     }
                                 }
@@ -1714,25 +1726,53 @@ fn apply_yield_domain(
             target_box,
             move_from_box,
             move_from_site,
+            displace_to_box,
             out_site_var,
             vis,
             ..
         } => {
             write_var_dest(rule, st, out_site_var, val, None, Some(actor));
             if val >= 0 {
+                let dst_su = val as u16;
+                let (dst_z, dst_o) = resolve_box_addr(rule, st, target_box, Some(actor));
                 if let Some(fbox) = move_from_box {
                     let (src_z, src_o) = resolve_box_addr(rule, st, fbox, Some(actor));
-                    let (dst_z, dst_o) = resolve_box_addr(rule, st, target_box, Some(actor));
                     if let Some(idx) = pick_inst_in_zone(st, src_z, move_from_site) {
+                        if let Some(dbox) = displace_to_box {
+                            let (disp_z, disp_o) = resolve_box_addr(rule, st, dbox, Some(actor));
+                            let disp_kmask = resolve_vis_mask(st, vis, dst_o, disp_o);
+                            for o_idx in 0..(st.num_cards as usize) {
+                                if o_idx != idx
+                                    && st.instances[o_idx].zone_id == dst_z
+                                    && st.instances[o_idx].site_id == dst_su
+                                {
+                                    let disp_site = compute_dst_site_id(st, disp_z, SiteSel::Any);
+                                    move_inst_direct_public(st, o_idx, disp_z, disp_kmask);
+                                    st.instances[o_idx].site_id = disp_site;
+                                }
+                            }
+                        }
                         let tid = st.instances[idx].type_id;
                         if src_z == ZONE_SOURCE && idx == (st.source_cursor as usize) {
                             st.source_cursor = st.source_cursor.saturating_add(1);
                         }
                         let kmask = resolve_vis_mask(st, vis, src_o, dst_o);
                         move_inst_direct_public(st, idx, dst_z, kmask);
-                        st.instances[idx].site_id = val as u16;
+                        st.instances[idx].site_id = dst_su;
                         if let Some(ev) = ev_cards.as_deref_mut() {
                             ev.push((tid, 1));
+                        }
+                    }
+                } else if let Some(dbox) = displace_to_box {
+                    let (disp_z, disp_o) = resolve_box_addr(rule, st, dbox, Some(actor));
+                    let disp_kmask = resolve_vis_mask(st, vis, dst_o, disp_o);
+                    for o_idx in 0..(st.num_cards as usize) {
+                        if st.instances[o_idx].zone_id == dst_z
+                            && st.instances[o_idx].site_id == dst_su
+                        {
+                            let disp_site = compute_dst_site_id(st, disp_z, SiteSel::Any);
+                            move_inst_direct_public(st, o_idx, disp_z, disp_kmask);
+                            st.instances[o_idx].site_id = disp_site;
                         }
                     }
                 }
@@ -1795,7 +1835,7 @@ fn apply_yield_domain(
                     single_type_id: action.pairs[0].0,
                 };
                 st.consecutive_passes = 0;
-                st.opposite_tried = false;
+                st.ring_probe_tried = false;
             }
         }
         &YieldDomain::VpuPartitionTurn { .. } => match action.op {
@@ -1838,7 +1878,11 @@ fn apply_yield_domain(
             let claimed_card = st.interrupt_card_type;
             st.last_action_op = action.op;
             st.last_action_actor = actor;
-            st.last_action_tier = action.declared_tier;
+            st.last_action_tier = if action.op == ActionOp::DeclarePartition {
+                (action.declared_key as u8).max(1)
+            } else {
+                action.declared_tier
+            };
             st.last_action_param = action.param;
             match (action.op, action.param) {
                 (ActionOp::DeclarePartition, _) => {
@@ -1924,6 +1968,7 @@ fn apply_yield_domain(
             from_box,
             to_box,
             vis,
+            rules,
             out_card_var,
             out_target_var,
             out_subtarget_var,
@@ -1959,30 +2004,46 @@ fn apply_yield_domain(
                     ev.push((tid, 1));
                 }
                 let (src_z, src_o) = resolve_box_addr(rule, st, *from_box, Some(actor));
-                let (dst_z, dst_o) = resolve_box_addr(rule, st, *to_box, Some(actor));
-                let kmask = resolve_vis_mask(st, *vis, src_o, dst_o);
-                if action.op == ActionOp::ExposeTuple {
-                    let slot_site = rule.spec.cards[tid as usize].attrs[1].max(0) as u16;
-                    let pub_z = zone_seat_public(tgt);
-                    for idx in 0..(st.num_cards as usize) {
-                        if st.instances[idx].zone_id == pub_z && st.instances[idx].site_id == slot_site
-                        {
-                            move_inst_direct_public(st, idx, dst_z, pub_all);
-                            st.instances[idx].site_id = 0;
+                let (def_z, def_o) = resolve_box_addr(rule, st, *to_box, Some(actor));
+                let def_kmask = resolve_vis_mask(st, *vis, src_o, def_o);
+                let matched_rl = action
+                    .declared_tier
+                    .checked_sub(1)
+                    .and_then(|ri| rules.get(ri as usize));
+                if let Some(rl) = matched_rl.filter(|r| r.dest_box.is_some()) {
+                    let dbox = rl.dest_box.unwrap();
+                    let (custom_z, custom_o) = resolve_box_addr(rule, st, dbox, Some(tgt));
+                    let custom_kmask = resolve_vis_mask(st, *vis, src_o, custom_o);
+                    let cdef = &rule.spec.cards[tid as usize];
+                    let slot_site = match rl.dest_site {
+                        SiteSource::Const(k) => k,
+                        SiteSource::CardAttrCol(col) => read_card_col(cdef, col).max(0) as u16,
+                        SiteSource::GlobalVar(r) => st.regs.get(r as usize).copied().unwrap_or(0).max(0) as u16,
+                        SiteSource::Top => compute_dst_site_id(st, custom_z, SiteSel::Top),
+                        SiteSource::Bottom => 0,
+                        SiteSource::Any => compute_dst_site_id(st, custom_z, SiteSel::Any),
+                    };
+                    if rl.displace_existing_to_default {
+                        for idx in 0..(st.num_cards as usize) {
+                            if st.instances[idx].zone_id == custom_z && st.instances[idx].site_id == slot_site {
+                                let disp_site = compute_dst_site_id(st, def_z, SiteSel::Any);
+                                move_inst_direct_public(st, idx, def_z, def_kmask);
+                                st.instances[idx].site_id = disp_site;
+                            }
                         }
                     }
                     for idx in 0..(st.num_cards as usize) {
                         if st.instances[idx].zone_id == src_z && st.instances[idx].type_id == tid {
-                            move_inst_direct_public(st, idx, pub_z, pub_all);
+                            move_inst_direct_public(st, idx, custom_z, custom_kmask);
                             st.instances[idx].site_id = slot_site;
                             break;
                         }
                     }
                 } else {
-                    let dst_site = compute_dst_site_id(st, dst_z, SiteSel::Any);
+                    let dst_site = compute_dst_site_id(st, def_z, SiteSel::Any);
                     for idx in 0..(st.num_cards as usize) {
                         if st.instances[idx].zone_id == src_z && st.instances[idx].type_id == tid {
-                            move_inst_direct_public(st, idx, dst_z, kmask);
+                            move_inst_direct_public(st, idx, def_z, def_kmask);
                             st.instances[idx].site_id = dst_site;
                             break;
                         }

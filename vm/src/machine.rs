@@ -22,6 +22,7 @@ pub fn new_episode_with_carry(rule: &CompiledRule, seed: u64, carry: &MatchCarry
     let bal = (!carry.money_balances.is_empty()).then_some(carry.money_balances.as_slice());
     let mut rng = FastRng::from_seed(seed);
     let mut st = VmState::zeroed();
+    st.rng_state = rng.next_u64() ^ 0xD1B5_4A32_D192_ED03;
     let n = rule.spec.num_seats;
     st.num_seats = n;
     st.active_mask = (1u16 << n) - 1;
@@ -33,6 +34,7 @@ pub fn new_episode_with_carry(rule: &CompiledRule, seed: u64, carry: &MatchCarry
         }
     }
     deal_and_reset_zones(rule, &mut st, &mut rng);
+    st.rng_state ^= rng.next_u64();
     crate::machine_automaton::apply_match_carry(&mut st, carry);
     refresh_dynamic_attrs(rule, &mut st);
     st.block_pc = 0;
@@ -48,6 +50,7 @@ pub fn new_episode_with_balances(
 ) -> VmState {
     let mut rng = FastRng::from_seed(seed);
     let mut st = VmState::zeroed();
+    st.rng_state = rng.next_u64() ^ 0xD1B5_4A32_D192_ED03;
     let n = rule.spec.num_seats;
     st.num_seats = n;
     st.active_mask = (1u16 << n) - 1;
@@ -62,6 +65,7 @@ pub fn new_episode_with_balances(
     }
 
     deal_and_reset_zones(rule, &mut st, &mut rng);
+    st.rng_state ^= rng.next_u64();
 
     st.block_pc = 0;
     enter_block(rule, &mut st, 0);
@@ -375,16 +379,37 @@ pub fn enter_block_public(rule: &CompiledRule, st: &mut VmState, target_pc: u8) 
 
 #[inline(always)]
 pub fn resolve_seat_ref_public(rule: &CompiledRule, st: &VmState, sr: SeatRef) -> u8 {
-    resolve_seat_ref(rule, st, sr)
+    resolve_seat_ref_with_iter(rule, st, sr, None)
+}
+
+#[inline(always)]
+pub fn resolve_seat_ref_iter_public(
+    rule: &CompiledRule,
+    st: &VmState,
+    sr: SeatRef,
+    iter_seat: Option<u8>,
+) -> u8 {
+    resolve_seat_ref_with_iter(rule, st, sr, iter_seat)
 }
 
 #[inline(always)]
 fn resolve_seat_ref(rule: &CompiledRule, st: &VmState, sr: SeatRef) -> u8 {
+    resolve_seat_ref_with_iter(rule, st, sr, None)
+}
+
+#[inline(always)]
+fn resolve_seat_ref_with_iter(
+    rule: &CompiledRule,
+    st: &VmState,
+    sr: SeatRef,
+    iter_seat: Option<u8>,
+) -> u8 {
     let n = st.num_seats.max(1);
     match sr {
         SeatRef::Fixed(s) => s.min(n - 1),
         SeatRef::CurrentActor => st.current_seat.min(n - 1),
         SeatRef::PivotSeat => st.pivot_seat.min(n - 1),
+        SeatRef::IterSeat => iter_seat.unwrap_or(st.current_seat).min(n - 1),
         SeatRef::PriorOrderIndex(rel) => {
             let order = &rule.spec.setup.prior_order;
             if order.is_empty() {

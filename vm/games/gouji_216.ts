@@ -58,7 +58,7 @@ export default defineProgram({
       allowPass: true,
       scaleMinTier: 3,
       lockedCardIds: [0],
-      oppositePriorityOffset: 3,
+      ringProbeOffset: 3,
       finishAllInGroup: true,
       transfer: Transfers.groupFinishOrder(30, 20, 10),
     }),

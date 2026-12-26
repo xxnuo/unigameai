@@ -44,7 +44,7 @@ struct GpuRuleHeader {
     pad_cfg0: u32,
     pad_cfg1: u32,
 
-    cfg_ops: array<vec4<i32>, 128>,
+    cfg_ops: array<vec4<i32>, 256>,
 }
 
 struct GpuCardMeta {
@@ -104,10 +104,27 @@ fn add_hand_count(hands: ptr<function, array<u32, 128>>, seat: u32, tid: u32, de
     (*hands)[idx] = ((*hands)[idx] & clear_mask) | (nxt << shift);
 }
 
-fn gpu_resolve_sr(code: i32, cur_s: u32, piv_s: u32, n_seats: u32) -> u32 {
+fn gpu_resolve_sr(code: i32, cur_s: u32, piv_s: u32, iter_s: u32, n_seats: u32, regs: ptr<function, array<i32, 16>>) -> u32 {
     if (code == 10) { return cur_s % n_seats; }
     if (code == 11) { return piv_s % n_seats; }
+    if (code == 12) { return iter_s % n_seats; }
+    if (code >= 20) { return u32(clamp((*regs)[u32(clamp(code - 20, 0, 15))], 0, i32(n_seats) - 1)); }
     return u32(clamp(code, 0, i32(n_seats) - 1));
+}
+
+fn gpu_alu_bin(op_code: i32, lv: i32, rv: i32) -> i32 {
+    if (op_code == 0) { return lv + rv; }
+    if (op_code == 1) { return lv - rv; }
+    if (op_code == 2) { return lv * rv; }
+    if (op_code == 3) { return select(0, lv / rv, rv != 0); }
+    if (op_code == 4) { return select(0, ((lv % rv) + abs(rv)) % abs(rv), rv != 0); }
+    if (op_code == 5) { return min(lv, rv); }
+    if (op_code == 6) { return max(lv, rv); }
+    if (op_code == 7) { return lv & rv; }
+    if (op_code == 8) { return lv | rv; }
+    if (op_code == 9) { return select(0, 1, lv == rv); }
+    if (op_code == 10) { return select(0, 1, lv > rv); }
+    return select(0, 1, lv >= rv);
 }
 
 fn gpu_eval_cs(cs: i32, s: u32, regs: ptr<function, array<i32, 16>>, sregs: ptr<function, array<i32, 32>>) -> u32 {
@@ -120,6 +137,7 @@ fn gpu_eval_vo(
     code: i32,
     cur_s: u32,
     piv_s: u32,
+    iter_s: u32,
     n_seats: u32,
     redeals: u32,
     aux0_rem: u32,
@@ -135,22 +153,22 @@ fn gpu_eval_vo(
     if (code < 1001000) { return (*regs)[u32(clamp(code - 1000000, 0, 15))]; }
     if (code < 1002000) {
         let rem = code - 1001000;
-        let s = gpu_resolve_sr(rem / 16, cur_s, piv_s, n_seats);
+        let s = gpu_resolve_sr(rem / 16, cur_s, piv_s, iter_s, n_seats, regs);
         let r = u32(clamp(rem % 16, 0, 7));
         return (*sregs)[s * 8u + r];
     }
-    if (code < 1003000) { return (*bal)[gpu_resolve_sr(code - 1002000, cur_s, piv_s, n_seats)]; }
+    if (code < 1003000) { return (*bal)[gpu_resolve_sr(code - 1002000, cur_s, piv_s, iter_s, n_seats, regs)]; }
     if (code == 1003000) { return pot; }
     if (code == 1004000) { return i32(n_seats); }
-    if (code < 1006000) { return i32(gpu_resolve_sr(code - 1005000, cur_s, piv_s, n_seats)); }
+    if (code < 1006000) { return i32(gpu_resolve_sr(code - 1005000, cur_s, piv_s, iter_s, n_seats, regs)); }
     if (code == 1006000) { return i32(redeals); }
     if (code == 1007000) { return last_act.x; }
     if (code == 1008000) { return last_act.y; }
     if (code == 1009000) { return last_act.z; }
     if (code == 1010000) { return last_act.w; }
     if (code == 1011100) { return i32(aux0_rem); }
-    if (code < 1012000) { return i32((*htot)[gpu_resolve_sr(code - 1011000, cur_s, piv_s, n_seats)]); }
-    if (code < 1013000) { return i32((*teams)[gpu_resolve_sr(code - 1012000, cur_s, piv_s, n_seats)]); }
+    if (code < 1012000) { return i32((*htot)[gpu_resolve_sr(code - 1011000, cur_s, piv_s, iter_s, n_seats, regs)]); }
+    if (code < 1013000) { return i32((*teams)[gpu_resolve_sr(code - 1012000, cur_s, piv_s, iter_s, n_seats, regs)]); }
     return 0;
 }
 
@@ -524,7 +542,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         var pc: i32 = 0;
         var do_redeal = false;
-        for (var cfg_guard = 0u; cfg_guard < 160u; cfg_guard = cfg_guard + 1u) {
+        var call_ret_pc = array<i32, 8>(255, 255, 255, 255, 255, 255, 255, 255);
+        var call_saved_s = array<i32, 8>(-1, -1, -1, -1, -1, -1, -1, -1);
+        var call_sp: u32 = 0u;
+        for (var cfg_guard = 0u; cfg_guard < 256u; cfg_guard = cfg_guard + 1u) {
             if (pc < 0 || u32(pc) >= rule.num_cfg_blocks) { break; }
             let w0 = rule.cfg_ops[u32(pc) * 2u];
             let w1 = rule.cfg_ops[u32(pc) * 2u + 1u];
@@ -536,18 +557,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (gk == 0) { cond = i32(rule.prior_order_len) >= w1.x; }
                 else if (gk == 1) { cond = regs[u32(clamp(w1.x, 0, 15))] >= w1.y; }
                 else if (gk == 2) {
-                    let gs = gpu_resolve_sr(w1.x, cur_s, piv_s, n_seats);
+                    let gs = gpu_resolve_sr(w1.x, cur_s, piv_s, cur_s, n_seats, &regs);
                     cond = seat_regs[gs * 8u + u32(clamp(w1.y, 0, 7))] >= w1.z;
                 }
                 else if (gk == 3) {
-                    cond = team_id[gpu_resolve_sr(w1.x, cur_s, piv_s, n_seats)] == team_id[gpu_resolve_sr(w1.y, cur_s, piv_s, n_seats)];
+                    cond = team_id[gpu_resolve_sr(w1.x, cur_s, piv_s, cur_s, n_seats, &regs)] == team_id[gpu_resolve_sr(w1.y, cur_s, piv_s, cur_s, n_seats, &regs)];
                 }
                 else if (gk == 4) {
-                    let gs = gpu_resolve_sr(w1.x, cur_s, piv_s, n_seats);
+                    let gs = gpu_resolve_sr(w1.x, cur_s, piv_s, cur_s, n_seats, &regs);
                     cond = i32(get_hand_count(&hands, gs, u32(max(0, w1.y)))) >= w1.z;
                 }
                 else if (gk == 14) {
-                    let gs = gpu_resolve_sr(w1.x, cur_s, piv_s, n_seats);
+                    let gs = gpu_resolve_sr(w1.x, cur_s, piv_s, cur_s, n_seats, &regs);
                     let gt = team_id[gs];
                     var sum_c = 0;
                     for (var s = 0u; s < n_seats; s = s + 1u) {
@@ -556,8 +577,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     cond = sum_c >= w1.z;
                 }
                 else if (gk == 5) {
-                    let lv = gpu_eval_vo(w1.y, cur_s, piv_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
-                    let rv = gpu_eval_vo(w1.z, cur_s, piv_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
+                    let lv = gpu_eval_vo(w1.y, cur_s, piv_s, cur_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
+                    let rv = gpu_eval_vo(w1.z, cur_s, piv_s, cur_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
                     if (w1.x == 0) { cond = lv == rv; }
                     else if (w1.x == 1) { cond = lv != rv; }
                     else if (w1.x == 2) { cond = lv < rv; }
@@ -566,7 +587,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     else { cond = lv >= rv; }
                 }
                 if (cond && w1.w >= 0) {
-                    piv_s = gpu_resolve_sr(w1.w, cur_s, piv_s, n_seats);
+                    piv_s = gpu_resolve_sr(w1.w, cur_s, piv_s, cur_s, n_seats, &regs);
                     cur_s = piv_s;
                 }
                 pc = select(w0.w, w0.z, cond);
@@ -578,42 +599,59 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let srg = u32(clamp(w0.z, 0, 7)); let tc = w1.x;
                     for (var s = 0u; s < n_seats; s = s + 1u) {
                         var hit = tc == 0;
-                        if (tc >= 100 && tc < 200) { hit = s == gpu_resolve_sr(tc - 100, cur_s, piv_s, n_seats); }
-                        else if (tc >= 200) { hit = s != gpu_resolve_sr(tc - 200, cur_s, piv_s, n_seats); }
+                        if (tc >= 100 && tc < 200) { hit = s == gpu_resolve_sr(tc - 100, cur_s, piv_s, s, n_seats, &regs); }
+                        else if (tc >= 200) { hit = s != gpu_resolve_sr(tc - 200, cur_s, piv_s, s, n_seats, &regs); }
                         if (hit) {
                             let idx = s * 8u + srg;
                             seat_regs[idx] = select(w1.y, seat_regs[idx] + w1.y, sk == 3);
                         }
                     }
                 } else if (sk == 5) {
-                    let lv = gpu_eval_vo(w1.y, cur_s, piv_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
-                    let rv = gpu_eval_vo(w1.z, cur_s, piv_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
-                    var res = 0;
-                    if (w1.x == 0) { res = lv + rv; }
-                    else if (w1.x == 1) { res = lv - rv; }
-                    else if (w1.x == 2) { res = lv * rv; }
-                    else if (w1.x == 3) { res = select(0, lv / rv, rv != 0); }
-                    else if (w1.x == 4) { res = select(0, ((lv % rv) + abs(rv)) % abs(rv), rv != 0); }
-                    else if (w1.x == 5) { res = min(lv, rv); }
-                    else { res = max(lv, rv); }
-                    if (w0.z >= 100) {
+                    if (w0.z >= 1000) {
+                        var out_buf = array<i32, 4>(0, 0, 0, 0);
+                        var excl: i32 = -1;
+                        var dr = 0u;
+                        if (w0.z >= 1100) {
+                            let rem = w0.z - 1100;
+                            excl = i32(gpu_resolve_sr(rem / 16, cur_s, piv_s, cur_s, n_seats, &regs));
+                            dr = u32(clamp(rem % 16, 0, 7));
+                        } else {
+                            dr = u32(clamp(w0.z - 1000, 0, 7));
+                        }
+                        for (var s = 0u; s < n_seats; s = s + 1u) {
+                            if (i32(s) != excl) {
+                                let lv_s = gpu_eval_vo(w1.y, cur_s, piv_s, s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
+                                let rv_s = gpu_eval_vo(w1.z, cur_s, piv_s, s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
+                                out_buf[s] = gpu_alu_bin(w1.x, lv_s, rv_s);
+                            }
+                        }
+                        for (var s = 0u; s < n_seats; s = s + 1u) {
+                            if (i32(s) != excl) {
+                                seat_regs[s * 8u + dr] = out_buf[s];
+                            }
+                        }
+                    } else if (w0.z >= 100) {
                         let rem = w0.z - 100;
-                        let ds = gpu_resolve_sr(rem / 16, cur_s, piv_s, n_seats);
+                        let ds = gpu_resolve_sr(rem / 16, cur_s, piv_s, cur_s, n_seats, &regs);
                         let dr = u32(clamp(rem % 16, 0, 7));
-                        seat_regs[ds * 8u + dr] = res;
+                        let lv = gpu_eval_vo(w1.y, cur_s, piv_s, ds, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
+                        let rv = gpu_eval_vo(w1.z, cur_s, piv_s, ds, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
+                        seat_regs[ds * 8u + dr] = gpu_alu_bin(w1.x, lv, rv);
                     } else {
-                        regs[u32(clamp(w0.z, 0, 15))] = res;
+                        let lv = gpu_eval_vo(w1.y, cur_s, piv_s, cur_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
+                        let rv = gpu_eval_vo(w1.z, cur_s, piv_s, cur_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
+                        regs[u32(clamp(w0.z, 0, 15))] = gpu_alu_bin(w1.x, lv, rv);
                     }
                 } else if (sk == 6) {
-                    let base_s = select(cur_s, gpu_resolve_sr(w1.x, cur_s, piv_s, n_seats), w1.x >= 0);
+                    let base_s = select(cur_s, gpu_resolve_sr(w1.x, cur_s, piv_s, cur_s, n_seats, &regs), w1.x >= 0);
                     cur_s = u32(((i32(base_s) + w0.z) % i32(n_seats) + i32(n_seats)) % i32(n_seats));
                 } else if (sk == 7) {
                     let grp = u32(max(0, w0.z));
                     let tc = w1.x;
                     for (var s = 0u; s < n_seats; s = s + 1u) {
                         var hit = tc == 0;
-                        if (tc >= 100 && tc < 200) { hit = s == gpu_resolve_sr(tc - 100, cur_s, piv_s, n_seats); }
-                        else if (tc >= 200) { hit = s != gpu_resolve_sr(tc - 200, cur_s, piv_s, n_seats); }
+                        if (tc >= 100 && tc < 200) { hit = s == gpu_resolve_sr(tc - 100, cur_s, piv_s, s, n_seats, &regs); }
+                        else if (tc >= 200) { hit = s != gpu_resolve_sr(tc - 200, cur_s, piv_s, s, n_seats, &regs); }
                         if (hit) {
                             team_id[s] = grp;
                             if (w1.y != 0) { piv_s = s; }
@@ -627,9 +665,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         if (w1.y != 0) { piv_s = us; }
                     }
                 } else if (sk == 9) {
-                    let fv = max(1, gpu_eval_vo(w1.y, cur_s, piv_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id));
+                    let fv = max(1, gpu_eval_vo(w1.y, cur_s, piv_s, cur_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id));
                     if (w1.x >= 0) {
-                        let ts = gpu_resolve_sr(w1.x, cur_s, piv_s, n_seats);
+                        let ts = gpu_resolve_sr(w1.x, cur_s, piv_s, cur_s, n_seats, &regs);
                         seat_mult[ts] = min(i32(rule.mult_cap), select(seat_mult[ts] * fv, max(seat_mult[ts], fv), w0.z != 0));
                     } else {
                         mult = min(rule.mult_cap, u32(select(i32(mult) * fv, max(i32(mult), fv), w0.z != 0)));
@@ -652,7 +690,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 pc = w0.w;
             } else if (op_t == 6) {
                 if (w0.y == -1) {
-                    let dst_s = gpu_resolve_sr(w0.z, cur_s, piv_s, n_seats);
+                    let dst_s = gpu_resolve_sr(w0.z, cur_s, piv_s, cur_s, n_seats, &regs);
                     for (var b = 0u; b < aux0_rem; b = b + 1u) {
                         add_hand_count(&hands, dst_s, deck[aux0_start + b], 1);
                         hand_totals[dst_s] = hand_totals[dst_s] + 1u;
@@ -670,7 +708,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
                 if (w1.z >= 0) {
-                    piv_s = gpu_resolve_sr(w1.z, cur_s, piv_s, n_seats);
+                    piv_s = gpu_resolve_sr(w1.z, cur_s, piv_s, cur_s, n_seats, &regs);
                     cur_s = piv_s;
                 }
                 pc = w0.w;
@@ -684,7 +722,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let span = u32(max(1, w1.z - w1.y + 1));
                     let rv = w1.y + i32(rng_bounded(&rng, span));
                     if (w0.y == 1) { regs[u32(clamp(w0.z, 0, 15))] = rv; }
-                    else { let gs = gpu_resolve_sr(w1.x, cur_s, piv_s, n_seats); seat_regs[gs * 8u + u32(clamp(w0.z, 0, 7))] = rv; }
+                    else { let gs = gpu_resolve_sr(w1.x, cur_s, piv_s, cur_s, n_seats, &regs); seat_regs[gs * 8u + u32(clamp(w0.z, 0, 7))] = rv; }
                 }
                 pc = w0.w;
             } else if (op_t == 8) {
@@ -698,8 +736,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         hand_totals[s] = hand_totals[s] - mv; tmp_totals[s] = tmp_totals[s] + mv;
                     }
                 } else {
-                    let src_s = gpu_resolve_sr(w1.y, cur_s, piv_s, n_seats);
-                    let dst_s = gpu_resolve_sr(w1.z, cur_s, piv_s, n_seats);
+                    let src_s = gpu_resolve_sr(w1.y, cur_s, piv_s, cur_s, n_seats, &regs);
+                    let dst_s = gpu_resolve_sr(w1.z, cur_s, piv_s, cur_s, n_seats, &regs);
                     steps = steps + 1u;
                     let lo = min(hand_totals[src_s], gpu_eval_cs(w0.z, src_s, &regs, &seat_regs));
                     let hi = clamp(gpu_eval_cs(w1.x, src_s, &regs, &seat_regs), lo, hand_totals[src_s]);
@@ -709,7 +747,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         hand_totals[src_s] = hand_totals[src_s] - mv; hand_totals[dst_s] = hand_totals[dst_s] + mv;
                     }
                     if (w1.w >= 0) {
-                        piv_s = gpu_resolve_sr(w1.w, cur_s, piv_s, n_seats);
+                        piv_s = gpu_resolve_sr(w1.w, cur_s, piv_s, cur_s, n_seats, &regs);
                         cur_s = piv_s;
                     }
                 }
@@ -726,7 +764,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     var chosen_op = 0;
                     if (shape == 0) {
                         let max_p = max(1, w0.z);
-                        let cur_min = gpu_eval_vo(w1.x, s, piv_s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
+                        let cur_min = gpu_eval_vo(w1.x, s, piv_s, s, n_seats, redeals, aux0_rem, pot, last_act, &regs, &seat_regs, &money_bal, &hand_totals, &team_id);
                         let allow_p = (w1.z & 1) != 0;
                         let icid = (w1.z >> 8) & 0xFF;
                         let icnt = u32((w1.z >> 16) & 0xFF);
@@ -764,6 +802,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     gpu_write_out_var(w1.w, s, chosen_t, &regs, &seat_regs);
                 }
                 pc = w0.w;
+            } else if (op_t == 10) {
+                if (call_sp < 8u) {
+                    call_ret_pc[call_sp] = w0.w;
+                    call_saved_s[call_sp] = select(-1, i32(cur_s), w0.y != 0);
+                    call_sp = call_sp + 1u;
+                    pc = w0.z;
+                } else {
+                    pc = w0.w;
+                }
+            } else if (op_t == 11) {
+                if (call_sp > 0u) {
+                    call_sp = call_sp - 1u;
+                    let sv_s = call_saved_s[call_sp];
+                    if (sv_s >= 0) { cur_s = u32(sv_s) % n_seats; }
+                    pc = call_ret_pc[call_sp];
+                } else {
+                    pc = w0.z;
+                }
             } else {
                 break;
             }

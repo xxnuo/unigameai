@@ -231,3 +231,9 @@ pub struct VmAction {
    - 彻底删除 `src/machine_targeted.rs`、`CardBehaviorKind` 与 `ResponseFrame` 影子栈，卡牌静态扩展属性统一为 `CardDef.attrs: [i16; 4]` 整数 ROM 列，配合通用关系选择域 `YieldDomain::BoxItemTarget` 与容器抽样回收指令 `RandomMicroOp::DrawBox` 在外部 TypeScript 完成全部定向交互、装备落位与多级响应栈。
 2. **零拷贝批量张量 C-ABI（`libunigame_vm.so`）**：
    - `unigame_batch_encode` 并行编码 `[B, max_seq_len]` `uint16` 观测序列（严格落于闭集 `0..1024`）、`[B, max_actions, 16]` `uint16` 候选动作 Token 与 `[B, max_actions]` `uint8` 合法掩码，零字符串分配，供 PyTorch / NumPy / C++ 搜索器直连。
+
+## 7. `v1.1.0` 形式化随机流、精确信息集确定化与秩 1 双边结算公理
+
+- **FOSG 机会节点独立性**：环境状态显式携带 `rng_state: u64`，每次自然转移 $T_{\text{nature}}(s) \to s'$ 通过双射 SplitMix64 步进派生子流，确保搜索树任意分支在相同 `step_count` 下采样相互独立的机会分支。
+- **信息集零泄露一致性重采样**：给定观察者 $i$ 的信息集 $I_i(s)$，`resample_hidden_for_observer` 在未知物理牌与受推理掩码约束的槽位间求解精确二分图最大匹配（MRV + Kuhn 增广路），并在未公开座位间重排 `partition_group` 及按 `RollVar` 域重采样隐藏寄存器，严格保证重采样世界 $s' \in I_i(s)$ 且不泄露任何真实底牌、暗身份或暗骰点数。
+- **秩 1 双边零和结算（`SettleBilateral`）**：任意阵营/名次/抓分/胡牌结算统一表达为外部 `AluCompute(IterSeat)` 生成的有符号权重向量 $w \in \mathbb{Z}^N$，对所有 $w_u < 0 < w_v$（或等规模配对 $u_k \to v_k$）构造应付矩阵 $M_{u,v} = \text{stake} \cdot (-w_u) \cdot w_v$ 并交由 `MoneyLedger::transfer_matrix` 统一施加破产下界与防以小博大封顶。

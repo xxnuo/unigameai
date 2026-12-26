@@ -253,7 +253,7 @@ pub struct VmState {
     pub current_seat: u8,
     pub step_dir: i8,
     pub consecutive_passes: u8,
-    pub opposite_tried: bool,
+    pub ring_probe_tried: bool,
 
     // Episode redeal counter & last-action status registers (inspected by RISC GuardJump / KeeperOp)
     pub redeal_count: u8,
@@ -287,6 +287,8 @@ pub struct VmState {
 
     pub step_count: u16,
     pub winning_group: i8,
+    /// Advancing 64-bit episode / search-particle PRNG state for Nature (`RandomOp`) nodes.
+    pub rng_state: u64,
 }
 
 impl VmState {
@@ -333,7 +335,7 @@ impl VmState {
             current_seat: 0,
             step_dir: 1,
             consecutive_passes: 0,
-            opposite_tried: false,
+            ring_probe_tried: false,
             redeal_count: 0,
             last_action_op: ActionOp::Pass,
             last_action_actor: 0,
@@ -358,7 +360,18 @@ impl VmState {
             frame_stack: [CallFrame::default(); MAX_CALL_FRAMES],
             step_count: 0,
             winning_group: -1,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
         }
+    }
+
+    /// Advances `self.rng_state` (SplitMix64) and derives an independent `FastRng` stream for a Nature transition.
+    #[inline(always)]
+    pub fn fork_rng(&mut self) -> crate::simd_ops::FastRng {
+        let mut z = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.rng_state = z;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        crate::simd_ops::FastRng::from_seed(z ^ (z >> 31))
     }
 
     #[inline(always)]
