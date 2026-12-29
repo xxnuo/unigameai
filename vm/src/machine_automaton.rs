@@ -360,7 +360,7 @@ pub fn exec_random_op(rule: &CompiledRule, st: &mut VmState, op: &RandomMicroOp)
             st.pivot_seat = pivot;
             st.current_seat = pivot;
             for (role_idx, &seat_usize) in perm[..n].iter().enumerate() {
-                st.partition_group[seat_usize] = role_groups.get(role_idx).copied().unwrap_or(0);
+                st.partition_group[seat_usize] = role_groups.get(role_idx).unwrap_or(0);
                 st.partition_known_mask[seat_usize] = if role_idx == 0 && *pivot_public {
                     pub_all
                 } else {

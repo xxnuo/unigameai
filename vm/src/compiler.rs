@@ -14,11 +14,132 @@ use crate::ir::*;
 
 pub const BLOCK_HALT: u8 = u8::MAX;
 
+/// Cache-line-aligned `Copy` schedule descriptor with pre-linked return PC (`BLOCK_HALT` = none).
+#[derive(Clone, Copy, Debug)]
+pub enum CompiledSchedule {
+    Single(SeatRef),
+    SimultaneousAll,
+    PriorityInterrupt {
+        origin_seat: SeatRef,
+        push_return_pc: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledBoardSiteSpec {
+    pub target_box: BoxAddr,
+    pub site_filter: SiteFilter,
+    pub move_from_box: Option<BoxAddr>,
+    pub move_from_site: SiteSel,
+    pub displace_to_box: Option<BoxAddr>,
+    pub allow_pass: bool,
+    pub out_site_var: VarDest,
+    pub vis: BoxVisSpec,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledBoxTargetSpec {
+    pub from_box: BoxAddr,
+    pub to_box: BoxAddr,
+    pub vis: BoxVisSpec,
+    pub allow_pass: bool,
+    pub dynamic_attr_filter: Option<(u8, VarOperand)>,
+    pub rule_start: u16,
+    pub rule_len: u8,
+    pub mask_slot: u8,
+    pub has_site_occ_cond: bool,
+    pub out_card_var: VarDest,
+    pub out_target_var: Option<VarDest>,
+    pub out_subtarget_var: Option<VarDest>,
+}
+
+/// Zero-heap `Copy` yield domain descriptor referencing flat side tables in `CompiledRule`.
+#[derive(Clone, Copy, Debug)]
+pub enum CompiledYieldDomain {
+    IntRange {
+        min_val: VarOperand,
+        max_val: VarOperand,
+        step_unit: i32,
+        allow_pass: bool,
+        out_var: VarDest,
+    },
+    DiscreteOptions {
+        opt_start: u16,
+        opt_len: u8,
+        allow_pass: bool,
+        instant_max_if_card_count: Option<(u8, u8)>,
+        out_var: VarDest,
+        out_tier_var: Option<VarDest>,
+    },
+    BoardSite(u16),
+    VpuSubsetCompare {
+        allow_pass: bool,
+        collect_staging_score: bool,
+    },
+    VpuPartitionTurn {
+        allow_quad_claim: bool,
+    },
+    VpuPartitionClaim {
+        chain_groups_mask: u16,
+        chain_next_seat_only: bool,
+        allow_triplet_claim: bool,
+        allow_quad_claim: bool,
+    },
+    VpuGroupTrickPlay {
+        dominant_group: i16,
+    },
+    BoxItemTarget(u16),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CompiledBlockKind {
+    GuardJump {
+        cond: GuardCond,
+        set_pivot_on_true: Option<SeatRef>,
+    },
+    KeeperOp(KeeperMicroOp),
+    RandomOp(RandomMicroOp),
+    PlayerSelect {
+        mode: PlayerScheduleMode,
+        from_box: BoxAddr,
+        to_box: BoxAddr,
+        selector: ItemSelector,
+        vis: BoxVisSpec,
+        set_group_reg_from_last: Option<u8>,
+        set_pivot_to: Option<SeatRef>,
+        record_to_seat_mask_var: Option<u8>,
+    },
+    CallSub {
+        restore_actor: bool,
+    },
+    RetSub,
+    PlayerYield {
+        schedule: CompiledSchedule,
+        domain: CompiledYieldDomain,
+    },
+}
+
+/// Contiguous L1-cache-friendly `Copy` RISC instruction (`<= 56` bytes, zero `String`, zero `Vec`).
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledBlock {
+    pub e0: u8,
+    pub e1: u8,
+    pub kind: CompiledBlockKind,
+}
+
 #[derive(Clone, Debug)]
 pub struct CompiledRule {
     pub spec: RuleSpec,
     /// Pre-linked `(primary_next_pc, alt_else_pc)` for each `BlockSpec` (`BLOCK_HALT` terminates).
     pub block_edges: Vec<(u8, u8)>,
+    /// Flat `Copy` RISC bytecode stream executed by `machine.rs` hot loops without AST pointer chasing.
+    pub bytecode: Vec<CompiledBlock>,
+    pub compiled_options: Vec<DiscreteOptionSpec>,
+    pub compiled_board_sites: Vec<CompiledBoardSiteSpec>,
+    pub compiled_box_targets: Vec<CompiledBoxTargetSpec>,
+    pub compiled_target_rules: Vec<ItemTargetRule>,
+    pub compiled_target_type_masks: Vec<[u32; MAX_TYPES]>,
+    pub sorted_partition_patterns: Vec<PartitionPatternSpec>,
     pub lowered_ir: Vec<IrOp>,
     pub num_types: usize,
     pub total_cards: u16,
@@ -236,10 +357,232 @@ impl CompiledRule {
         let rule_probe = Self::pass2_compute_probe(&spec, total_cards);
         let lowered_ir = Self::pass3_lower_ir_ops(&spec, &block_edges);
 
+        let mut sorted_partition_patterns = spec.partition_patterns.clone();
+        sorted_partition_patterns.sort_by_key(|p| std::cmp::Reverse(p.tier()));
+
+        let label_to_pc: HashMap<&str, u8> = spec
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id.as_str(), i as u8))
+            .collect();
+        let mut bytecode = Vec::with_capacity(spec.blocks.len());
+        let mut compiled_options = Vec::new();
+        let mut compiled_board_sites = Vec::new();
+        let mut compiled_box_targets = Vec::new();
+        let mut compiled_target_rules = Vec::new();
+        let mut compiled_target_type_masks: Vec<[u32; MAX_TYPES]> = Vec::new();
+
+        for (pc, blk) in spec.blocks.iter().enumerate() {
+            let (e0, e1) = block_edges[pc];
+            let kind = match &blk.kind {
+                BlockKind::GuardJump {
+                    cond,
+                    set_pivot_on_true,
+                    ..
+                } => CompiledBlockKind::GuardJump {
+                    cond: *cond,
+                    set_pivot_on_true: *set_pivot_on_true,
+                },
+                BlockKind::KeeperOp { op, .. } => CompiledBlockKind::KeeperOp(*op),
+                BlockKind::RandomOp { op, .. } => CompiledBlockKind::RandomOp(*op),
+                BlockKind::PlayerSelect {
+                    mode,
+                    from_box,
+                    to_box,
+                    selector,
+                    vis,
+                    set_group_reg_from_last,
+                    set_pivot_to,
+                    record_to_seat_mask_var,
+                    ..
+                } => CompiledBlockKind::PlayerSelect {
+                    mode: *mode,
+                    from_box: *from_box,
+                    to_box: *to_box,
+                    selector: *selector,
+                    vis: *vis,
+                    set_group_reg_from_last: *set_group_reg_from_last,
+                    set_pivot_to: *set_pivot_to,
+                    record_to_seat_mask_var: *record_to_seat_mask_var,
+                },
+                BlockKind::CallSub { restore_actor, .. } => CompiledBlockKind::CallSub {
+                    restore_actor: *restore_actor,
+                },
+                BlockKind::RetSub { .. } => CompiledBlockKind::RetSub,
+                BlockKind::PlayerYield {
+                    schedule, domain, ..
+                } => {
+                    let c_sched = match schedule {
+                        YieldSchedule::Single(sr) => CompiledSchedule::Single(*sr),
+                        YieldSchedule::SimultaneousAll => CompiledSchedule::SimultaneousAll,
+                        YieldSchedule::PriorityInterrupt {
+                            origin_seat,
+                            push_return_block,
+                            ..
+                        } => CompiledSchedule::PriorityInterrupt {
+                            origin_seat: *origin_seat,
+                            push_return_pc: push_return_block
+                                .as_deref()
+                                .and_then(|lbl| label_to_pc.get(lbl).copied())
+                                .unwrap_or(BLOCK_HALT),
+                        },
+                    };
+                    let c_dom = match domain {
+                        &YieldDomain::IntRange {
+                            min_val,
+                            max_val,
+                            step_unit,
+                            allow_pass,
+                            out_var,
+                        } => CompiledYieldDomain::IntRange {
+                            min_val,
+                            max_val,
+                            step_unit,
+                            allow_pass,
+                            out_var,
+                        },
+                        YieldDomain::DiscreteOptions {
+                            options,
+                            allow_pass,
+                            instant_max_if_card_count,
+                            out_var,
+                            out_tier_var,
+                        } => {
+                            let opt_start = compiled_options.len() as u16;
+                            let opt_len = options.len().min(255) as u8;
+                            compiled_options.extend_from_slice(&options[..(opt_len as usize)]);
+                            CompiledYieldDomain::DiscreteOptions {
+                                opt_start,
+                                opt_len,
+                                allow_pass: *allow_pass,
+                                instant_max_if_card_count: *instant_max_if_card_count,
+                                out_var: *out_var,
+                                out_tier_var: *out_tier_var,
+                            }
+                        }
+                        &YieldDomain::BoardSite {
+                            target_box,
+                            site_filter,
+                            move_from_box,
+                            move_from_site,
+                            displace_to_box,
+                            allow_pass,
+                            out_site_var,
+                            vis,
+                        } => {
+                            let idx = compiled_board_sites.len() as u16;
+                            compiled_board_sites.push(CompiledBoardSiteSpec {
+                                target_box,
+                                site_filter,
+                                move_from_box,
+                                move_from_site,
+                                displace_to_box,
+                                allow_pass,
+                                out_site_var,
+                                vis,
+                            });
+                            CompiledYieldDomain::BoardSite(idx)
+                        }
+                        &YieldDomain::VpuSubsetCompare {
+                            allow_pass,
+                            collect_staging_score,
+                        } => CompiledYieldDomain::VpuSubsetCompare {
+                            allow_pass,
+                            collect_staging_score,
+                        },
+                        &YieldDomain::VpuPartitionTurn { allow_quad_claim } => {
+                            CompiledYieldDomain::VpuPartitionTurn { allow_quad_claim }
+                        }
+                        &YieldDomain::VpuPartitionClaim {
+                            chain_groups_mask,
+                            chain_next_seat_only,
+                            allow_triplet_claim,
+                            allow_quad_claim,
+                        } => CompiledYieldDomain::VpuPartitionClaim {
+                            chain_groups_mask,
+                            chain_next_seat_only,
+                            allow_triplet_claim,
+                            allow_quad_claim,
+                        },
+                        &YieldDomain::VpuGroupTrickPlay { dominant_group } => {
+                            CompiledYieldDomain::VpuGroupTrickPlay { dominant_group }
+                        }
+                        YieldDomain::BoxItemTarget {
+                            from_box,
+                            to_box,
+                            vis,
+                            allow_pass,
+                            dynamic_attr_filter,
+                            rules,
+                            out_card_var,
+                            out_target_var,
+                            out_subtarget_var,
+                        } => {
+                            let rule_start = compiled_target_rules.len() as u16;
+                            let rule_len = rules.len().min(32) as u8;
+                            let r_slice = &rules[..(rule_len as usize)];
+                            compiled_target_rules.extend_from_slice(r_slice);
+                            let mut tmask = [0u32; MAX_TYPES];
+                            for cdef in &spec.cards {
+                                let mut m = 0u32;
+                                for (ri, rl) in r_slice.iter().enumerate() {
+                                    let ok = match rl.card_attr_eq {
+                                        None => true,
+                                        Some((col, want_v)) => {
+                                            crate::machine_isa::read_card_col(cdef, col)
+                                                == (want_v as i32)
+                                        }
+                                    };
+                                    if ok {
+                                        m |= 1u32 << ri;
+                                    }
+                                }
+                                tmask[cdef.id as usize] = m;
+                            }
+                            let mask_slot = compiled_target_type_masks.len().min(255) as u8;
+                            compiled_target_type_masks.push(tmask);
+                            let has_site_occ_cond = r_slice.iter().any(|rl| {
+                                matches!(rl.target_cond, Some(TargetBoxCond::SiteOccupancy { .. }))
+                            });
+                            let bt_idx = compiled_box_targets.len() as u16;
+                            compiled_box_targets.push(CompiledBoxTargetSpec {
+                                from_box: *from_box,
+                                to_box: *to_box,
+                                vis: *vis,
+                                allow_pass: *allow_pass,
+                                dynamic_attr_filter: *dynamic_attr_filter,
+                                rule_start,
+                                rule_len,
+                                mask_slot,
+                                has_site_occ_cond,
+                                out_card_var: *out_card_var,
+                                out_target_var: *out_target_var,
+                                out_subtarget_var: *out_subtarget_var,
+                            });
+                            CompiledYieldDomain::BoxItemTarget(bt_idx)
+                        }
+                    };
+                    CompiledBlockKind::PlayerYield {
+                        schedule: c_sched,
+                        domain: c_dom,
+                    }
+                }
+            };
+            bytecode.push(CompiledBlock { e0, e1, kind });
+        }
+
         let mut compiled = Self {
             num_types: spec.cards.len(),
             spec,
             block_edges,
+            bytecode,
+            compiled_options,
+            compiled_board_sites,
+            compiled_box_targets,
+            compiled_target_rules,
+            compiled_target_type_masks,
+            sorted_partition_patterns,
             lowered_ir,
             total_cards,
             expected_type_counts,
@@ -505,11 +848,11 @@ impl CompiledRule {
                             }
                         }
                         KeeperMicroOp::ConfigCardMask { card_ids, .. } => {
-                            for &cid in card_ids {
-                                if (cid as usize) >= k_types {
+                            if let Some(mx) = card_ids.max_raw_id {
+                                if (mx as usize) >= k_types {
                                     return Err(format!(
                                         "Pass1 Error in block '{}': mask card_id {} >= {}",
-                                        blk.id, cid, k_types
+                                        blk.id, mx, k_types
                                     ));
                                 }
                             }

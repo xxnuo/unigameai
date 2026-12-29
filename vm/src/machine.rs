@@ -2,7 +2,7 @@
 //! Dispatches strictly over `GuardJump`, `KeeperOp`, `RandomOp`, `PlayerSelect`, `CallSub`, `RetSub`, and `PlayerYield`
 //! with ZERO composite game-loop macro blocks and ZERO heap allocations on `step_fast` / `rollout_to_end`.
 
-use crate::compiler::{CompiledRule, BLOCK_HALT};
+use crate::compiler::{CompiledBlockKind, CompiledRule, CompiledSchedule, BLOCK_HALT};
 use crate::ir::*;
 use crate::money::MoneyLedger;
 
@@ -528,24 +528,25 @@ fn eval_guard_cond(rule: &CompiledRule, st: &VmState, cond: GuardCond) -> bool {
 
 fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
     let mut hops = 0usize;
+    let bc = &rule.bytecode;
+    let bc_len = bc.len();
     loop {
         if st.pending_mode == PendingMode::Terminal
             || target_pc == BLOCK_HALT
-            || (target_pc as usize) >= rule.spec.blocks.len()
+            || (target_pc as usize) >= bc_len
             || hops > 4096
         {
             st.pending_mode = PendingMode::Terminal;
             return;
         }
         st.block_pc = target_pc;
-        let pc_usize = target_pc as usize;
-        let (e_then, e_else) = rule.block_edges[pc_usize];
+        let cb = &bc[target_pc as usize];
+        let (e_then, e_else) = (cb.e0, cb.e1);
 
-        match &rule.spec.blocks[pc_usize].kind {
-            BlockKind::GuardJump {
+        match &cb.kind {
+            CompiledBlockKind::GuardJump {
                 cond,
                 set_pivot_on_true,
-                ..
             } => {
                 if eval_guard_cond(rule, st, *cond) {
                     if let Some(sr) = *set_pivot_on_true {
@@ -559,7 +560,7 @@ fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
                 }
                 hops += 1;
             }
-            BlockKind::KeeperOp { op, .. } => {
+            CompiledBlockKind::KeeperOp(op) => {
                 crate::machine_automaton::exec_keeper_op(rule, st, op);
                 if st.pending_mode == PendingMode::Terminal {
                     return;
@@ -567,26 +568,24 @@ fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
                 target_pc = e_then;
                 hops += 1;
             }
-            BlockKind::RandomOp { op, .. } => {
+            CompiledBlockKind::RandomOp(op) => {
                 crate::machine_automaton::exec_random_op(rule, st, op);
                 target_pc = e_then;
                 hops += 1;
             }
-            BlockKind::PlayerSelect { mode, .. } => {
+            CompiledBlockKind::PlayerSelect { mode, .. } => {
                 crate::machine_automaton::enter_player_select(rule, st, *mode);
                 return;
             }
-            BlockKind::CallSub { restore_actor, .. } => {
+            CompiledBlockKind::CallSub { restore_actor } => {
                 target_pc = crate::machine_isa::exec_call_sub(st, e_then, e_else, *restore_actor);
                 hops += 1;
             }
-            BlockKind::RetSub { .. } => {
+            CompiledBlockKind::RetSub => {
                 target_pc = crate::machine_isa::exec_ret_sub(st, e_then);
                 hops += 1;
             }
-            BlockKind::PlayerYield {
-                schedule, domain, ..
-            } => {
+            CompiledBlockKind::PlayerYield { schedule, domain } => {
                 crate::machine_isa::enter_player_yield(rule, st, schedule, domain);
                 return;
             }
@@ -595,29 +594,29 @@ fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
 }
 
 pub fn keeper_complete(rule: &CompiledRule, st: &mut VmState) {
+    let bc = &rule.bytecode;
     loop {
         if st.pending_mode == PendingMode::Terminal || st.step_count >= rule.spec.max_steps_guard {
             st.pending_mode = PendingMode::Terminal;
             return;
         }
         let pc = st.block_pc as usize;
-        if pc >= rule.spec.blocks.len() {
+        if pc >= bc.len() {
             st.pending_mode = PendingMode::Terminal;
             return;
         }
-        let next_pc = rule.block_edges[pc].0;
-
-        match &rule.spec.blocks[pc].kind {
-            BlockKind::PlayerSelect {
+        let cb = &bc[pc];
+        match &cb.kind {
+            CompiledBlockKind::PlayerSelect {
                 mode: PlayerScheduleMode::SimultaneousAll,
                 ..
             }
-            | BlockKind::PlayerYield {
-                schedule: YieldSchedule::SimultaneousAll,
+            | CompiledBlockKind::PlayerYield {
+                schedule: CompiledSchedule::SimultaneousAll,
                 ..
             } => {
                 if st.barrier_pending_mask == 0 {
-                    enter_block(rule, st, next_pc);
+                    enter_block(rule, st, cb.e0);
                     continue;
                 }
                 st.current_seat = st.barrier_pending_mask.trailing_zeros() as u8;
@@ -634,13 +633,16 @@ pub fn legal_actions(rule: &CompiledRule, st: &VmState, out: &mut Vec<VmAction>)
         return;
     }
     let pc = st.block_pc as usize;
-    match &rule.spec.blocks[pc].kind {
-        BlockKind::GuardJump { .. }
-        | BlockKind::KeeperOp { .. }
-        | BlockKind::RandomOp { .. }
-        | BlockKind::CallSub { .. }
-        | BlockKind::RetSub { .. } => {}
-        BlockKind::PlayerSelect {
+    if pc >= rule.bytecode.len() {
+        return;
+    }
+    match &rule.bytecode[pc].kind {
+        CompiledBlockKind::GuardJump { .. }
+        | CompiledBlockKind::KeeperOp(_)
+        | CompiledBlockKind::RandomOp(_)
+        | CompiledBlockKind::CallSub { .. }
+        | CompiledBlockKind::RetSub => {}
+        CompiledBlockKind::PlayerSelect {
             mode,
             from_box,
             selector,
@@ -650,9 +652,7 @@ pub fn legal_actions(rule: &CompiledRule, st: &VmState, out: &mut Vec<VmAction>)
                 rule, st, *mode, *from_box, selector, out,
             );
         }
-        BlockKind::PlayerYield {
-            schedule, domain, ..
-        } => {
+        CompiledBlockKind::PlayerYield { schedule, domain } => {
             crate::machine_isa::legal_actions_player_yield(rule, st, schedule, domain, out);
         }
     }
@@ -675,15 +675,16 @@ pub fn step_fast(
     st.last_action_param = action.param;
 
     let pc = st.block_pc as usize;
-    let (next_pc, alt_pc) = rule.block_edges[pc];
+    let cb = &rule.bytecode[pc];
+    let (next_pc, alt_pc) = (cb.e0, cb.e1);
 
-    match &rule.spec.blocks[pc].kind {
-        BlockKind::GuardJump { .. }
-        | BlockKind::KeeperOp { .. }
-        | BlockKind::RandomOp { .. }
-        | BlockKind::CallSub { .. }
-        | BlockKind::RetSub { .. } => {}
-        BlockKind::PlayerSelect {
+    match &cb.kind {
+        CompiledBlockKind::GuardJump { .. }
+        | CompiledBlockKind::KeeperOp(_)
+        | CompiledBlockKind::RandomOp(_)
+        | CompiledBlockKind::CallSub { .. }
+        | CompiledBlockKind::RetSub => {}
+        CompiledBlockKind::PlayerSelect {
             mode,
             from_box,
             to_box,
@@ -708,9 +709,7 @@ pub fn step_fast(
                 ev_cards,
             );
         }
-        BlockKind::PlayerYield {
-            schedule, domain, ..
-        } => {
+        CompiledBlockKind::PlayerYield { schedule, domain } => {
             crate::machine_isa::step_player_yield(
                 rule, st, action, schedule, domain, next_pc, alt_pc, ev_cards,
             );

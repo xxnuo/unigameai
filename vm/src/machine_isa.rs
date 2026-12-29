@@ -4,7 +4,7 @@
 //! 3. Physical Container `site_id` Indexed, Ordered (`Top` / `Bottom`) & Graph-Edge (`edges`) Addressing
 //! 4. Multi-Domain & VPU Vector `PlayerYield` (`IntRange`, `DiscreteOptions`, `BoardSite`, `Vpu*`)
 
-use crate::compiler::{CompiledRule, BLOCK_HALT};
+use crate::compiler::{CompiledBoardSiteSpec, CompiledBoxTargetSpec, CompiledRule, CompiledSchedule, CompiledYieldDomain, BLOCK_HALT};
 use crate::ir::*;
 use crate::machine::{
     count_unfinished_seats_public, enter_block_public, expose_zone_to_mask_public,
@@ -733,16 +733,10 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
             is_reveal_on_emit,
             card_ids,
         } => {
-            let mut m = 0u128;
-            for &id in card_ids {
-                if (id as usize) < MAX_TYPES {
-                    m |= 1u128 << id;
-                }
-            }
             if *is_reveal_on_emit {
-                st.reveal_emit_mask = m;
+                st.reveal_emit_mask = card_ids.mask();
             } else {
-                st.locked_mask = m;
+                st.locked_mask = card_ids.mask();
             }
         }
         &KeeperMicroOp::ResetSubsetRound { set_actor_to_pivot } => {
@@ -1036,24 +1030,24 @@ fn seat_has_partition_claim(
 pub fn enter_player_yield(
     rule: &CompiledRule,
     st: &mut VmState,
-    schedule: &YieldSchedule,
-    domain: &YieldDomain,
+    schedule: &CompiledSchedule,
+    domain: &CompiledYieldDomain,
 ) {
     match schedule {
-        YieldSchedule::Single(sr) => {
+        CompiledSchedule::Single(sr) => {
             st.pending_mode = PendingMode::Sequential;
             st.current_seat = resolve_seat_ref_public(rule, st, *sr);
         }
-        YieldSchedule::SimultaneousAll => {
+        CompiledSchedule::SimultaneousAll => {
             st.pending_mode = PendingMode::SimultaneousBarrier;
             st.barrier_pending_mask = st.active_mask;
             st.current_seat = st.barrier_pending_mask.trailing_zeros() as u8;
         }
-        YieldSchedule::PriorityInterrupt { origin_seat, .. } => {
+        CompiledSchedule::PriorityInterrupt { origin_seat, .. } => {
             let orig = resolve_seat_ref_public(rule, st, *origin_seat);
             st.pending_mode = PendingMode::PriorityInterrupt;
             st.interrupt_source_seat = orig;
-            if !matches!(domain, YieldDomain::VpuPartitionClaim { .. })
+            if !matches!(domain, CompiledYieldDomain::VpuPartitionClaim { .. })
                 || st.interrupt_pending_mask == 0
             {
                 st.interrupt_pending_mask = st.active_mask;
@@ -1068,19 +1062,19 @@ pub fn enter_player_yield(
 pub fn legal_actions_player_yield(
     rule: &CompiledRule,
     st: &VmState,
-    schedule: &YieldSchedule,
-    domain: &YieldDomain,
+    schedule: &CompiledSchedule,
+    domain: &CompiledYieldDomain,
     out: &mut Vec<VmAction>,
 ) {
     let actor = match schedule {
-        YieldSchedule::Single(_) => st.current_seat,
-        YieldSchedule::SimultaneousAll => st.barrier_pending_mask.trailing_zeros() as u8,
-        YieldSchedule::PriorityInterrupt { .. } => st.interrupt_pending_mask.trailing_zeros() as u8,
+        CompiledSchedule::Single(_) => st.current_seat,
+        CompiledSchedule::SimultaneousAll => st.barrier_pending_mask.trailing_zeros() as u8,
+        CompiledSchedule::PriorityInterrupt { .. } => st.interrupt_pending_mask.trailing_zeros() as u8,
     };
-    let is_intr = matches!(schedule, YieldSchedule::PriorityInterrupt { .. });
+    let is_intr = matches!(schedule, CompiledSchedule::PriorityInterrupt { .. });
 
     match domain {
-        &YieldDomain::IntRange {
+        &CompiledYieldDomain::IntRange {
             min_val,
             max_val,
             step_unit,
@@ -1129,12 +1123,14 @@ pub fn legal_actions_player_yield(
                 out.push(VmAction::empty(ActionOp::Pass, actor));
             }
         }
-        YieldDomain::DiscreteOptions {
-            options,
+        CompiledYieldDomain::DiscreteOptions {
+            opt_start,
+            opt_len,
             allow_pass,
             instant_max_if_card_count,
             ..
         } => {
+            let options = &rule.compiled_options[(*opt_start as usize)..((*opt_start as usize) + (*opt_len as usize))];
             let max_opt_param = options.iter().map(|o| o.param).max().unwrap_or(1);
             let mut must_max = false;
             if let Some((cid, req_c)) = *instant_max_if_card_count {
@@ -1187,12 +1183,13 @@ pub fn legal_actions_player_yield(
                 }
             }
         }
-        &YieldDomain::BoardSite {
-            target_box,
-            site_filter,
-            allow_pass,
-            ..
-        } => {
+        &CompiledYieldDomain::BoardSite(bs_idx) => {
+            let CompiledBoardSiteSpec {
+                target_box,
+                site_filter,
+                allow_pass,
+                ..
+            } = rule.compiled_board_sites[bs_idx as usize];
             if allow_pass || is_intr {
                 out.push(VmAction::empty(ActionOp::Pass, actor));
             }
@@ -1370,7 +1367,7 @@ pub fn legal_actions_player_yield(
                 out.push(VmAction::empty(ActionOp::Pass, actor));
             }
         }
-        &YieldDomain::VpuSubsetCompare { allow_pass, .. } => {
+        &CompiledYieldDomain::VpuSubsetCompare { allow_pass, .. } => {
             let hz = zone_seat_private(actor) as usize;
             generate_subset_actions(
                 rule,
@@ -1394,7 +1391,7 @@ pub fn legal_actions_player_yield(
                 out.push(VmAction::empty(ActionOp::Pass, actor));
             }
         }
-        &YieldDomain::VpuPartitionTurn { allow_quad_claim } => {
+        &CompiledYieldDomain::VpuPartitionTurn { allow_quad_claim } => {
             let hz = zone_seat_private(actor) as usize;
             let hcounts = &st.zone_counts[hz];
             if let Some(ptier) = best_partition_tier(rule, hcounts, None, st.wild_mask) {
@@ -1430,7 +1427,7 @@ pub fn legal_actions_player_yield(
                 pm &= pm - 1;
             }
         }
-        &YieldDomain::VpuPartitionClaim {
+        &CompiledYieldDomain::VpuPartitionClaim {
             chain_groups_mask,
             chain_next_seat_only,
             allow_triplet_claim,
@@ -1497,16 +1494,21 @@ pub fn legal_actions_player_yield(
                 }
             }
         }
-        &YieldDomain::VpuGroupTrickPlay { dominant_group } => {
+        &CompiledYieldDomain::VpuGroupTrickPlay { dominant_group } => {
             crate::machine_trick::legal_actions_trick_follow(rule, st, dominant_group, out);
         }
-        YieldDomain::BoxItemTarget {
-            from_box,
-            allow_pass,
-            dynamic_attr_filter,
-            rules,
-            ..
-        } => {
+        &CompiledYieldDomain::BoxItemTarget(bt_idx) => {
+            let CompiledBoxTargetSpec {
+                ref from_box,
+                ref allow_pass,
+                ref dynamic_attr_filter,
+                ref rule_start,
+                ref rule_len,
+                ref mask_slot,
+                ref has_site_occ_cond,
+                ..
+            } = rule.compiled_box_targets[bt_idx as usize];
+            let rules = &rule.compiled_target_rules[(*rule_start as usize)..((*rule_start as usize) + (*rule_len as usize))];
             if *allow_pass || is_intr {
                 out.push(VmAction::empty(ActionOp::Pass, actor));
             }
@@ -1544,6 +1546,15 @@ pub fn legal_actions_player_yield(
                         _ => 0,
                     }
                 };
+                let mut zone_site_occ = [0u16; MAX_ZONES];
+                if *has_site_occ_cond {
+                    for inst in &st.instances[..(st.num_cards as usize)] {
+                        if (inst.site_id as usize) < 16 {
+                            zone_site_occ[inst.zone_id as usize] |= 1u16 << inst.site_id;
+                        }
+                    }
+                }
+                let type_masks = &rule.compiled_target_type_masks[*mask_slot as usize];
                 let mut pm = st.zone_presence[src_z as usize];
                 while pm != 0 {
                     let tid = pm.trailing_zeros() as usize;
@@ -1552,12 +1563,11 @@ pub fn legal_actions_player_yield(
                         continue;
                     }
                     let cdef = &rule.spec.cards[tid];
-                    for (r_idx, rl) in rules.iter().enumerate() {
-                        if let Some((col, want_v)) = rl.card_attr_eq {
-                            if read_card_col(cdef, col) != (want_v as i32) {
-                                continue;
-                            }
-                        }
+                    let mut rmask = type_masks[tid];
+                    while rmask != 0 {
+                        let r_idx = rmask.trailing_zeros() as usize;
+                        rmask &= rmask - 1;
+                        let rl = &rules[r_idx];
                         if let Some((cop, lhs, rhs)) = rl.actor_cond {
                             let ok1 = eval_cmp_op(
                                 cop,
@@ -1609,10 +1619,14 @@ pub fn legal_actions_player_yield(
                                     } => {
                                         let (bz, _) = resolve_box_addr(rule, st, box_addr, Some(t));
                                         let sv = eval_site_src(site, cdef) as u16;
-                                        let is_occ = st.zone_totals[bz as usize] > 0
-                                            && st.instances[..(st.num_cards as usize)]
-                                                .iter()
-                                                .any(|inst| inst.zone_id == bz && inst.site_id == sv);
+                                        let is_occ = if sv < 16 {
+                                            (zone_site_occ[bz as usize] & (1u16 << sv)) != 0
+                                        } else {
+                                            st.zone_totals[bz as usize] > 0
+                                                && st.instances[..(st.num_cards as usize)]
+                                                    .iter()
+                                                    .any(|inst| inst.zone_id == bz && inst.site_id == sv)
+                                        };
                                         if is_occ != occupied {
                                             return None;
                                         }
@@ -1687,7 +1701,7 @@ fn apply_yield_domain(
     st: &mut VmState,
     actor: u8,
     action: VmAction,
-    domain: &YieldDomain,
+    domain: &CompiledYieldDomain,
     mut ev_cards: Option<&mut Vec<(u8, u8)>>,
 ) {
     st.last_action_op = action.op;
@@ -1704,10 +1718,10 @@ fn apply_yield_domain(
     };
 
     match domain {
-        &YieldDomain::IntRange { out_var, .. } => {
+        &CompiledYieldDomain::IntRange { out_var, .. } => {
             write_var_dest(rule, st, out_var, val, None, Some(actor));
         }
-        &YieldDomain::DiscreteOptions {
+        &CompiledYieldDomain::DiscreteOptions {
             out_var,
             out_tier_var,
             ..
@@ -1722,15 +1736,16 @@ fn apply_yield_domain(
                 write_var_dest(rule, st, t_dst, tv, None, Some(actor));
             }
         }
-        &YieldDomain::BoardSite {
-            target_box,
-            move_from_box,
-            move_from_site,
-            displace_to_box,
-            out_site_var,
-            vis,
-            ..
-        } => {
+        &CompiledYieldDomain::BoardSite(bs_idx) => {
+            let CompiledBoardSiteSpec {
+                target_box,
+                move_from_box,
+                move_from_site,
+                displace_to_box,
+                out_site_var,
+                vis,
+                ..
+            } = rule.compiled_board_sites[bs_idx as usize];
             write_var_dest(rule, st, out_site_var, val, None, Some(actor));
             if val >= 0 {
                 let dst_su = val as u16;
@@ -1778,7 +1793,7 @@ fn apply_yield_domain(
                 }
             }
         }
-        &YieldDomain::VpuSubsetCompare {
+        &CompiledYieldDomain::VpuSubsetCompare {
             allow_pass,
             collect_staging_score,
         } => {
@@ -1838,7 +1853,7 @@ fn apply_yield_domain(
                 st.ring_probe_tried = false;
             }
         }
-        &YieldDomain::VpuPartitionTurn { .. } => match action.op {
+        &CompiledYieldDomain::VpuPartitionTurn { .. } => match action.op {
             ActionOp::DeclarePartition => {}
             ActionOp::ExposeTuple => {
                 let tid = action.pairs[0].0;
@@ -1874,7 +1889,7 @@ fn apply_yield_domain(
             }
             _ => {}
         },
-        &YieldDomain::VpuPartitionClaim { .. } => {
+        &CompiledYieldDomain::VpuPartitionClaim { .. } => {
             let claimed_card = st.interrupt_card_type;
             st.last_action_op = action.op;
             st.last_action_actor = actor;
@@ -1955,7 +1970,7 @@ fn apply_yield_domain(
                 _ => {}
             }
         }
-        &YieldDomain::VpuGroupTrickPlay { dominant_group } => {
+        &CompiledYieldDomain::VpuGroupTrickPlay { dominant_group } => {
             crate::machine_trick::apply_vpu_group_trick_play(
                 rule,
                 st,
@@ -1964,16 +1979,19 @@ fn apply_yield_domain(
                 ev_cards,
             );
         }
-        YieldDomain::BoxItemTarget {
-            from_box,
-            to_box,
-            vis,
-            rules,
-            out_card_var,
-            out_target_var,
-            out_subtarget_var,
-            ..
-        } => {
+        &CompiledYieldDomain::BoxItemTarget(bt_idx) => {
+            let CompiledBoxTargetSpec {
+                ref from_box,
+                ref to_box,
+                ref vis,
+                ref rule_start,
+                ref rule_len,
+                ref out_card_var,
+                ref out_target_var,
+                ref out_subtarget_var,
+                ..
+            } = rule.compiled_box_targets[bt_idx as usize];
+            let rules = &rule.compiled_target_rules[(*rule_start as usize)..((*rule_start as usize) + (*rule_len as usize))];
             if action.op == ActionOp::Pass || action.num_pairs == 0 {
                 write_var_dest(rule, st, *out_card_var, -1, None, Some(actor));
                 if let Some(tv) = *out_target_var {
@@ -2059,19 +2077,19 @@ pub fn step_player_yield(
     rule: &CompiledRule,
     st: &mut VmState,
     action: VmAction,
-    schedule: &YieldSchedule,
-    domain: &YieldDomain,
+    schedule: &CompiledSchedule,
+    domain: &CompiledYieldDomain,
     next_pc: u8,
     alt_pc: u8,
     ev_cards: Option<&mut Vec<(u8, u8)>>,
 ) {
     let actor = action.actor;
     match schedule {
-        YieldSchedule::Single(_) => {
+        CompiledSchedule::Single(_) => {
             apply_yield_domain(rule, st, actor, action, domain, ev_cards);
             enter_block_public(rule, st, next_pc);
         }
-        YieldSchedule::SimultaneousAll => {
+        CompiledSchedule::SimultaneousAll => {
             apply_yield_domain(rule, st, actor, action, domain, ev_cards);
             st.barrier_pending_mask &= !(1u16 << actor);
             if st.barrier_pending_mask == 0 {
@@ -2080,10 +2098,9 @@ pub fn step_player_yield(
                 st.current_seat = st.barrier_pending_mask.trailing_zeros() as u8;
             }
         }
-        YieldSchedule::PriorityInterrupt {
+        CompiledSchedule::PriorityInterrupt {
             origin_seat,
-            push_return_block,
-            ..
+            push_return_pc,
         } => {
             st.interrupt_pending_mask &= !(1u16 << actor);
             if action.op != ActionOp::Pass {
@@ -2108,17 +2125,11 @@ pub fn step_player_yield(
                 st.pending_mode = PendingMode::Sequential;
                 st.current_seat = winner;
                 apply_yield_domain(rule, st, winner, win_act, domain, ev_cards);
-                if let Some(ret_lbl) = push_return_block {
-                    let ret_pc = rule
-                        .spec
-                        .blocks
-                        .iter()
-                        .position(|b| &b.id == ret_lbl)
-                        .map_or(alt_pc, |i| i as u8);
+                if *push_return_pc != BLOCK_HALT {
                     let d = st.frame_depth as usize;
                     if d < MAX_CALL_FRAMES {
                         st.frame_stack[d] = CallFrame {
-                            return_pc: ret_pc,
+                            return_pc: *push_return_pc,
                             saved_actor,
                             restore_actor: true,
                             pad: 0,

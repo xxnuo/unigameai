@@ -95,8 +95,11 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{R-NaD}}(\pi_\theta, p_V) + \la
 
 ---
 
-## 5. 下一阶段待推进工程议题（Next Engineering Milestones）
+## 5. 已落地里程碑与下一阶段工程议题
 
-1. **敲定 `Rule DSL / Canonical IR` 的最小字节码 Schema（Protobuf / Rust `enum` 定义）**，并编写首批 6 个跨家族基准规则文件（三人斗地主、二人让牌斗地主、天地癞子不洗牌、掼蛋、川麻血战定缺、无限注德州扑克）做 VM 单元测试对齐；
-2. **实现 Rust / C++ `Zone-Multiset VM` 原型（通过 `PyO3` / `pybind11` 暴露 Python 接口）**，实测单核每秒合法动作枚举与随机推演吞吐（目标 `>= 50,000 steps/s`）；
-3. **构建 `Rule Fuzzer` 与小规模验证实验（Phase 0 Proof-of-Concept）**：在 3~4 款简化规则 + 随机合成规则上训练 `~15M` 的 `UniCardLM`，对一款**训练期完全留空的未见规则（如跑得快或二人让牌场）**做 `0 ~ 5s` 零样本盲测，定量验证零游戏标签泛化曲线。
+- **已完成（`unigame-vm v1.2.0`）**：
+  1. **纯 7-Block RISC + 3-VPU + `64B` 单缓存行扁平字节码虚拟机**：14 款跨品类外部 TypeScript 博弈全部通过守恒、零和与 FOSG 隐藏掩码校验，单核 `0.26M ~ 5.49M steps/s`（远超 `50,000 steps/s` 目标两个数量级），核显异构峰值达 **`58.33M steps/s`**。
+  2. **通用零先验信息集蒙特卡洛树搜索引擎（`vm/src/search.rs`）**：已完整落地 §3.2/§3.3 的 L0 唯一必应步瞬时响应、`fork_determinized_worlds`（MRV + Kuhn 精确二分图零作弊暗牌/暗阵营/暗摇点重采样）、HyperPlay `1/|A_legal|` `ChoiceFactor` 重要性权重、观察者 `InfoSetKey` 合并防策略融合、动态奖励归一化、Cowling 可用性修正 PUCT 与 `ArgmaxVal*` 神经网络先验门槛接口（`LeafEvaluator` trait），并通过 C-ABI `unigame_batch_search` 与 Python `VectorizedUniGameEnv.ismcts_search` 直接导出归一化访问计数目标策略分布 `visit_probs`。
+- **下一阶段工程议题（`model/` + `fuzzer/` + `train/`）**：
+  1. **实现 PyTorch `UniCardLM`（`|V| = 1024` 四头因果 Transformer + `< 0.4M` `Fast Leaf Head`）**：对接 `vm/python/unigame_vm.py` 零拷贝张量环境与 `ismcts_search` 专家策略目标，跑通 `R-NaD + NTP + Pointer Belief + FastLeafDistill` 自博弈蒸馏训练闭环；
+  2. **构建程序化合成规则生成器（`Procedural Rule Fuzzer`）**：在合法 7-Block RISC 语法空间内自动合成陌生规则，开展留空规则零样本盲测评测。

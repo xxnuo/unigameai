@@ -114,3 +114,10 @@ easycardai/
 3. **单原语双边零和账本（`SettleBilateral`）与正交目标规则（`ItemTargetRule`）**：彻底删除 9 变体 `MatrixSettleSpec` 与特化目标枚举；全部 14 款游戏结算均由 `SeatRef::IterSeat` 向量化 `AluCompute` 计算有符号权重后交由 `SettleBilateral` 完成破产保护与防套利零和划转。
 4. **划分番数（`PartitionPatternSpec.tier` / `DisjointDomainCover`）与 2D 射线越子拓扑（`BoxDecl.rays` / `ReachableAlongGraph`）**：原生覆盖多番牌型、最小坐标间距不交集覆盖、多步定向射线滑动、隔 `k` 子跳吃与粒子守恒吃子置换（`displace_to_box`）。
 5. **IS-MCTS 零拷贝粒子桥接与 128 块 GPU 着色器**：导出 `unigame_batch_clone_determinize` 与 `unigame_batch_rollout`，并将 `shader_vm.wgsl` 扩容至 128 基本块（`256 × vec4<i32>`）与 8 层 `CallSub`/`RetSub` 调用栈。
+
+## `v1.2.0` 单缓存行扁平字节码、零溢出 GPU 与通用零先验 IS-MCTS 落地
+
+1. **`sizeof(CompiledBlock) == 64B` 扁平字节码内核**：Pass 2 编译器将全部 `BlockSpec` 编译为单 L1 缓存行 `Copy` 扁平字节码（零 `String`/零 `Vec`、预链接 `PriorityInterrupt.push_return_pc`、降序 `tier` 短路胡牌匹配、`u32` 位掩码目标过滤），单核 `1T` 几何平均较 `v1.0.0` CISC 基线净提速 **`+2.68%`**（较 `v1.1.0` **`+5.59%`**）。
+2. **双 Uniform 零溢出 WGSL GPU 后端**：`GpuRuleHeader`（`160B`）与 `GpuCfgOps`（`4KB`）双缓冲区常驻 GPU EU Constant Cache（`var<uniform>`），并以标量移位寄存器替代局部动态数组调用栈，最优后端 `BEST` 几何平均较 `v1.0.0` 提速 **`+14.71%`**（较 `v1.1.0` **`+23.38%`**）。
+3. **`(mtime, size)` 校验 Oxc TS->ESM 进程级缓存**：消除 `stdlib/*.ts` 重复语法转译，全量 14 款外部 TS 游戏 `check-ts` 降至 **`217.37 ms`（`15.53 ms/款`）**。
+4. **通用零先验 IS-MCTS 搜索引擎（`vm/src/search.rs`）**：落地 L0 瞬时单合法动作返回、多世界 MRV + Kuhn 零作弊确定化、HyperPlay `1/|A_legal|` 选择因子权重、观察者 `InfoSetKey` 合并防策略融合、动态奖励归一化与 Cowling 可用性修正 PUCT，打通 CLI `arena`、C-ABI `unigame_batch_search`、Python `ismcts_search` 与深浅色可视化调试器 `POST /api/search`。

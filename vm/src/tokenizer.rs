@@ -1448,7 +1448,7 @@ fn encode_keeper_op(op: &KeeperMicroOp, perm: &SymmetryPermuter, out: &mut Vec<u
         } => {
             out.push(encode_nonneg_int(17));
             out.push(encode_bool(*is_reveal_on_emit));
-            let mut ltoks: Vec<u16> = card_ids.iter().map(|&id| perm.card_tok(id)).collect();
+            let mut ltoks: Vec<u16> = card_ids.iter().map(|id| perm.card_tok(id)).collect();
             ltoks.sort_unstable();
             out.push(TOK_LOCKED_CARD_MASK);
             out.push(encode_nonneg_int(ltoks.len() as u16));
@@ -1570,7 +1570,7 @@ fn encode_random_op(op: &RandomMicroOp, out: &mut Vec<u16>) {
             out.push(encode_nonneg_int(3));
             out.push(encode_bool(*pivot_public));
             out.push(encode_nonneg_int(role_groups.len() as u16));
-            for &rg in role_groups {
+            for &rg in role_groups.as_slice() {
                 out.push(encode_nonneg_int(rg as u16));
             }
         }

@@ -742,6 +742,22 @@
         <button id="autoPlayBtn" onclick="toggleAutoPlay()">⏯ 连播</button>
       </div>
 
+      <div style="background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+          <span style="font-size:11.5px;font-weight:700;color:var(--text);">🧠 IS-MCTS 零先验信念搜索</span>
+          <div style="display:flex;align-items:center;gap:5px;">
+            <select id="aiSimsSelect" title="模拟预算" style="font-size:11px;padding:2px 6px;">
+              <option value="128">128 模拟 (快)</option>
+              <option value="512" selected>512 模拟 (标准)</option>
+              <option value="2048">2048 模拟 (深算)</option>
+            </select>
+            <button type="button" id="aiAnalyzeBtn" onclick="runAiSearch(false)" style="font-size:11px;padding:3px 8px;">🔍 分析</button>
+            <button type="button" id="aiPlayBtn" class="btn-primary" onclick="runAiSearch(true)" style="font-size:11px;padding:3px 8px;">🤖 AI 落子</button>
+          </div>
+        </div>
+        <div id="aiSearchResultBox" style="font-size:11px;color:var(--muted);">点击「分析」查看当前行动方视角零作弊 IS-MCTS 胜率/期望推荐，或「AI 落子」直接代打一步。</div>
+      </div>
+
       <input id="actionFilterInput" type="text" placeholder="搜索过滤合法动作（牌面 / Op / 目标座位）..." style="width:100%;" oninput="renderActionsList()" />
       <div class="actions-list" id="actionsContainer"></div>
     </section>
@@ -1528,6 +1544,49 @@ async function runParseCards() {
   } else {
     box.innerHTML = '<div style="color:var(--success-text);font-weight:600;margin-bottom:4px;">✅ 合法反向识别候选（按压制优先级排序）：</div>' +
       res.parsed_candidates.map((c, i) => `<div class="mono"><strong>[${i}]</strong> ${escHtml(c)}</div>`).join('');
+  }
+}
+
+
+async function runAiSearch(autoApply) {
+  const sims = parseInt(document.getElementById('aiSimsSelect').value, 10) || 512;
+  const worlds = sims >= 2048 ? 48 : 24;
+  const box = document.getElementById('aiSearchResultBox');
+  const b1 = document.getElementById('aiAnalyzeBtn');
+  const b2 = document.getElementById('aiPlayBtn');
+  b1.disabled = true; b2.disabled = true;
+  box.textContent = `⏳ 正在采样 ${worlds} 个相容暗牌世界并执行 ${sims} 次 IS-MCTS 推演...`;
+  try {
+    const rep = await apiPost('/api/search', {
+      simulations: sims,
+      num_worlds: worlds,
+      max_time_ms: 3500,
+      auto_apply: autoApply,
+      observer_seat: getObserverParam(),
+    });
+    if (rep.snapshot) {
+      renderSnapshot(rep.snapshot);
+    }
+    const rows = (rep.candidates || []).slice(0, 5).map((c, idx) => {
+      const pct = Math.round((c.visit_share || 0) * 100);
+      const evStr = (c.expected_delta >= 0 ? '+' : '') + c.expected_delta.toFixed(2);
+      const clickAttr = autoApply ? '' : `onclick="stepAction(${c.action_index})" style="cursor:pointer;"`;
+      return `<div ${clickAttr} style="margin-top:4px;padding:4px 6px;border-radius:6px;background:var(--surface);border:1px solid var(--border);">
+        <div style="display:flex;justify-content:space-between;gap:6px;font-size:11px;">
+          <span class="mono" style="font-weight:${idx===0?700:500};color:var(--text);">${idx===0?'★ ':''}[#${c.action_index}] ${escHtml(c.label)}</span>
+          <span class="mono" style="color:var(--text-2);">N=${c.visits} (${pct}%) · EV=${evStr}</span>
+        </div>
+        <div class="bar-track" style="height:4px;margin-top:3px;"><div class="bar-fill" style="width:${pct}%"></div></div>
+      </div>`;
+    }).join('');
+    box.innerHTML = `<div style="display:flex;justify-content:space-between;color:var(--text-2);margin-bottom:3px;">
+      <span>座位 S${rep.actor_seat} · <strong class="mono">${escHtml(rep.tier_label)}</strong> · ${rep.worlds_sampled} 世界 / ${rep.simulations_run} 模拟</span>
+      <span class="mono">${rep.elapsed_ms.toFixed(1)}ms (${Math.round(rep.sims_per_sec)} sims/s)</span>
+    </div>` + rows;
+  } catch (e) {
+    box.innerHTML = `<span style="color:var(--danger-text);">${escHtml(String(e))}</span>`;
+  } finally {
+    b1.disabled = false; b2.disabled = false;
   }
 }
 

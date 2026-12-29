@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::{CompiledRule, RuleCompileReport};
+use crate::search::{search_ismcts, IsMctsConfig};
 use crate::machine::{
     legal_actions, new_episode_with_balances, observe_state, resample_hidden_for_observer, step,
     PlayerObservation,
@@ -391,6 +392,46 @@ pub fn run_debugger_server(host: &str, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+
+#[derive(Deserialize)]
+struct SearchApiReq {
+    #[serde(default)]
+    simulations: Option<u32>,
+    #[serde(default)]
+    num_worlds: Option<usize>,
+    #[serde(default)]
+    max_time_ms: Option<u64>,
+    #[serde(default)]
+    auto_apply: Option<bool>,
+    #[serde(default)]
+    observer_seat: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct SearchUiCandidate {
+    action_index: usize,
+    label: String,
+    visits: u32,
+    visit_share: f32,
+    expected_delta: f64,
+    norm_q: f64,
+}
+
+#[derive(Serialize)]
+struct SearchApiResp {
+    actor_seat: u8,
+    tier_label: String,
+    best_action_index: usize,
+    best_label: String,
+    simulations_run: u32,
+    worlds_sampled: u32,
+    elapsed_ms: f64,
+    sims_per_sec: f64,
+    root_expected_delta: f64,
+    candidates: Vec<SearchUiCandidate>,
+    snapshot: Option<InspectorSnapshot>,
+}
+
 fn handle_http_connection(
     stream: &mut std::net::TcpStream,
     scheduler: &HeterogeneousVmScheduler,
@@ -630,6 +671,66 @@ fn handle_http_connection(
             write_http_response(stream, 200, "application/json", &json)
         }
 
+        ("POST", "/api/search") => {
+            let req: SearchApiReq =
+                serde_json::from_slice(body_bytes).map_err(|e| format!("Bad JSON: {}", e))?;
+            let (rule_clone, state_clone, rng_seed) = {
+                let mut guard = session.lock().unwrap();
+                let seed = guard.rng.next_u64();
+                (guard.rule.clone(), guard.state, seed)
+            };
+            if state_clone.is_terminal() {
+                return write_http_response(stream, 400, "text/plain", b"Episode is already terminal");
+            }
+            let actor = state_clone.current_seat;
+            let cfg = IsMctsConfig {
+                num_worlds: req.num_worlds.unwrap_or(24).clamp(1, 128),
+                simulations: req.simulations.unwrap_or(256).clamp(0, 16384),
+                max_time_ms: Some(req.max_time_ms.unwrap_or(2000).clamp(20, 9000)),
+                seed: rng_seed,
+                ..IsMctsConfig::default()
+            };
+            let rep = search_ismcts(&rule_clone, &state_clone, actor, &cfg, None);
+            let best_label = format_action_human(&rule_clone, &rep.best_action);
+            let candidates: Vec<SearchUiCandidate> = rep
+                .candidates
+                .iter()
+                .take(8)
+                .map(|c| SearchUiCandidate {
+                    action_index: c.action_index,
+                    label: format_action_human(&rule_clone, &c.action),
+                    visits: c.visits,
+                    visit_share: c.visit_share,
+                    expected_delta: c.expected_delta,
+                    norm_q: c.norm_q,
+                })
+                .collect();
+            let snapshot = if req.auto_apply.unwrap_or(false) {
+                let mut guard = session.lock().unwrap();
+                if !guard.state.is_terminal() && guard.state.step_count == state_clone.step_count {
+                    guard.apply_action(rep.best_action);
+                }
+                Some(guard.snapshot(req.observer_seat))
+            } else {
+                None
+            };
+            let resp = SearchApiResp {
+                actor_seat: actor,
+                tier_label: rep.tier_label,
+                best_action_index: rep.best_action_index,
+                best_label,
+                simulations_run: rep.simulations_run,
+                worlds_sampled: rep.worlds_sampled,
+                elapsed_ms: rep.elapsed_ms,
+                sims_per_sec: rep.sims_per_sec,
+                root_expected_delta: rep.root_expected_delta,
+                candidates,
+                snapshot,
+            };
+            let json = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+            write_http_response(stream, 200, "application/json", &json)
+        }
+
         ("POST", "/api/bench") => {
             let req: BenchReq =
                 serde_json::from_slice(body_bytes).map_err(|e| format!("Bad JSON: {}", e))?;
@@ -725,7 +826,7 @@ mod tests {
             let sched = HeterogeneousVmScheduler::discover();
             let rule = games[0].2.clone();
             let session = Mutex::new(DebuggerSession::new(rule, 42, None));
-            for _ in 0..7 {
+            for _ in 0..8 {
                 let (mut stream, _) = listener.accept().unwrap();
                 handle_http_connection(&mut stream, &sched, &games, &stdlib_files, &session)
                     .unwrap();
@@ -774,6 +875,14 @@ mod tests {
             r_res.contains(r#""conservation_ok":true"#)
                 && r_res.contains(r#""feasibility_respected":true"#)
         );
+
+        let r_srch = send_raw_req(
+            addr,
+            "POST",
+            "/api/search",
+            r#"{"simulations":32,"num_worlds":4,"auto_apply":false,"observer_seat":0}"#,
+        );
+        assert!(r_srch.contains("best_action_index") && r_srch.contains("candidates"));
 
         server_thread.join().unwrap();
     }

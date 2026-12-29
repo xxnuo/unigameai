@@ -43,8 +43,6 @@ struct GpuRuleHeader {
     prior_order_len: u32,
     pad_cfg0: u32,
     pad_cfg1: u32,
-
-    cfg_ops: array<vec4<i32>, 256>,
 }
 
 struct GpuCardMeta {
@@ -69,6 +67,10 @@ struct GpuEpisodeResult {
 @group(0) @binding(1) var<storage, read> card_meta: array<GpuCardMeta, 128>;
 @group(0) @binding(2) var<storage, read> deck_template: array<u32, 384>;
 @group(0) @binding(3) var<storage, read_write> results: array<GpuEpisodeResult>;
+struct GpuCfgOps {
+    ops: array<vec4<i32>, 256>,
+}
+@group(0) @binding(4) var<uniform> cfg_buf: GpuCfgOps;
 
 fn rng_next(state: ptr<function, vec2<u32>>) -> u32 {
     var x = (*state).x;
@@ -542,13 +544,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         var pc: i32 = 0;
         var do_redeal = false;
-        var call_ret_pc = array<i32, 8>(255, 255, 255, 255, 255, 255, 255, 255);
-        var call_saved_s = array<i32, 8>(-1, -1, -1, -1, -1, -1, -1, -1);
+        var call_pc_lo: u32 = 0u;
+        var call_pc_hi: u32 = 0u;
+        var call_seat_pk: u32 = 0u;
         var call_sp: u32 = 0u;
         for (var cfg_guard = 0u; cfg_guard < 256u; cfg_guard = cfg_guard + 1u) {
             if (pc < 0 || u32(pc) >= rule.num_cfg_blocks) { break; }
-            let w0 = rule.cfg_ops[u32(pc) * 2u];
-            let w1 = rule.cfg_ops[u32(pc) * 2u + 1u];
+            let w0 = cfg_buf.ops[u32(pc) * 2u];
+            let w1 = cfg_buf.ops[u32(pc) * 2u + 1u];
             let op_t = w0.x;
             if (op_t == 0) { break; }
             if (op_t == 1) {
@@ -804,8 +807,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 pc = w0.w;
             } else if (op_t == 10) {
                 if (call_sp < 8u) {
-                    call_ret_pc[call_sp] = w0.w;
-                    call_saved_s[call_sp] = select(-1, i32(cur_s), w0.y != 0);
+                    let rpc = u32(clamp(w0.w, 0, 255));
+                    if (call_sp < 4u) {
+                        let sh = call_sp * 8u;
+                        call_pc_lo = (call_pc_lo & ~(0xFFu << sh)) | (rpc << sh);
+                    } else {
+                        let sh = (call_sp - 4u) * 8u;
+                        call_pc_hi = (call_pc_hi & ~(0xFFu << sh)) | (rpc << sh);
+                    }
+                    let sv4 = select(15u, cur_s & 15u, w0.y != 0);
+                    let sh4 = call_sp * 4u;
+                    call_seat_pk = (call_seat_pk & ~(15u << sh4)) | (sv4 << sh4);
                     call_sp = call_sp + 1u;
                     pc = w0.z;
                 } else {
@@ -814,9 +826,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else if (op_t == 11) {
                 if (call_sp > 0u) {
                     call_sp = call_sp - 1u;
-                    let sv_s = call_saved_s[call_sp];
-                    if (sv_s >= 0) { cur_s = u32(sv_s) % n_seats; }
-                    pc = call_ret_pc[call_sp];
+                    let sv4 = (call_seat_pk >> (call_sp * 4u)) & 15u;
+                    if (sv4 < 15u) { cur_s = sv4 % n_seats; }
+                    if (call_sp < 4u) {
+                        pc = i32((call_pc_lo >> (call_sp * 8u)) & 0xFFu);
+                    } else {
+                        pc = i32((call_pc_hi >> ((call_sp - 4u) * 8u)) & 0xFFu);
+                    }
                 } else {
                     pc = w0.z;
                 }

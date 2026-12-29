@@ -797,7 +797,7 @@ pub fn best_partition_tier(
     extra_card: Option<u8>,
     wild_mask: u128,
 ) -> Option<u8> {
-    if rule.spec.partition_patterns.is_empty() {
+    if rule.sorted_partition_patterns.is_empty() {
         return None;
     }
 
@@ -825,13 +825,7 @@ pub fn best_partition_tier(
         }
     }
 
-    let mut best_tier: Option<u8> = None;
-    let mut record_tier = |t: u8| {
-        let t_clamped = t.max(1);
-        best_tier = Some(best_tier.map_or(t_clamped, |prev| prev.max(t_clamped)));
-    };
-
-    for pw in &rule.spec.partition_patterns {
+    for pw in &rule.sorted_partition_patterns {
         match pw {
             PartitionPatternSpec::UniformPairs {
                 pair_count,
@@ -852,7 +846,7 @@ pub fn best_partition_tier(
                     odd_deficit += c & 1;
                 }
                 if valid && odd_deficit <= wild_budget {
-                    record_tier(*tier);
+                    return Some((*tier).max(1));
                 }
             }
 
@@ -896,7 +890,7 @@ pub fn best_partition_tier(
                 }
                 let needed_wild = missing + if has_dup { 0 } else { 1 };
                 if needed_wild <= wild_budget {
-                    record_tier(*tier);
+                    return Some((*tier).max(1));
                 }
             }
 
@@ -990,7 +984,7 @@ pub fn best_partition_tier(
                     }
                 }
                 if slots_avail >= wild_budget {
-                    record_tier(*tier);
+                    return Some((*tier).max(1));
                 }
             }
 
@@ -1049,13 +1043,13 @@ pub fn best_partition_tier(
                     }
                 }
                 if matched {
-                    record_tier(*tier);
+                    return Some((*tier).max(1));
                 }
             }
         }
     }
 
-    best_tier
+    None
 }
 
 /// Checks whether `hand_counts` (+ optional `extra_card`) satisfies ANY `PartitionPatternSpec` under `wild_mask`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-Copy C-ABI Batch Tensor Bridge for `unigame-vm v1.1.0` (`|V| = 1024`).
+"""Zero-Copy C-ABI Batch Tensor Bridge for `unigame-vm v1.2.0` (`|V| = 1024`).
 
 Directly shares contiguous `ctypes` / `NumPy` / `PyTorch` (`torch.frombuffer`) memory
 with `libunigame_vm` (`rayon` multi-core parallel rollouts & FOSG tokenization):
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import ctypes
-from ctypes import POINTER, c_bool, c_float, c_int8, c_size_t, c_uint8, c_uint16, c_uint32, c_uint64, c_void_p
+from ctypes import POINTER, byref, c_bool, c_double, c_float, c_int8, c_size_t, c_uint8, c_uint16, c_uint32, c_uint64, c_void_p
 import os
 from pathlib import Path
 import sys
@@ -121,6 +121,22 @@ class UniGameLib:
             POINTER(c_int8),
         ]
         lib.unigame_batch_rollout.restype = None
+
+        lib.unigame_batch_search.argtypes = [
+            c_void_p,
+            c_size_t,
+            c_size_t,
+            c_uint32,
+            c_uint64,
+            c_double,
+            POINTER(c_float),
+            c_size_t,
+            POINTER(c_float),
+            c_size_t,
+            POINTER(c_float),
+            c_uint64,
+        ]
+        lib.unigame_batch_search.restype = c_uint16
 
         lib.unigame_batch_free.argtypes = [c_void_p]
         lib.unigame_batch_free.restype = None
@@ -272,6 +288,46 @@ class VectorizedUniGameEnv:
             self.winning_group_buf,
         )
 
+    def ismcts_search(
+        self,
+        slot_idx: int = 0,
+        *,
+        num_worlds: int = 16,
+        simulations: int = 128,
+        max_time_ms: int = 1000,
+        c_puct: float = 1.25,
+        priors: Optional[Sequence[float]] = None,
+        seed: int = 20261229,
+    ) -> tuple[int, float, list[float]]:
+        """Runs zero-cheat Belief-Guided IS-MCTS on `slot_idx`, returning `(best_idx, expected_delta, visit_probs)`."""
+        if priors is not None and len(priors) > 0:
+            p_arr = (c_float * len(priors))(*[float(x) for x in priors])
+            p_len = len(priors)
+            p_ptr = ctypes.cast(p_arr, POINTER(c_float))
+        else:
+            p_ptr = POINTER(c_float)()
+            p_len = 0
+        vp_buf = (c_float * self.max_actions)()
+        ev_out = c_float(0.0)
+        best_idx = int(
+            self.bridge.lib.unigame_batch_search(
+                self._ptr,
+                int(slot_idx),
+                max(1, int(num_worlds)),
+                max(0, int(simulations)),
+                max(0, int(max_time_ms)),
+                float(c_puct),
+                p_ptr,
+                p_len,
+                vp_buf,
+                self.max_actions,
+                byref(ev_out),
+                int(seed) & 0xFFFF_FFFF_FFFF_FFFF,
+            )
+        )
+        n_leg = max(1, int(self.num_legal_buf[slot_idx]))
+        return best_idx, float(ev_out.value), [float(vp_buf[i]) for i in range(min(n_leg, self.max_actions))]
+
     def torch_views(self):
         """Returns zero-copy `torch.Tensor` views over the pinned ctypes buffers."""
         import torch
@@ -324,6 +380,9 @@ def _run_self_test() -> None:
         for k in range(particles.batch_size):
             assert int(particles.current_seat_buf[k]) == obs_s
             assert int(particles.num_legal_buf[k]) >= 1
+        best_idx, _ev, vprobs = env.ismcts_search(0, num_worlds=4, simulations=24, max_time_ms=200)
+        assert 0 <= best_idx < int(env.num_legal_buf[0])
+        assert len(vprobs) == int(env.num_legal_buf[0])
         particles.rollout(max_steps=0, seed=20261225)
     print(f"[PYTHON_ZERO_COPY_BRIDGE_OK] Verified all {len(games)} games + IS-MCTS particle determinize/rollout against {bridge.path.name} (|V|={VOCAB_SIZE})")
 

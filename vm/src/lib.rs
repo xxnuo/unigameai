@@ -14,6 +14,7 @@ pub mod machine_trick;
 pub mod money;
 pub mod pattern;
 pub mod scheduler;
+pub mod search;
 pub mod server;
 pub mod simd_ops;
 pub mod snapshot;
@@ -1562,5 +1563,65 @@ mod tests {
         let mut wgrp = vec![0i8; 8];
         forked.rollout_into(0, 777, &mut rews, &mut rsteps, &mut wgrp);
         assert!(rsteps.iter().all(|&s| s > 0));
+    }
+
+    #[test]
+    fn test_v12_flat_bytecode_infoset_anti_cheat_and_ismcts_arena() {
+        use crate::compiler::CompiledBlock;
+        use crate::ffi::BatchEnv;
+        use crate::search::{
+            compute_infoset_key, run_arena_vs_random, search_ismcts, IsMctsConfig,
+        };
+        use crate::snapshot::fork_determinized_worlds;
+        use crate::ts_frontend::compile_ts_file;
+        use std::sync::Arc;
+
+        // 1. Flat Copy bytecode fits within a single 64-byte CPU cache line
+        assert!(
+            std::mem::size_of::<CompiledBlock>() <= 64,
+            "CompiledBlock size {} exceeds 64-byte L1 cache line",
+            std::mem::size_of::<CompiledBlock>()
+        );
+
+        // 2. Anti-Strategy-Fusion: distinct determinized hidden worlds share identical observer InfoSetKey
+        let sgs = compile_ts_file(&PathBuf::from("games/sanguosha_poker_108.ts")).unwrap();
+        let st_sgs = new_episode(&sgs, 2026);
+        let obs = st_sgs.current_seat;
+        let worlds = fork_determinized_worlds(&sgs, &st_sgs, Some(obs), 12, 8888);
+        let base_key = compute_infoset_key(&sgs, &worlds[0], obs);
+        for w in &worlds[1..] {
+            assert_eq!(
+                compute_infoset_key(&sgs, w, obs),
+                base_key,
+                "InfoSetKey must never leak opponent hidden hands or hidden roles"
+            );
+        }
+
+        // 3. BatchEnv::search_slot + ArgmaxVal* prior threshold + normalized MCTS visit target policy
+        let bg = Arc::new(compile_ts_file(&PathBuf::from("games/board_graph_tactics_16.ts")).unwrap());
+        let env = BatchEnv::new(Arc::clone(&bg), 2, 101, 512, 64, true);
+        let mut vprobs = vec![0.0f32; 64];
+        let l0_rep = search_ismcts(&bg, &new_episode(&bg, 101), 0, &IsMctsConfig { simulations: 0, ..IsMctsConfig::default() }, None);
+        assert_eq!(l0_rep.tier_label, "L0_INSTANT");
+        let (best_idx, _ev, sims) = env.search_slot(0, 8, 96, 500, 1.25, None, Some(&mut vprobs), 777);
+        assert!(sims == 96);
+        let p_sum: f32 = vprobs.iter().sum();
+        assert!((p_sum - 1.0).abs() < 1e-4, "visit_probs must sum to 1.0, got {}", p_sum);
+        assert!(vprobs[best_idx as usize] > 0.0);
+
+        // 4. Zero-prior IS-MCTS beats Uniform Random head-to-head in Arena
+        let cfg = IsMctsConfig {
+            num_worlds: 8,
+            simulations: 80,
+            max_time_ms: Some(500),
+            ..IsMctsConfig::default()
+        };
+        let arena = run_arena_vs_random(&bg, 24, 0, &cfg, 20261229);
+        assert!(
+            arena.win_rate >= 0.65 && arena.mean_net_delta > 0.0,
+            "Expected IS-MCTS to beat random decisively, got win_rate={:.2}, mean_delta={:.2}",
+            arena.win_rate,
+            arena.mean_net_delta
+        );
     }
 }

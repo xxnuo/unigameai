@@ -340,6 +340,18 @@ pub enum PartitionPatternSpec {
     },
 }
 
+impl PartitionPatternSpec {
+    #[inline(always)]
+    pub fn tier(&self) -> u8 {
+        match *self {
+            Self::ChainTuplePlusPair { tier, .. }
+            | Self::UniformPairs { tier, .. }
+            | Self::CoverSetPlusOneDup { tier, .. }
+            | Self::DisjointDomainCover { tier, .. } => tier.max(1),
+        }
+    }
+}
+
 /// Indirect seat reference resolved dynamically at block runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SeatRef {
@@ -626,7 +638,120 @@ pub enum PlayerScheduleMode {
     SimultaneousAll,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Zero-heap `Copy` 128-bit card-type bitmask transparently serialized as `[u8]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CardIdMask128 {
+    pub words: [u64; 2],
+    pub max_raw_id: Option<u8>,
+}
+
+impl CardIdMask128 {
+    #[inline(always)]
+    pub fn mask(&self) -> u128 {
+        (self.words[0] as u128) | ((self.words[1] as u128) << 64)
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.mask() == 0 && self.max_raw_id.is_none()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = u8> {
+        let mut m = self.mask();
+        std::iter::from_fn(move || {
+            if m == 0 {
+                None
+            } else {
+                let b = m.trailing_zeros() as u8;
+                m &= m - 1;
+                Some(b)
+            }
+        })
+    }
+}
+
+impl Serialize for CardIdMask128 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let cnt = self.mask().count_ones() as usize;
+        let mut seq = serializer.serialize_seq(Some(cnt))?;
+        for id in self.iter() {
+            seq.serialize_element(&id)?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for CardIdMask128 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = <Vec<u8>>::deserialize(deserializer)?;
+        let mut mask = 0u128;
+        let mut max_raw_id: Option<u8> = None;
+        for id in raw {
+            max_raw_id = Some(max_raw_id.map_or(id, |p| p.max(id)));
+            if (id as usize) < MAX_TYPES {
+                mask |= 1u128 << id;
+            }
+        }
+        Ok(Self { words: [mask as u64, (mask >> 64) as u64], max_raw_id })
+    }
+}
+
+/// Zero-heap `Copy` fixed-capacity role-group array (`<= MAX_SEATS`) transparently serialized as `[u8]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoleGroupList {
+    pub items: [u8; MAX_SEATS],
+    pub raw_len: u8,
+}
+
+impl RoleGroupList {
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.raw_len as usize
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.raw_len == 0
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.items[..(self.raw_len as usize).min(MAX_SEATS)]
+    }
+
+    #[inline(always)]
+    pub fn get(&self, idx: usize) -> Option<u8> {
+        if idx < (self.raw_len as usize).min(MAX_SEATS) {
+            Some(self.items[idx])
+        } else {
+            None
+        }
+    }
+}
+
+impl Serialize for RoleGroupList {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RoleGroupList {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = <Vec<u8>>::deserialize(deserializer)?;
+        let mut items = [0u8; MAX_SEATS];
+        for (i, &v) in raw.iter().take(MAX_SEATS).enumerate() {
+            items[i] = v;
+        }
+        Ok(Self {
+            items,
+            raw_len: raw.len().min(255) as u8,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeeperMicroOp {
     SetGlobalVar {
         reg: u8,
@@ -760,7 +885,7 @@ pub enum KeeperMicroOp {
     ConfigCardMask {
         #[serde(default)]
         is_reveal_on_emit: bool,
-        card_ids: Vec<u8>,
+        card_ids: CardIdMask128,
     },
     ResetSubsetRound {
         #[serde(default)]
@@ -992,7 +1117,7 @@ pub struct ItemTargetRule {
     pub displace_existing_to_default: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RandomMicroOp {
     ShuffleBox {
         target_box: BoxAddr,
@@ -1008,7 +1133,7 @@ pub enum RandomMicroOp {
     },
     RedealEpisode,
     PermutePartitions {
-        role_groups: Vec<u8>,
+        role_groups: RoleGroupList,
         #[serde(default = "default_true")]
         pivot_public: bool,
     },

@@ -57,7 +57,6 @@ pub struct GpuRuleHeader {
     pub pad_cfg0: u32,
     pub pad_cfg1: u32,
 
-    pub cfg_ops: [[i32; 4]; 256],
 }
 
 #[repr(C)]
@@ -97,6 +96,7 @@ struct PersistentGpuWorkspace {
     uniform_buf: wgpu::Buffer,
     meta_buf: wgpu::Buffer,
     deck_buf: wgpu::Buffer,
+    cfg_buf: wgpu::Buffer,
     result_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -203,6 +203,12 @@ impl GpuComputeEngine {
                     ty: wgpu::BufferBindingType::Storage { read_only: false }.into_binding_type(),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BufferBindingType::Uniform.into_binding_type(),
+                    count: None,
+                },
             ],
         });
 
@@ -266,6 +272,12 @@ impl GpuComputeEngine {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let cfg_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cfg_ops_uniform"),
+            size: (256 * 4 * std::mem::size_of::<i32>()) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let out_byte_size =
             (capacity_episodes as u64) * (std::mem::size_of::<GpuEpisodeResult>() as u64);
         let result_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -300,6 +312,10 @@ impl GpuComputeEngine {
                     binding: 3,
                     resource: result_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: cfg_buf.as_entire_binding(),
+                },
             ],
         });
         PersistentGpuWorkspace {
@@ -307,6 +323,7 @@ impl GpuComputeEngine {
             uniform_buf,
             meta_buf,
             deck_buf,
+            cfg_buf,
             result_buf,
             staging_buf,
             bind_group,
@@ -332,13 +349,15 @@ impl GpuComputeEngine {
             );
         }
 
-        let (header, meta_arr, deck_arr) = build_gpu_rule_buffers(rule, batch_episodes, base_seed);
+        let (header, meta_arr, deck_arr, cfg_arr) = build_gpu_rule_buffers(rule, batch_episodes, base_seed);
         self.queue
             .write_buffer(&ws.uniform_buf, 0, bytemuck::bytes_of(&header));
         self.queue
             .write_buffer(&ws.meta_buf, 0, bytemuck::cast_slice(&meta_arr));
         self.queue
             .write_buffer(&ws.deck_buf, 0, bytemuck::cast_slice(&deck_arr));
+        self.queue
+            .write_buffer(&ws.cfg_buf, 0, bytemuck::cast_slice(&cfg_arr));
 
         let out_byte_size =
             (batch_episodes as u64) * (std::mem::size_of::<GpuEpisodeResult>() as u64);
@@ -403,7 +422,7 @@ fn build_gpu_rule_buffers(
     rule: &CompiledRule,
     batch_episodes: u32,
     base_seed: u64,
-) -> (GpuRuleHeader, [GpuCardMeta; MAX_TYPES], [u32; MAX_CARDS]) {
+) -> (GpuRuleHeader, [GpuCardMeta; MAX_TYPES], [u32; MAX_CARDS], [[i32; 4]; 256]) {
     let mut init_regs = [0i32; 16];
     for &(r, v) in &rule.spec.setup.init_regs {
         if (r as usize) < 16 {
@@ -592,10 +611,9 @@ fn build_gpu_rule_buffers(
         prior_order_len: rule.spec.setup.prior_order.len() as u32,
         pad_cfg0: 0,
         pad_cfg1: 0,
-        cfg_ops: encode_gpu_cfg_ops(rule),
     };
 
-    (header, meta_arr, deck_arr)
+    (header, meta_arr, deck_arr, encode_gpu_cfg_ops(rule))
 }
 
 fn enc_sr_gpu(rule: &CompiledRule, sr: SeatRef) -> i32 {

@@ -14,7 +14,8 @@ use rayon::prelude::*;
 
 use crate::compiler::CompiledRule;
 use crate::ir::MAX_SEATS;
-use crate::machine::{legal_actions, new_episode, step};
+use crate::machine::{legal_actions, new_episode, step, step_fast};
+use crate::search::{search_ismcts, IsMctsConfig};
 use crate::simd_ops::FastRng;
 use crate::snapshot::resample_hidden_for_observer;
 use crate::state::{VmAction, VmState};
@@ -285,7 +286,7 @@ impl BatchEnv {
                         let act = slot.legal_cache[pick];
                         let h_ev = TokenHistoryStep::record_before_step(rule, &slot.state, act);
                         slot.history.push(h_ev);
-                        let _ = step(rule, &mut slot.state, act);
+                        let _ = step_fast(rule, &mut slot.state, act, None);
                     }
                 }
 
@@ -451,6 +452,54 @@ unsafe fn write_err_buf(err: &str, err_buf: *mut u8, err_cap: usize) {
 
 pub struct RuleHandle {
     pub inner: Arc<CompiledRule>,
+}
+
+impl BatchEnv {
+    /// Runs zero-cheat Belief-Guided IS-MCTS on `slot_idx` from the acting player's information set,
+    /// optionally conditioned on neural `priors` and writing the MCTS visit distribution into `out_visit_probs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_slot(
+        &self,
+        slot_idx: usize,
+        num_worlds: usize,
+        simulations: u32,
+        max_time_ms: u64,
+        c_puct: f64,
+        priors: Option<&[f32]>,
+        out_visit_probs: Option<&mut [f32]>,
+        seed: u64,
+    ) -> (u16, f32, u32) {
+        let slot = &self.slots[slot_idx.min(self.slots.len() - 1)];
+        if slot.state.is_terminal() || slot.legal_cache.is_empty() {
+            if let Some(vp) = out_visit_probs {
+                vp.fill(0.0);
+            }
+            return (0, 0.0, 0);
+        }
+        let actor = slot.state.current_seat;
+        let cfg = IsMctsConfig {
+            num_worlds: num_worlds.max(1),
+            simulations,
+            max_time_ms: (max_time_ms > 0).then_some(max_time_ms),
+            c_puct: if c_puct > 0.0 { c_puct } else { 1.25 },
+            seed,
+            ..IsMctsConfig::default()
+        };
+        let rep = search_ismcts(&self.rule, &slot.state, actor, &cfg, priors);
+        if let Some(vp) = out_visit_probs {
+            vp.fill(0.0);
+            for c in &rep.candidates {
+                if c.action_index < vp.len() {
+                    vp[c.action_index] = c.visit_share;
+                }
+            }
+        }
+        (
+            rep.best_action_index as u16,
+            rep.root_expected_delta as f32,
+            rep.simulations_run,
+        )
+    }
 }
 
 #[no_mangle]
@@ -659,4 +708,48 @@ pub unsafe extern "C" fn unigame_batch_free(env_ptr: *mut BatchEnv) {
     if !env_ptr.is_null() {
         drop(Box::from_raw(env_ptr));
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unigame_batch_search(
+    env_ptr: *const BatchEnv,
+    slot_idx: usize,
+    num_worlds: usize,
+    simulations: u32,
+    max_time_ms: u64,
+    c_puct: f64,
+    in_priors: *const f32,
+    priors_len: usize,
+    out_visit_probs: *mut f32,
+    visit_probs_cap: usize,
+    out_expected_delta: *mut f32,
+    seed: u64,
+) -> u16 {
+    if env_ptr.is_null() {
+        return 0;
+    }
+    let priors = if !in_priors.is_null() && priors_len > 0 {
+        Some(slice::from_raw_parts(in_priors, priors_len))
+    } else {
+        None
+    };
+    let out_vp = if !out_visit_probs.is_null() && visit_probs_cap > 0 {
+        Some(slice::from_raw_parts_mut(out_visit_probs, visit_probs_cap))
+    } else {
+        None
+    };
+    let (best_idx, ev, _) = (*env_ptr).search_slot(
+        slot_idx,
+        num_worlds,
+        simulations,
+        max_time_ms,
+        c_puct,
+        priors,
+        out_vp,
+        seed,
+    );
+    if !out_expected_delta.is_null() {
+        *out_expected_delta = ev;
+    }
+    best_idx
 }

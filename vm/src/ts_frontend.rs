@@ -17,6 +17,8 @@ use std::fs;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer};
 use boa_engine::vm::RuntimeLimits;
@@ -310,10 +312,42 @@ pub fn transpile_ts_module_to_esm_js(ts_source: &str, filename: &Path) -> Result
     Ok(Codegen::new().build(&parsed.program).code)
 }
 
-/// Sandboxed multi-file TypeScript ES Module loader backed by `Oxc` type-stripping + workspace root jail.
+type EsmCacheEntry = (Option<SystemTime>, u64, Arc<String>);
+
+fn global_esm_cache() -> &'static Mutex<HashMap<PathBuf, EsmCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, EsmCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(p: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = fs::metadata(p).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+fn transpile_disk_ts_cached(
+    target_path: &Path,
+) -> Result<(Option<SystemTime>, u64, Arc<String>), String> {
+    let (mtime, size) = file_stamp(target_path).unwrap_or((None, 0));
+    if let Ok(guard) = global_esm_cache().lock() {
+        if let Some((cm, cs, js)) = guard.get(target_path) {
+            if *cm == mtime && *cs == size && size > 0 {
+                return Ok((mtime, size, Arc::clone(js)));
+            }
+        }
+    }
+    let ts_src = fs::read_to_string(target_path)
+        .map_err(|e| format!("Failed reading {}: {}", target_path.display(), e))?;
+    let esm_js = Arc::new(transpile_ts_module_to_esm_js(&ts_src, target_path)?);
+    if let Ok(mut guard) = global_esm_cache().lock() {
+        guard.insert(target_path.to_path_buf(), (mtime, size, Arc::clone(&esm_js)));
+    }
+    Ok((mtime, size, esm_js))
+}
+
+/// Sandboxed multi-file TypeScript ES Module loader backed by `(mtime, size)`-cached `Oxc` ESM + workspace jail.
 struct SandboxedTsModuleLoader {
     workspace_root: PathBuf,
-    cache: RefCell<HashMap<PathBuf, Module>>,
+    cache: RefCell<HashMap<PathBuf, (Option<SystemTime>, u64, Module)>>,
 }
 
 impl SandboxedTsModuleLoader {
@@ -323,6 +357,7 @@ impl SandboxedTsModuleLoader {
             cache: RefCell::new(HashMap::new()),
         }
     }
+
 }
 
 impl ModuleLoader for SandboxedTsModuleLoader {
@@ -344,18 +379,11 @@ impl ModuleLoader for SandboxedTsModuleLoader {
             let target_path = resolve_ts_import_jailed(&self.workspace_root, ref_path, &spec)
                 .map_err(|msg| JsNativeError::typ().with_message(msg))?;
 
-            if let Some(cached) = self.cache.borrow().get(&target_path).cloned() {
+            if let Some((_, _, cached)) = self.cache.borrow().get(&target_path).cloned() {
                 return Ok(cached);
             }
 
-            let ts_src = fs::read_to_string(&target_path).map_err(|e| {
-                JsNativeError::typ().with_message(format!(
-                    "Failed reading {}: {}",
-                    target_path.display(),
-                    e
-                ))
-            })?;
-            let esm_js = transpile_ts_module_to_esm_js(&ts_src, &target_path)
+            let (mtime, size, esm_js) = transpile_disk_ts_cached(&target_path)
                 .map_err(|msg| JsNativeError::syntax().with_message(msg))?;
 
             let module = {
@@ -366,7 +394,7 @@ impl ModuleLoader for SandboxedTsModuleLoader {
 
             self.cache
                 .borrow_mut()
-                .insert(target_path, module.clone());
+                .insert(target_path, (mtime, size, module.clone()));
             Ok(module)
         })();
 
@@ -439,7 +467,6 @@ pub fn eval_ts_source_to_rule_spec(
         ));
     }
 
-    // Serialize `default_val` via built-in `JSON.stringify(default_val)` inside `ctx`
     let json_obj = ctx
         .global_object()
         .get(js_string!("JSON"), &mut ctx)
@@ -457,6 +484,11 @@ pub fn eval_ts_source_to_rule_spec(
         .as_string()
         .ok_or_else(|| "Exported default value is not JSON-serializable".to_string())?
         .to_std_string_escaped();
+
+    // Explicitly trigger Boa GC sweep before Context drops on the active thread
+    drop(default_val);
+    drop(entry_mod);
+    drop(ctx);
 
     serde_json::from_str::<RuleSpec>(&json_str).map_err(|e| {
         format!(

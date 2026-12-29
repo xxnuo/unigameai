@@ -650,6 +650,172 @@
           "ir_tokens": 1185
         }
       }
+    },
+    "v1.2_flat_bytecode_zero_spill_ismcts": {
+      "binary_bytes": 17032568,
+      "cdylib_bytes": 13332328,
+      "check_ts_total_ms": 217.37,
+      "check_ts_per_game_ms": 15.53,
+      "kernel_leak_hits": 0,
+      "release_tests_passed": 27,
+      "compiled_block_bytes": 64,
+      "gpu_uniform_header_bytes": 160,
+      "gpu_cfg_max_blocks": 128,
+      "max_blocks": 254,
+      "max_call_frames": 8,
+      "geomean_vs_v11_1t_pct": 5.59,
+      "geomean_vs_v11_16t_pct": 7.66,
+      "geomean_vs_v11_best_pct": 23.38,
+      "geomean_vs_v10_1t_pct": 2.68,
+      "geomean_vs_v10_16t_pct": 1.33,
+      "geomean_vs_v10_best_pct": 14.71,
+      "arena_vs_random_96sims_8worlds": {
+        "board_graph_tactics_16": {
+          "episodes": 32,
+          "win_rate_pct": 89.1,
+          "mean_net_delta": 156.25
+        },
+        "doudizhu_54": {
+          "episodes": 24,
+          "win_rate_pct": 83.3,
+          "mean_net_delta": 805.71
+        },
+        "texas_holdem_nlh_52": {
+          "episodes": 32,
+          "win_rate_pct": 56.2,
+          "mean_net_delta": 464.84
+        }
+      },
+      "games": {
+        "asymmetric_blind_swap_54": {
+          "1T": 0.76,
+          "16T": 7.61,
+          "GPU": 51.16,
+          "HYB": 48.42,
+          "BEST": 51.16,
+          "BEST_BACKEND": "GPU",
+          "blocks": 53,
+          "ir_tokens": 906
+        },
+        "baohuang_216": {
+          "1T": 2.24,
+          "16T": 22.6,
+          "BEST": 22.6,
+          "BEST_BACKEND": "16T",
+          "blocks": 46,
+          "ir_tokens": 722
+        },
+        "board_graph_tactics_16": {
+          "1T": 5.49,
+          "16T": 41.42,
+          "BEST": 41.42,
+          "BEST_BACKEND": "16T",
+          "blocks": 19,
+          "ir_tokens": 293
+        },
+        "dice_cup_clash_36": {
+          "1T": 1.98,
+          "16T": 19.0,
+          "GPU": 44.17,
+          "HYB": 58.33,
+          "BEST": 58.33,
+          "BEST_BACKEND": "HYB",
+          "blocks": 50,
+          "ir_tokens": 688
+        },
+        "doudizhu_2p_46": {
+          "1T": 0.61,
+          "16T": 6.26,
+          "GPU": 52.87,
+          "HYB": 43.0,
+          "BEST": 52.87,
+          "BEST_BACKEND": "GPU",
+          "blocks": 46,
+          "ir_tokens": 789
+        },
+        "doudizhu_54": {
+          "1T": 0.8,
+          "16T": 8.24,
+          "GPU": 50.97,
+          "HYB": 48.56,
+          "BEST": 50.97,
+          "BEST_BACKEND": "GPU",
+          "blocks": 47,
+          "ir_tokens": 822
+        },
+        "gouji_216": {
+          "1T": 2.44,
+          "16T": 23.86,
+          "BEST": 23.86,
+          "BEST_BACKEND": "16T",
+          "blocks": 39,
+          "ir_tokens": 649
+        },
+        "guandan_108": {
+          "1T": 0.71,
+          "16T": 7.37,
+          "GPU": 12.92,
+          "HYB": 26.11,
+          "BEST": 26.11,
+          "BEST_BACKEND": "HYB",
+          "blocks": 40,
+          "ir_tokens": 1086
+        },
+        "mahjong_136": {
+          "1T": 1.16,
+          "16T": 11.03,
+          "GPU": 12.69,
+          "HYB": 23.3,
+          "BEST": 23.3,
+          "BEST_BACKEND": "HYB",
+          "blocks": 45,
+          "ir_tokens": 803
+        },
+        "mahjong_sichuan_108": {
+          "1T": 1.29,
+          "16T": 13.21,
+          "GPU": 7.13,
+          "HYB": 16.18,
+          "BEST": 16.18,
+          "BEST_BACKEND": "HYB",
+          "blocks": 47,
+          "ir_tokens": 759
+        },
+        "sanguosha_poker_108": {
+          "1T": 1.7,
+          "16T": 16.26,
+          "BEST": 16.26,
+          "BEST_BACKEND": "16T",
+          "blocks": 243,
+          "ir_tokens": 4252
+        },
+        "spatial_grid_line_36": {
+          "1T": 0.26,
+          "16T": 2.78,
+          "GPU": 31.89,
+          "HYB": 30.56,
+          "BEST": 31.89,
+          "BEST_BACKEND": "GPU",
+          "blocks": 40,
+          "ir_tokens": 849
+        },
+        "texas_holdem_nlh_52": {
+          "1T": 0.67,
+          "16T": 6.24,
+          "BEST": 6.24,
+          "BEST_BACKEND": "16T",
+          "blocks": 95,
+          "ir_tokens": 1546
+        },
+        "tractor_108": {
+          "1T": 1.49,
+          "16T": 15.26,
+          "BEST": 15.26,
+          "BEST_BACKEND": "16T",
+          "blocks": 65,
+          "ir_tokens": 1185
+        }
+      }
     }
   },
   "kompiler_9950x_avx512_rtx5060_v0.6_d6d8a1c": {

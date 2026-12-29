@@ -1,6 +1,6 @@
 [package]
 name = "unigame-vm"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Zero-prior universal imperfect-information game VM (unigame-vm v1.1.0 KISS RISC ISA) — pure 7-block RISC CFG + 3 mathematical set-solver VPUs, advancing state RNG, zero-cheat IS-MCTS determinization, bilateral ledger primitive, 2D ray/hurdle graph board topology, WGSL 128-block GPU interpreter, zero-copy C-ABI/Python tensor batch bridge, and |V|=1024 pure-integer tokenizer"
 

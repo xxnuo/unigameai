@@ -5,6 +5,7 @@ use std::time::Instant;
 use unigame_vm::compiler::CompiledRule;
 use unigame_vm::machine::{legal_actions, new_episode, observe_state, step};
 use unigame_vm::scheduler::HeterogeneousVmScheduler;
+use unigame_vm::search::{run_arena_vs_random, IsMctsConfig};
 use unigame_vm::server::{discover_external_games, format_action_human, run_debugger_server};
 use unigame_vm::simd_ops::FastRng;
 use unigame_vm::tokenizer::{
@@ -117,12 +118,66 @@ fn main() {
             }
         }
 
+        "arena" => {
+            let mut rule_filter = "board_graph_tactics_16".to_string();
+            let mut episodes: u32 = 32;
+            let mut sims: u32 = 128;
+            let mut worlds: usize = 16;
+            let mut seed: u64 = 20261229;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--rule" if i + 1 < args.len() => {
+                        rule_filter = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--episodes" if i + 1 < args.len() => {
+                        episodes = args[i + 1].parse().unwrap_or(32);
+                        i += 2;
+                    }
+                    "--sims" if i + 1 < args.len() => {
+                        sims = args[i + 1].parse().unwrap_or(128);
+                        i += 2;
+                    }
+                    "--worlds" if i + 1 < args.len() => {
+                        worlds = args[i + 1].parse().unwrap_or(16);
+                        i += 2;
+                    }
+                    "--seed" if i + 1 < args.len() => {
+                        seed = args[i + 1].parse().unwrap_or(20261229);
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let ws_root = locate_workspace_root(None);
+            let games = discover_external_games(&ws_root).unwrap_or_default();
+            let cfg = IsMctsConfig {
+                num_worlds: worlds,
+                simulations: sims,
+                max_time_ms: Some(2500),
+                ..IsMctsConfig::default()
+            };
+            for (key, _src, rule) in &games {
+                if rule_filter != "all" && key != &rule_filter {
+                    continue;
+                }
+                let rep = run_arena_vs_random(rule, episodes, 0, &cfg, seed);
+                println!(
+                    "[ARENA IS-MCTS({}w, {}s) vs Random] {:26} | eps={} | W/D/L={}/{}/{} | win_rate={:.1}% | mean_delta={:+.2} | {:.1}ms | {}",
+                    worlds, sims, key, rep.episodes, rep.wins, rep.draws, rep.losses,
+                    rep.win_rate * 100.0, rep.mean_net_delta, rep.elapsed_ms, rule.spec.title
+                );
+            }
+        }
+
         _ => {
-            println!("UniGame-VM v1.0.0 (Frozen ISA): Pure 7-Block RISC + 3 Set-Solver VPU Game VM + |V|=1024 Pure-Integer Tokenizer");
+            println!("UniGame-VM v1.2.0 (Frozen ISA): Pure 7-Block RISC + 3 Set-Solver VPU Game VM + |V|=1024 Pure-Integer Tokenizer");
             println!("Usage:");
             println!("  unigame-vm check-ts [games_dir|file.ts]    Compile & verify external TypeScript programs");
             println!("  unigame-vm bench [--rule all|key|file.ts] [--episodes 16384]");
             println!("  unigame-vm inspect [--rule key|file.ts] [--seed 42] [--steps 12] [--tokens] [--max-seq-len 2048|none]");
+            println!("  unigame-vm arena [--rule key|all] [--episodes 32] [--sims 128] [--worlds 16]");
             println!("  unigame-vm serve [--host 127.0.0.1] [--port 8765]");
         }
     }
