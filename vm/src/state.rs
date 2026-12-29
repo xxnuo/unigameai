@@ -1,6 +1,8 @@
-//! Zero-heap-allocation dual-view `VmState` (`Copy`, cache-line aligned)
-//! embedding the 5 pure First-Class Citizens: `Card` instances, `Zone` containers,
-//! `Money` ledger & registers, `Pattern` memory slots, and `Block` execution state.
+//! Zero-heap-allocation hot `VmState` (`Copy`, cache-line aligned, hot/cold decoupled)
+//! embedding the 5 pure First-Class Citizens: `Card` instances (8-byte zero-padding SoA),
+//! `Zone` containers, `Money` ledger & registers, `Pattern` memory slots, and `Block` execution state.
+//! Static box topology (`box_sites`, `box_ordered`, `box_vis_exist`) lives in `CompiledRule` ROM,
+//! and cold episode event history lives in `EpisodeTape` outside `VmState`.
 
 use serde::{Deserialize, Serialize};
 
@@ -53,8 +55,10 @@ pub struct MatchCarry {
     pub money_balances: Vec<i64>,
 }
 
+/// Tight 8-byte zero-padding particle header (`sizeof(CardInst) == 8`; `u128` feasibility masks
+/// are stored contiguously in `VmState::inst_feasible` to eliminate 3,072 bytes of alignment padding).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardInst {
     pub type_id: u8,
     pub zone_id: u8,
@@ -62,24 +66,8 @@ pub struct CardInst {
     pub order_idx: u8,
     /// FOSG observer bitmask: bit `i` == 1 iff seat `i` knows exact `type_id`.
     pub known_mask: u16,
-    /// Physical site/slot index (`0..sites`) inside `zone_id` (board coordinate or ordered stack slot; sits in free `#[repr(C)]` padding!).
+    /// Physical site/slot index (`0..sites`) inside `zone_id`.
     pub site_id: u16,
-    /// Belief-SG public deductive feasibility mask over card types `0..MAX_TYPES`.
-    pub public_feasible: u128,
-}
-
-impl Default for CardInst {
-    fn default() -> Self {
-        Self {
-            type_id: 0,
-            zone_id: 0,
-            back_group: 0,
-            order_idx: 0,
-            known_mask: 0,
-            site_id: 0,
-            public_feasible: 0,
-        }
-    }
 }
 
 #[repr(C)]
@@ -194,15 +182,16 @@ pub enum PendingMode {
     Terminal = 3,
 }
 
-/// Cache-line aligned, 100% stack-allocated dual-view virtual machine state (`Copy`).
+/// Cache-line aligned, 100% stack-allocated hot virtual machine state (`Copy`).
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 pub struct VmState {
-    // 1. Zone & Card Particle Multiset Object
+    // 1. Zone & Card Particle Multiset Object (SoA layout: 8B CardInst + 16B inst_feasible)
     pub num_cards: u16,
     pub source_cursor: u16,
     pub source_end: u16,
     pub instances: [CardInst; MAX_CARDS],
+    pub inst_feasible: [u128; MAX_CARDS],
     pub zone_counts: [[u8; MAX_TYPES]; MAX_ZONES],
     pub zone_presence: [u128; MAX_ZONES],
     pub zone_totals: [u16; MAX_ZONES],
@@ -225,10 +214,7 @@ pub struct VmState {
     pub seat_regs: [[i32; MAX_SEAT_REGS]; MAX_SEATS],
     pub seat_reg_vis: [[u16; MAX_SEAT_REGS]; MAX_SEATS],
     pub seat_masks: [u128; MAX_SEATS],
-    pub box_vis_exist: [u16; MAX_ZONES],
     pub box_vis_identity: [u16; MAX_ZONES],
-    pub box_sites: [u16; MAX_ZONES],
-    pub box_ordered: [bool; MAX_ZONES],
 
     // 4. Seat Partition & Completion State
     pub num_seats: u8,
@@ -287,7 +273,7 @@ pub struct VmState {
 
     pub step_count: u16,
     pub winning_group: i8,
-    /// Advancing 64-bit episode / search-particle PRNG state for Nature (`RandomOp`) nodes.
+    /// Advancing 64-bit episode / particle PRNG state for Nature (`RandomOp`) nodes.
     pub rng_state: u64,
 }
 
@@ -298,6 +284,7 @@ impl VmState {
             source_cursor: 0,
             source_end: 0,
             instances: [CardInst::default(); MAX_CARDS],
+            inst_feasible: [0; MAX_CARDS],
             zone_counts: [[0; MAX_TYPES]; MAX_ZONES],
             zone_presence: [0; MAX_ZONES],
             zone_totals: [0; MAX_ZONES],
@@ -314,10 +301,7 @@ impl VmState {
             seat_regs: [[0; MAX_SEAT_REGS]; MAX_SEATS],
             seat_reg_vis: [[0xFFFF; MAX_SEAT_REGS]; MAX_SEATS],
             seat_masks: [0; MAX_SEATS],
-            box_vis_exist: [0xFFFF; MAX_ZONES],
             box_vis_identity: [0xFFFF; MAX_ZONES],
-            box_sites: [1; MAX_ZONES],
-            box_ordered: [false; MAX_ZONES],
             num_seats: 0,
             active_mask: 0,
             finished_mask: 0,
@@ -401,7 +385,7 @@ impl VmState {
     }
 }
 
-/// Factored Observation event entry emitted by `step()`.
+/// Factored Observation event entry emitted by human-readable `step()`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FosgEvent {
     pub step: u16,
@@ -411,7 +395,7 @@ pub struct FosgEvent {
     pub moved_cards: Vec<(u8, u8)>,
 }
 
-/// Mid-game external state injection descriptor (`load_snapshot`) for online IS-MCTS & live tracker integration.
+/// Mid-game external state injection descriptor (`load_snapshot`) for live tracker integration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MidGameSnapshot {
     pub observer_seat: u8,

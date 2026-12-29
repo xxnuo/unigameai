@@ -70,6 +70,18 @@ impl FastRng {
     }
 
     #[inline(always)]
+    pub fn state_words(&self) -> [u64; 4] {
+        self.s
+    }
+
+    #[inline(always)]
+    pub fn from_state_words(s: [u64; 4]) -> Self {
+        Self {
+            s: if s == [0; 4] { [1, 0, 0, 0] } else { s },
+        }
+    }
+
+    #[inline(always)]
     pub fn next_bounded(&mut self, bound: usize) -> usize {
         if bound <= 1 {
             return 0;

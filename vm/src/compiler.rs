@@ -1,18 +1,49 @@
-//! LLVM-Inspired 3-Pass VM Compiler (`RuleSpec -> Verified Basic-Block Graph & Target Tables`).
+//! LLVM-Inspired 3-Pass VM Compiler (`RuleSpec -> Verified 64B Bytecode, 20B Card ROM & Static Box Tables`).
 //!
 //! - **Pass 1 (`pass1_verify_and_link_blocks`)**: Verifies `Card` dense indexing, `Zone` conservation,
 //!   `Money` solvency invariants, `Pattern` card-ID bounds, unique `Block` labels, valid jump targets,
 //!   and acyclic zero-step `GuardJump` paths, linking labels into `O(1)` program counter edges.
-//! - **Pass 2 (`pass2_canonicalize_and_probe`)**: Emits canonical structural IR tokens and a 16-dim feature probe.
-//! - **Pass 3 (`pass3_lower_ir_ops`)**: Emits human-inspectable `Vec<IrOp>` over `Card / Zone / Money / Pattern / Block`.
+//! - **Pass 2 (`pass2_compute_probe` + flat `64B` `CompiledBlock` + `20B` `CompiledCardRom`)**: Emits
+//!   cache-line-aligned `Copy` bytecode, static box topology tables, and canonical `|V|=1024` IR tokens.
+//! - **Pass 3 (`pass3_lower_ir_ops` + `bytecode::verify_bytecode_static`)**: Emits inspectable `IrOp`s
+//!   and runs the full Static Bytecode Verifier (bounds + non-yielding loop termination proof).
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ir::*;
+use crate::state::{zone_global_box, zone_seat_box, ZONE_SOURCE};
 
 pub const BLOCK_HALT: u8 = u8::MAX;
+
+/// Compact 20-byte `Copy` static card ROM row (zero `String` heap pointers on hot execution loops).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompiledCardRom {
+    pub id: u8,
+    pub count: u8,
+    pub back_group: u8,
+    pub pad: u8,
+    pub coords: [i8; 2],
+    pub group: i16,
+    pub rank: i16,
+    pub score: i16,
+    pub attrs: [i16; 4],
+}
+
+#[inline(always)]
+fn resolve_static_vis_mask(num_seats: u8, spec: BoxVisSpec, owner: Option<u8>) -> u16 {
+    let pub_all = (1u16 << num_seats) - 1;
+    match spec {
+        BoxVisSpec::HiddenNone => 0,
+        BoxVisSpec::OwnerOnly | BoxVisSpec::SharedPair => {
+            owner.map_or(0, |s| (1u16 << s) & pub_all)
+        }
+        BoxVisSpec::PublicAll => pub_all,
+        BoxVisSpec::SeatMask(m) => m & pub_all,
+    }
+}
 
 /// Cache-line-aligned `Copy` schedule descriptor with pre-linked return PC (`BLOCK_HALT` = none).
 #[derive(Clone, Copy, Debug)]
@@ -119,7 +150,7 @@ pub enum CompiledBlockKind {
     },
 }
 
-/// Contiguous L1-cache-friendly `Copy` RISC instruction (`<= 56` bytes, zero `String`, zero `Vec`).
+/// Contiguous L1-cache-friendly `Copy` RISC instruction (`<= 64` bytes, zero `String`, zero `Vec`).
 #[derive(Clone, Copy, Debug)]
 pub struct CompiledBlock {
     pub e0: u8,
@@ -134,6 +165,12 @@ pub struct CompiledRule {
     pub block_edges: Vec<(u8, u8)>,
     /// Flat `Copy` RISC bytecode stream executed by `machine.rs` hot loops without AST pointer chasing.
     pub bytecode: Vec<CompiledBlock>,
+    /// Flat `Copy` 20-byte card ROM array (zero `String` heap indirection on hot paths).
+    pub cards_rom: [CompiledCardRom; MAX_TYPES],
+    /// Static per-zone site capacities, ordering flags, and existence visibility masks (hoisted out of `VmState`).
+    pub box_sites: [u16; MAX_ZONES],
+    pub box_ordered: [bool; MAX_ZONES],
+    pub box_vis_exist: [u16; MAX_ZONES],
     pub compiled_options: Vec<DiscreteOptionSpec>,
     pub compiled_board_sites: Vec<CompiledBoardSiteSpec>,
     pub compiled_box_targets: Vec<CompiledBoxTargetSpec>,
@@ -181,6 +218,8 @@ pub struct RuleCompileReport {
     pub partition_mode: String,
     pub max_steps_guard: u16,
     pub canonical_token_len: usize,
+    pub ugbc_stripped_bytes: usize,
+    pub bytecode_checksum_hex: String,
     pub lowered_ir_ops: Vec<String>,
     pub money_mode_summary: String,
     pub rule_probe: [f32; 16],
@@ -193,6 +232,7 @@ impl CompiledRule {
     pub fn compile(spec: RuleSpec) -> Result<Self, String> {
         let (total_cards, block_edges) = Self::pass1_verify_and_link_blocks(&spec)?;
 
+        let mut cards_rom = [CompiledCardRom::default(); MAX_TYPES];
         let mut expected_type_counts = [0u8; MAX_TYPES];
         let mut back_domain_masks = [0u128; 16];
         let mut all_types_mask = 0u128;
@@ -200,6 +240,17 @@ impl CompiledRule {
         let mut distinct_ranks = Vec::new();
 
         for (idx, c) in spec.cards.iter().enumerate() {
+            cards_rom[idx] = CompiledCardRom {
+                id: c.id,
+                count: c.count,
+                back_group: c.back_group,
+                pad: 0,
+                coords: c.coords,
+                group: c.group,
+                rank: c.rank,
+                score: c.score,
+                attrs: c.attrs,
+            };
             expected_type_counts[idx] = c.count;
             let bit = 1u128 << idx;
             all_types_mask |= bit;
@@ -215,6 +266,27 @@ impl CompiledRule {
         }
         distinct_groups.sort_unstable();
         distinct_ranks.sort_unstable();
+
+        let pub_all = (1u16 << spec.num_seats) - 1;
+        let mut box_sites = [1u16; MAX_ZONES];
+        let mut box_ordered = [false; MAX_ZONES];
+        let mut box_vis_exist = [pub_all; MAX_ZONES];
+        box_ordered[ZONE_SOURCE as usize] = true;
+        for b in &spec.setup.boxes {
+            if b.per_seat {
+                for s in 0..spec.num_seats {
+                    let z = zone_seat_box(b.slot, s) as usize;
+                    box_sites[z] = b.sites.max(1);
+                    box_ordered[z] = b.ordered;
+                    box_vis_exist[z] = resolve_static_vis_mask(spec.num_seats, b.vis_exist, Some(s));
+                }
+            } else {
+                let z = zone_global_box(b.slot) as usize;
+                box_sites[z] = b.sites.max(1);
+                box_ordered[z] = b.ordered;
+                box_vis_exist[z] = resolve_static_vis_mask(spec.num_seats, b.vis_exist, None);
+            }
+        }
 
         let mut group_coord_mask = vec![[0u128; 32]; distinct_groups.len().max(1)];
         let mut any_coord_mask = [0u128; 32];
@@ -264,95 +336,45 @@ impl CompiledRule {
             }
         }
 
-        let mut roll_seat_reg_bounds: [Option<(i32, i32)>; crate::state::MAX_SEAT_REGS] = [None; crate::state::MAX_SEAT_REGS];
+        let mut roll_seat_reg_bounds: [Option<(i32, i32)>; crate::state::MAX_SEAT_REGS] =
+            [None; crate::state::MAX_SEAT_REGS];
         let mut roll_global_reg_bounds: [Option<(i32, i32)>; MAX_REGS] = [None; MAX_REGS];
-        let mut has_cpu_only_block = false;
-        let mut has_vpu_main_kernel = false;
         for blk in &spec.blocks {
-            match &blk.kind {
-                BlockKind::CallSub { .. } | BlockKind::RetSub { .. } => {}
-                BlockKind::PlayerYield { schedule, domain, .. } => {
-                    if matches!(schedule, YieldSchedule::PriorityInterrupt { .. })
-                        && !matches!(domain, YieldDomain::VpuPartitionClaim { .. })
-                    {
-                        has_cpu_only_block = true;
-                    }
-                    match domain {
-                        YieldDomain::VpuSubsetCompare { .. }
-                        | YieldDomain::VpuPartitionTurn { .. } => {
-                            has_vpu_main_kernel = true;
-                        }
-                        YieldDomain::DiscreteOptions { .. }
-                        | YieldDomain::IntRange { .. }
-                        | YieldDomain::VpuPartitionClaim { .. } => {}
-                        YieldDomain::BoardSite { .. }
-                        | YieldDomain::VpuGroupTrickPlay { .. }
-                        | YieldDomain::BoxItemTarget { .. } => {
-                            has_cpu_only_block = true;
-                        }
-                    }
-                }
-                BlockKind::KeeperOp { op, .. } => match op {
-                    KeeperMicroOp::ConfigCardMask { card_ids, .. } if !card_ids.is_empty() => {
-                        has_cpu_only_block = true;
-                    }
-                    KeeperMicroOp::RouteAfterSubsetEmit { ring_probe_offset: Some(_), .. }
-                    | KeeperMicroOp::AdvanceSubsetPass { ring_probe_offset: Some(_), .. } => {
-                        has_cpu_only_block = true;
-                    }
-                    KeeperMicroOp::MoveBox { from_site, to_site, displace_to_box, .. }
-                        if !matches!(from_site, SiteSel::Any | SiteSel::Top)
-                            || !matches!(to_site, SiteSel::Any | SiteSel::Top)
-                            || displace_to_box.is_some() =>
-                    {
-                        has_cpu_only_block = true;
-                    }
-                    KeeperMicroOp::QueryBestPattern { .. }
-                    | KeeperMicroOp::QuerySitePiece { .. }
-                    | KeeperMicroOp::ResetTrickRound { .. }
-                    | KeeperMicroOp::CompleteTrickRound
-                    | KeeperMicroOp::EliminateSeat { .. } => {
-                        has_cpu_only_block = true;
-                    }
-                    _ => {}
-                },
-                BlockKind::RandomOp { op, .. } => {
-                    if let RandomMicroOp::RollVar { seat, reg, min_val, max_val, .. } = *op {
-                        let lo = min_val.min(max_val);
-                        let hi = min_val.max(max_val);
-                        if seat.is_some() {
-                            if (reg as usize) < crate::state::MAX_SEAT_REGS {
-                                roll_seat_reg_bounds[reg as usize] = Some(match roll_seat_reg_bounds[reg as usize] {
-                                    Some((a, b)) => (a.min(lo), b.max(hi)),
-                                    None => (lo, hi),
-                                });
-                            }
-                        } else if (reg as usize) < MAX_REGS {
-                            roll_global_reg_bounds[reg as usize] = Some(match roll_global_reg_bounds[reg as usize] {
+            if let BlockKind::RandomOp {
+                op:
+                    RandomMicroOp::RollVar {
+                        seat,
+                        reg,
+                        min_val,
+                        max_val,
+                        ..
+                    },
+                ..
+            } = blk.kind
+            {
+                let lo = min_val.min(max_val);
+                let hi = min_val.max(max_val);
+                if seat.is_some() {
+                    if (reg as usize) < crate::state::MAX_SEAT_REGS {
+                        roll_seat_reg_bounds[reg as usize] =
+                            Some(match roll_seat_reg_bounds[reg as usize] {
                                 Some((a, b)) => (a.min(lo), b.max(hi)),
                                 None => (lo, hi),
                             });
-                        }
                     }
-                    if matches!(
-                        op,
-                        RandomMicroOp::PermutePartitions { .. } | RandomMicroOp::DrawBox { .. }
-                    ) {
-                        has_cpu_only_block = true;
-                    }
+                } else if (reg as usize) < MAX_REGS {
+                    roll_global_reg_bounds[reg as usize] =
+                        Some(match roll_global_reg_bounds[reg as usize] {
+                            Some((a, b)) => (a.min(lo), b.max(hi)),
+                            None => (lo, hi),
+                        });
                 }
-                BlockKind::GuardJump { cond, .. } => {
-                    if matches!(cond, GuardCond::BoxSiteOccupied { .. }) {
-                        has_cpu_only_block = true;
-                    }
-                }
-                BlockKind::PlayerSelect { .. } => {}
             }
         }
-        let gpu_compatible = spec.num_seats <= 4
-            && spec.blocks.len() <= 128
-            && has_vpu_main_kernel
-            && !has_cpu_only_block;
+
+        // Unified 256-Block 10-Seat WGSL GPU Bytecode VM covers 100% of the RISC + 3-VPU ISA!
+        let gpu_compatible =
+            (spec.num_seats as usize) <= MAX_SEATS && spec.blocks.len() <= MAX_BLOCKS;
 
         let rule_probe = Self::pass2_compute_probe(&spec, total_cards);
         let lowered_ir = Self::pass3_lower_ir_ops(&spec, &block_edges);
@@ -524,13 +546,14 @@ impl CompiledRule {
                             let r_slice = &rules[..(rule_len as usize)];
                             compiled_target_rules.extend_from_slice(r_slice);
                             let mut tmask = [0u32; MAX_TYPES];
-                            for cdef in &spec.cards {
+                            for idx_c in 0..spec.cards.len() {
+                                let crom = &cards_rom[idx_c];
                                 let mut m = 0u32;
                                 for (ri, rl) in r_slice.iter().enumerate() {
                                     let ok = match rl.card_attr_eq {
                                         None => true,
                                         Some((col, want_v)) => {
-                                            crate::machine_isa::read_card_col(cdef, col)
+                                            crate::machine_isa::read_card_rom_col(crom, col)
                                                 == (want_v as i32)
                                         }
                                     };
@@ -538,7 +561,7 @@ impl CompiledRule {
                                         m |= 1u32 << ri;
                                     }
                                 }
-                                tmask[cdef.id as usize] = m;
+                                tmask[crom.id as usize] = m;
                             }
                             let mask_slot = compiled_target_type_masks.len().min(255) as u8;
                             compiled_target_type_masks.push(tmask);
@@ -577,6 +600,10 @@ impl CompiledRule {
             spec,
             block_edges,
             bytecode,
+            cards_rom,
+            box_sites,
+            box_ordered,
+            box_vis_exist,
             compiled_options,
             compiled_board_sites,
             compiled_box_targets,
@@ -601,7 +628,18 @@ impl CompiledRule {
         };
         let id_perm = crate::tokenizer::SymmetryPermuter::identity(&compiled);
         compiled.canonical_ir_tokens = crate::tokenizer::encode_static_prefix(&compiled, &id_perm);
+        crate::bytecode::verify_bytecode_static(&compiled)?;
         Ok(compiled)
+    }
+
+    #[inline]
+    pub fn to_ugbc_bytes(&self, strip_debug: bool) -> Result<Vec<u8>, String> {
+        crate::bytecode::encode_ugbc_bytes(self, strip_debug)
+    }
+
+    #[inline]
+    pub fn from_ugbc_bytes(bytes: &[u8]) -> Result<Self, String> {
+        crate::bytecode::decode_ugbc_bytes(bytes)
     }
 
     /// Pass 1: Static Conservation, Reference Bounds & Basic-Block Control-Flow Linking.
@@ -723,8 +761,14 @@ impl CompiledRule {
 
         for ppat in &spec.partition_patterns {
             match ppat {
-                PartitionPatternSpec::CoverSetPlusOneDup { name, required_ids, .. }
-                | PartitionPatternSpec::DisjointDomainCover { name, allowed_ids: required_ids, .. } => {
+                PartitionPatternSpec::CoverSetPlusOneDup {
+                    name, required_ids, ..
+                }
+                | PartitionPatternSpec::DisjointDomainCover {
+                    name,
+                    allowed_ids: required_ids,
+                    ..
+                } => {
                     for &cid in required_ids {
                         if (cid as usize) >= k_types {
                             return Err(format!(
@@ -738,7 +782,6 @@ impl CompiledRule {
             }
         }
 
-        // Build Basic-Block symbol table & resolve edges
         let mut label_map: HashMap<&str, u8> = HashMap::with_capacity(spec.blocks.len());
         for (pc, blk) in spec.blocks.iter().enumerate() {
             let trimmed = blk.id.trim();
@@ -824,7 +867,9 @@ impl CompiledRule {
                             if (reg as usize) >= crate::state::MAX_SEAT_REGS {
                                 return Err(format!(
                                     "Pass1 Error in block '{}': seat_reg {} >= {}",
-                                    blk.id, reg, crate::state::MAX_SEAT_REGS
+                                    blk.id,
+                                    reg,
+                                    crate::state::MAX_SEAT_REGS
                                 ));
                             }
                         }
@@ -997,7 +1042,7 @@ impl CompiledRule {
         type_id: usize,
         regs: &[i32; MAX_REGS],
     ) -> (i16, i16) {
-        let c = &self.spec.cards[type_id];
+        let c = &self.cards_rom[type_id];
         let base_rank = match self.spec.rank_remap {
             RankRemap::None => c.rank,
             RankRemap::MatchRankReg { reg, mapped_rank } => {
@@ -1023,7 +1068,9 @@ impl CompiledRule {
                     return (*target_group, base_rank);
                 }
                 let in_grp = match_group_reg.is_some_and(|r| {
-                    (r as usize) < MAX_REGS && regs[r as usize] >= 0 && c.group as i32 == regs[r as usize]
+                    (r as usize) < MAX_REGS
+                        && regs[r as usize] >= 0
+                        && c.group as i32 == regs[r as usize]
                 });
                 let in_rnk = match_rank_reg
                     .is_some_and(|r| (r as usize) < MAX_REGS && c.rank as i32 == regs[r as usize]);
@@ -1058,7 +1105,8 @@ impl CompiledRule {
             WildSelector::MatchGroupAndRankReg { group, reg } => {
                 let target_rank = regs[*reg as usize] as i16;
                 let mut m = 0u128;
-                for c in &self.spec.cards {
+                for tid in 0..self.num_types {
+                    let c = &self.cards_rom[tid];
                     if c.group == *group && c.rank == target_rank {
                         m |= 1u128 << c.id;
                     }
@@ -1068,7 +1116,8 @@ impl CompiledRule {
             WildSelector::MatchRankReg { reg } => {
                 let target_rank = regs[*reg as usize] as i16;
                 let mut m = 0u128;
-                for c in &self.spec.cards {
+                for tid in 0..self.num_types {
+                    let c = &self.cards_rom[tid];
                     if c.rank == target_rank {
                         m |= 1u128 << c.id;
                     }
@@ -1078,7 +1127,7 @@ impl CompiledRule {
         }
     }
 
-    /// Pass 2: Compute 16-Dim Normalized Rule Feature Probe (canonical IR tokens emitted via `tokenizer::encode_static_prefix`).
+    /// Pass 2: Compute 16-Dim Normalized Rule Feature Probe.
     fn pass2_compute_probe(spec: &RuleSpec, total_cards: u16) -> [f32; 16] {
         let mut p = [0.0f32; 16];
         let tot = (total_cards as f32).max(1.0);
@@ -1109,16 +1158,19 @@ impl CompiledRule {
         for blk in &spec.blocks {
             match &blk.kind {
                 BlockKind::PlayerYield { domain, .. } => match domain {
-                    YieldDomain::DiscreteOptions { .. } | YieldDomain::IntRange { .. } => p[12] = 1.0,
-                    YieldDomain::VpuSubsetCompare { .. } | YieldDomain::VpuGroupTrickPlay { .. } => p[14] = 1.0,
-                    YieldDomain::VpuPartitionTurn { .. } | YieldDomain::VpuPartitionClaim { .. } => p[15] = 1.0,
+                    YieldDomain::DiscreteOptions { .. } | YieldDomain::IntRange { .. } => {
+                        p[12] = 1.0
+                    }
+                    YieldDomain::VpuSubsetCompare { .. }
+                    | YieldDomain::VpuGroupTrickPlay { .. } => p[14] = 1.0,
+                    YieldDomain::VpuPartitionTurn { .. }
+                    | YieldDomain::VpuPartitionClaim { .. } => p[15] = 1.0,
                     _ => {}
                 },
                 BlockKind::PlayerSelect { .. } => p[13] = 1.0,
                 _ => {}
             }
         }
-
         p
     }
 
@@ -1190,7 +1242,10 @@ impl CompiledRule {
                     ante,
                     ante_to_pot,
                     ..
-                } => format!("Money.Init(init={}, ante={}, pot={})", initial, ante, ante_to_pot),
+                } => format!(
+                    "Money.Init(init={}, ante={}, pot={})",
+                    initial, ante, ante_to_pot
+                ),
                 IrOp::ZoneDeal {
                     per_seat,
                     aux0,
@@ -1229,10 +1284,7 @@ impl CompiledRule {
             .collect();
 
         let money_mode_summary = if self.spec.money.allow_negative {
-            format!(
-                "Zero-Sum Score Mode (mult_cap={}x)",
-                self.spec.money.mult_cap
-            )
+            format!("Zero-Sum Score Mode (mult_cap={}x)", self.spec.money.mult_cap)
         } else {
             format!(
                 "Bounded Ledger Mode (init={}, ante={}, cap_own={}, max_payout={:?}, mult_cap={}x)",
@@ -1254,27 +1306,23 @@ impl CompiledRule {
                 let primary_next = (e0 != BLOCK_HALT).then_some(e0);
                 let alt_next = (e1 != BLOCK_HALT).then_some(e1);
                 let (kind_tag, vpu_tag, summary) = match &blk.kind {
-                    BlockKind::GuardJump { cond, .. } => (
-                        "GuardJump".to_string(),
-                        None,
-                        format!("{:?}", cond),
-                    ),
-                    BlockKind::KeeperOp { op, .. } => (
-                        "KeeperOp".to_string(),
-                        None,
-                        format!("{:?}", op),
-                    ),
-                    BlockKind::RandomOp { op, .. } => (
-                        "RandomOp".to_string(),
-                        None,
-                        format!("{:?}", op),
-                    ),
-                    BlockKind::PlayerSelect { mode, .. } => (
-                        "PlayerSelect".to_string(),
-                        None,
-                        format!("{:?}", mode),
-                    ),
-                    BlockKind::CallSub { target_block, return_block, .. } => (
+                    BlockKind::GuardJump { cond, .. } => {
+                        ("GuardJump".to_string(), None, format!("{:?}", cond))
+                    }
+                    BlockKind::KeeperOp { op, .. } => {
+                        ("KeeperOp".to_string(), None, format!("{:?}", op))
+                    }
+                    BlockKind::RandomOp { op, .. } => {
+                        ("RandomOp".to_string(), None, format!("{:?}", op))
+                    }
+                    BlockKind::PlayerSelect { mode, .. } => {
+                        ("PlayerSelect".to_string(), None, format!("{:?}", mode))
+                    }
+                    BlockKind::CallSub {
+                        target_block,
+                        return_block,
+                        ..
+                    } => (
                         "CallSub".to_string(),
                         None,
                         format!("call @{} (ret @{})", target_block, return_block),
@@ -1288,12 +1336,22 @@ impl CompiledRule {
                             format!("ret (fallback @{})", fallback_block)
                         },
                     ),
-                    BlockKind::PlayerYield { schedule, domain, .. } => {
+                    BlockKind::PlayerYield {
+                        schedule, domain, ..
+                    } => {
                         let vpu = match domain {
-                            YieldDomain::VpuSubsetCompare { .. } => Some("VpuSubsetCompare".to_string()),
-                            YieldDomain::VpuPartitionTurn { .. } => Some("VpuPartitionTurn".to_string()),
-                            YieldDomain::VpuPartitionClaim { .. } => Some("VpuPartitionClaim".to_string()),
-                            YieldDomain::VpuGroupTrickPlay { .. } => Some("VpuGroupTrickPlay".to_string()),
+                            YieldDomain::VpuSubsetCompare { .. } => {
+                                Some("VpuSubsetCompare".to_string())
+                            }
+                            YieldDomain::VpuPartitionTurn { .. } => {
+                                Some("VpuPartitionTurn".to_string())
+                            }
+                            YieldDomain::VpuPartitionClaim { .. } => {
+                                Some("VpuPartitionClaim".to_string())
+                            }
+                            YieldDomain::VpuGroupTrickPlay { .. } => {
+                                Some("VpuGroupTrickPlay".to_string())
+                            }
                             _ => None,
                         };
                         (
@@ -1315,6 +1373,14 @@ impl CompiledRule {
             })
             .collect();
 
+        let ugbc_stripped_bytes = self
+            .to_ugbc_bytes(true)
+            .map(|b| b.len())
+            .unwrap_or(0);
+        let checksum = crate::bytecode::verify_bytecode_static(self)
+            .map(|v| format!("0x{:016x}", v.checksum64))
+            .unwrap_or_else(|_| "0x0".into());
+
         RuleCompileReport {
             title: self.spec.title.clone(),
             num_seats: self.spec.num_seats,
@@ -1326,6 +1392,8 @@ impl CompiledRule {
             partition_mode: format!("{:?}", self.spec.partition_mode),
             max_steps_guard: self.spec.max_steps_guard,
             canonical_token_len: self.canonical_ir_tokens.len(),
+            ugbc_stripped_bytes,
+            bytecode_checksum_hex: checksum,
             lowered_ir_ops,
             money_mode_summary,
             rule_probe: self.rule_probe,

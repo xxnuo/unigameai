@@ -146,7 +146,7 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
             return Err(format!("Snapshot card conservation violation on type {}", tid));
         }
         rem[tid as usize] -= cnt;
-        let cdef = &rule.spec.cards[tid as usize];
+        let cdef = &rule.cards_rom[tid as usize];
         let feas = if kmask == pub_all { 1u128 << tid } else { rule.back_domain_masks[(cdef.back_group as usize).min(15)] };
         for _ in 0..cnt {
             st.instances[*cur] = CardInst {
@@ -156,8 +156,8 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
                 order_idx: (*cur & 0xFF) as u8,
                 known_mask: kmask,
                 site_id: *cur as u16,
-                public_feasible: feas,
             };
+            st.inst_feasible[*cur] = feas;
             add_histogram(st, zone, tid, 1);
             *cur += 1;
         }
@@ -178,11 +178,11 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
         if *seat >= n { continue; }
         if *seat == snap.observer_seat {
             for &(tid, mut cnt) in cards {
-                for inst in &mut st.instances[..inst_idx] {
+                for k_i in 0..inst_idx {
                     if cnt == 0 { break; }
-                    if inst.zone_id == obs_zone && inst.type_id == tid && inst.known_mask != pub_all {
-                        inst.known_mask = pub_all;
-                        inst.public_feasible = 1u128 << tid;
+                    if st.instances[k_i].zone_id == obs_zone && st.instances[k_i].type_id == tid && st.instances[k_i].known_mask != pub_all {
+                        st.instances[k_i].known_mask = pub_all;
+                        st.inst_feasible[k_i] = 1u128 << tid;
                         cnt -= 1;
                     }
                 }
@@ -225,13 +225,13 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
         for _ in 0..need {
             let tid = unseen_pool[pool_cur];
             pool_cur += 1;
-            let cdef = &rule.spec.cards[tid as usize];
+            let cdef = &rule.cards_rom[tid as usize];
             st.instances[inst_idx] = CardInst {
                 type_id: tid, zone_id: hz, back_group: cdef.back_group,
                 order_idx: (inst_idx & 0xFF) as u8, known_mask: 1u16 << s,
                 site_id: inst_idx as u16,
-                public_feasible: rule.back_domain_masks[(cdef.back_group as usize).min(15)],
             };
+            st.inst_feasible[inst_idx] = rule.back_domain_masks[(cdef.back_group as usize).min(15)];
             add_histogram(&mut st, hz, tid, 1);
             inst_idx += 1;
         }
@@ -247,13 +247,13 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
     for _ in 0..aux1_n {
         let tid = unseen_pool[pool_cur];
         pool_cur += 1;
-        let cdef = &rule.spec.cards[tid as usize];
+        let cdef = &rule.cards_rom[tid as usize];
         st.instances[inst_idx] = CardInst {
             type_id: tid, zone_id: ZONE_AUX1, back_group: cdef.back_group,
             order_idx: (inst_idx & 0xFF) as u8, known_mask: 0,
             site_id: inst_idx as u16,
-            public_feasible: rule.back_domain_masks[(cdef.back_group as usize).min(15)],
         };
+        st.inst_feasible[inst_idx] = rule.back_domain_masks[(cdef.back_group as usize).min(15)];
         add_histogram(&mut st, ZONE_AUX1, tid, 1);
         inst_idx += 1;
     }
@@ -262,13 +262,13 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
     while pool_cur < unseen_pool.len() {
         let tid = unseen_pool[pool_cur];
         pool_cur += 1;
-        let cdef = &rule.spec.cards[tid as usize];
+        let cdef = &rule.cards_rom[tid as usize];
         st.instances[inst_idx] = CardInst {
             type_id: tid, zone_id: ZONE_SOURCE, back_group: cdef.back_group,
             order_idx: (inst_idx & 0xFF) as u8, known_mask: 0,
             site_id: inst_idx as u16,
-            public_feasible: rule.back_domain_masks[(cdef.back_group as usize).min(15)],
         };
+        st.inst_feasible[inst_idx] = rule.back_domain_masks[(cdef.back_group as usize).min(15)];
         add_histogram(&mut st, ZONE_SOURCE, tid, 1);
         inst_idx += 1;
     }
@@ -354,11 +354,11 @@ pub fn resample_hidden_for_observer(
         unknown_types.swap(i, rng.next_bounded(i + 1));
     }
     unknown_indices[..u_len]
-        .sort_unstable_by_key(|&idx| cloned.instances[idx as usize].public_feasible.count_ones());
+        .sort_unstable_by_key(|&idx| cloned.inst_feasible[idx as usize].count_ones());
 
     let mut feas_masks = [0u128; MAX_CARDS];
     for i in 0..u_len {
-        feas_masks[i] = cloned.instances[unknown_indices[i] as usize].public_feasible;
+        feas_masks[i] = cloned.inst_feasible[unknown_indices[i] as usize];
     }
 
     for slot_pos in 0..u_len {
@@ -490,7 +490,7 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
 
     let project_zone = |zone_id: u8| -> Vec<ObservedCard> {
         let mut list = Vec::new();
-        let sites_cap = st.box_sites[zone_id as usize];
+        let sites_cap = rule.box_sites[zone_id as usize];
         for idx in 0..(st.num_cards as usize) {
             let inst = &st.instances[idx];
             if inst.zone_id != zone_id { continue; }
@@ -511,7 +511,7 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
                     score: cdef.score,
                     is_wild: (wild_mask & (1u128 << inst.type_id)) != 0,
                     known_mask: inst.known_mask,
-                    feasible_count: inst.public_feasible.count_ones(),
+                    feasible_count: st.inst_feasible[idx].count_ones(),
                 });
             } else {
                 list.push(ObservedCard {
@@ -527,11 +527,11 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
                     score: 0,
                     is_wild: false,
                     known_mask: inst.known_mask,
-                    feasible_count: inst.public_feasible.count_ones(),
+                    feasible_count: st.inst_feasible[idx].count_ones(),
                 });
             }
         }
-        if sites_cap > 1 || st.box_ordered[zone_id as usize] {
+        if sites_cap > 1 || rule.box_ordered[zone_id as usize] {
             list.sort_by(|a, b| a.site_id.cmp(&b.site_id).then_with(|| a.inst_idx.cmp(&b.inst_idx)));
         } else {
             list.sort_by(|a, b| match (a.type_id, b.type_id) {
@@ -579,9 +579,9 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
         let mz = zone_seat_public(s);
         let mut feas_union = 0u128;
         let mut has_hidden = false;
-        for inst in &st.instances[..(st.num_cards as usize)] {
+        for (idx, inst) in st.instances[..(st.num_cards as usize)].iter().enumerate() {
             if inst.zone_id == hz && inst.known_mask != pub_all {
-                feas_union |= inst.public_feasible;
+                feas_union |= st.inst_feasible[idx];
                 has_hidden = true;
             }
         }
@@ -620,7 +620,7 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
             finished: is_fin,
             finish_rank: fin_rank,
             hand_count: st.zone_totals[hz as usize],
-            seat_public_sites: st.box_sites[mz as usize],
+            seat_public_sites: rule.box_sites[mz as usize],
             hand_cards: project_zone(hz),
             open_meld_cards: project_zone(mz),
             seat_slot2_cards: project_zone(s2z),
@@ -668,7 +668,7 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
     let mut extra_global_boxes = Vec::new();
     for box_id in 6u8..=9u8 {
         let zid = zone_global_box(box_id);
-        let sites_n = st.box_sites[zid as usize];
+        let sites_n = rule.box_sites[zid as usize];
         if st.zone_totals[zid as usize] > 0 || sites_n > 1 {
             extra_global_boxes.push((box_id, sites_n, project_zone(zid)));
         }
@@ -695,7 +695,7 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
         mem_last_play: st.mem_slots[MEM_ACTIVE_SUBSET], mem_last_discard: st.mem_slots[MEM_LAST_SINGLE],
         stock_remaining: st.source_end.saturating_sub(st.source_cursor),
         dead_pool_count: st.zone_totals[ZONE_AUX1 as usize],
-        public_box_sites: st.box_sites[ZONE_PUBLIC as usize],
+        public_box_sites: rule.box_sites[ZONE_PUBLIC as usize],
         bonus_cards: project_zone(ZONE_AUX0),
         staging_cards: project_zone(ZONE_STAGING),
         table_cards: project_zone(ZONE_PUBLIC),
@@ -703,4 +703,120 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
         seats, unknown_type_pool, eff_ranks, eff_groups, wild_type_ids,
         conservation_ok: st.verify_conservation(&rule.expected_type_counts),
     }
+}
+
+#[inline(always)]
+fn fx_mix64(h: u64, word: u64) -> u64 {
+    (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+/// Pure deterministic 64-bit signature of a `VmAction` independent of candidate slice order.
+#[inline]
+pub fn action_signature(a: &VmAction) -> u64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64;
+    let head = (a.op as u64)
+        | (((a.param as u16) as u64) << 8)
+        | (((a.target_seat as u8) as u64) << 24)
+        | ((a.declared_tier as u64) << 32)
+        | (((a.declared_key as u16) as u64) << 40)
+        | ((a.num_pairs as u64) << 56);
+    h = fx_mix64(h, head);
+    h = fx_mix64(h, a.declared_shape as u64);
+    for i in 0..(a.num_pairs as usize) {
+        let (t, c) = a.pairs[i];
+        h = fx_mix64(h, ((t as u64) << 8) | (c as u64));
+    }
+    h
+}
+
+/// Pure deterministic observer-projected 64-bit information-set hash for `actor` (strictly masks all hidden state).
+pub fn compute_infoset_key(rule: &CompiledRule, st: &VmState, actor: u8) -> u64 {
+    let n = (st.num_seats as usize).min(MAX_SEATS);
+    let abit = 1u16 << actor;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let meta = (st.block_pc as u64)
+        | ((actor as u64) << 8)
+        | ((st.pending_mode as u64) << 16)
+        | (((st.step_dir as u8) as u64) << 24)
+        | ((st.pivot_seat as u64) << 32)
+        | ((st.finished_mask as u64) << 40)
+        | ((st.frame_depth as u64) << 56);
+    h = fx_mix64(h, meta);
+    h = fx_mix64(
+        h,
+        (st.active_mask as u64)
+            | ((st.consecutive_passes as u64) << 16)
+            | ((st.money.global_mult as u64) << 32)
+            | ((st.eliminated_mask as u64) << 48),
+    );
+    h = fx_mix64(h, st.money.pot as u64);
+    h = fx_mix64(h, st.staging_score_acc as u64);
+
+    for s in 0..n {
+        h = fx_mix64(h, st.money.balance[s] as u64);
+        h = fx_mix64(
+            h,
+            (st.money.seat_mult[s] as u64) | (((st.captured_scores[s] as u32) as u64) << 32),
+        );
+        let vis_grp = if (st.partition_known_mask[s] & abit) != 0 {
+            (st.partition_group[s] as u64) + 1
+        } else {
+            0
+        };
+        h = fx_mix64(h, vis_grp);
+        for r in 0..MAX_SEAT_REGS {
+            let rv = if (st.seat_reg_vis[s][r] & abit) != 0 {
+                (st.seat_regs[s][r] as i64 + 0x1_0000_0000) as u64
+            } else {
+                0xDEAD_BEEF
+            };
+            h = fx_mix64(h, rv);
+        }
+    }
+    for r in 0..MAX_REGS {
+        let gv = if (st.reg_vis[r] & abit) != 0 {
+            (st.regs[r] as i64 + 0x1_0000_0000) as u64
+        } else {
+            0xDEAD_CAFE
+        };
+        h = fx_mix64(h, gv);
+    }
+    for ms in &st.mem_slots {
+        let mw = (u64::from(ms.occupied))
+            | ((ms.owner_seat as u64) << 4)
+            | ((ms.tier as u64) << 12)
+            | (((ms.primary_key as u16) as u64) << 20)
+            | ((ms.card_count as u64) << 36)
+            | ((ms.shape_sig as u64) << 44);
+        h = fx_mix64(h, mw);
+    }
+    let mut known_by_zone_type = [[0u8; MAX_TYPES]; MAX_ZONES];
+    let mut hidden_by_zone = [0u16; MAX_ZONES];
+    for idx in 0..(st.num_cards as usize) {
+        let inst = &st.instances[idx];
+        let z = inst.zone_id as usize;
+        if (inst.known_mask & abit) != 0 {
+            known_by_zone_type[z][inst.type_id as usize] += 1;
+            if rule.box_sites[z] > 1 || rule.box_ordered[z] {
+                h = fx_mix64(
+                    h,
+                    ((z as u64) << 32) | ((inst.site_id as u64) << 16) | (inst.type_id as u64),
+                );
+            }
+        } else {
+            hidden_by_zone[z] += 1;
+        }
+    }
+    for z in 0..MAX_ZONES {
+        if hidden_by_zone[z] > 0 {
+            h = fx_mix64(h, ((z as u64) << 16) | (hidden_by_zone[z] as u64));
+        }
+        for t in 0..rule.num_types {
+            let c = known_by_zone_type[z][t];
+            if c > 0 {
+                h = fx_mix64(h, ((z as u64) << 24) | ((t as u64) << 8) | (c as u64));
+            }
+        }
+    }
+    h
 }

@@ -12,13 +12,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::compiler::{CompiledRule, BLOCK_HALT};
+use crate::compiler::{CompiledBlockKind, CompiledRule, CompiledSchedule, CompiledYieldDomain, BLOCK_HALT};
 use crate::ir::{
     AttachmentSpec, BlockKind, BoxAddr, BoxVisSpec, CountSource, GroupRemap, GuardCond,
     InitialActorPolicy, ItemSelector, ItemTargetRule, KeeperMicroOp, MarkerWildSpec,
     PartitionMode, PartitionPatternSpec, PlayerScheduleMode, RandomMicroOp, RankRemap, SeatRef,
     SeatTarget, SelectorExtremum, SiteFilter, SiteSource, SubsetPatternKind, TargetBoxCond,
-    TargetSeatScope, VarOperand, WildSelector, YieldDomain, YieldSchedule, MAX_REGS, MAX_TYPES,
+    TargetSeatScope, VarOperand, WildSelector, YieldDomain, YieldSchedule, MAX_REGS, MAX_SEATS, MAX_TYPES,
 };
 use crate::machine_automaton::{resolve_box_addr, resolve_vis_mask};
 use crate::simd_ops::FastRng;
@@ -395,16 +395,17 @@ pub struct TokenHistoryStep {
 }
 
 impl TokenHistoryStep {
-    /// Captures the exact FOSG visibility masks of `action` right BEFORE `machine::step` mutates `st`.
+    /// Captures the exact FOSG visibility masks of `action` right BEFORE `machine::step` mutates `st`
+    /// directly from flat `64B` `CompiledBlock` bytecode (zero AST pointer chasing).
     pub fn record_before_step(rule: &CompiledRule, st_before: &VmState, action: VmAction) -> Self {
         let pub_all = st_before.public_mask_all();
-        let pc = (st_before.block_pc as usize).min(rule.spec.blocks.len().saturating_sub(1));
+        let pc = (st_before.block_pc as usize).min(rule.bytecode.len().saturating_sub(1));
         let mut cards_known_mask = pub_all;
         let mut option_known_mask = pub_all;
 
-        if let Some(blk) = rule.spec.blocks.get(pc) {
-            match &blk.kind {
-                BlockKind::PlayerSelect {
+        if let Some(cb) = rule.bytecode.get(pc) {
+            match cb.kind {
+                CompiledBlockKind::PlayerSelect {
                     mode,
                     from_box,
                     to_box,
@@ -412,10 +413,10 @@ impl TokenHistoryStep {
                     ..
                 } => {
                     let (_, src_owner) =
-                        resolve_box_addr(rule, st_before, *from_box, Some(action.actor));
+                        resolve_box_addr(rule, st_before, from_box, Some(action.actor));
                     let (_, dst_owner) =
-                        resolve_box_addr(rule, st_before, *to_box, Some(action.actor));
-                    let base_mask = resolve_vis_mask(st_before, *vis, src_owner, dst_owner)
+                        resolve_box_addr(rule, st_before, to_box, Some(action.actor));
+                    let base_mask = resolve_vis_mask(st_before, vis, src_owner, dst_owner)
                         | (1u16 << action.actor);
                     if matches!(mode, PlayerScheduleMode::SimultaneousAll)
                         && (st_before.barrier_pending_mask & !(1u16 << action.actor)) != 0
@@ -425,25 +426,26 @@ impl TokenHistoryStep {
                         cards_known_mask = base_mask;
                     }
                 }
-                BlockKind::PlayerYield {
-                    schedule, domain, ..
-                } => {
-                    if matches!(schedule, YieldSchedule::SimultaneousAll) {
+                CompiledBlockKind::PlayerYield { schedule, domain } => {
+                    if matches!(schedule, CompiledSchedule::SimultaneousAll) {
                         let rem_after = st_before.barrier_pending_mask & !(1u16 << action.actor);
                         if rem_after != 0 {
                             option_known_mask = 1u16 << action.actor;
                         }
                     }
-                    if let YieldDomain::BoardSite {
-                        target_box, vis, ..
-                    } = domain
-                    {
-                        let (_, dst_o) =
-                            resolve_box_addr(rule, st_before, *target_box, Some(action.actor));
-                        let m = resolve_vis_mask(st_before, *vis, Some(action.actor), dst_o)
-                            | (1u16 << action.actor);
-                        cards_known_mask = m;
-                        option_known_mask &= m;
+                    if let CompiledYieldDomain::BoardSite(bs_idx) = domain {
+                        if let Some(bs) = rule.compiled_board_sites.get(bs_idx as usize) {
+                            let (_, dst_o) = resolve_box_addr(
+                                rule,
+                                st_before,
+                                bs.target_box,
+                                Some(action.actor),
+                            );
+                            let m = resolve_vis_mask(st_before, bs.vis, Some(action.actor), dst_o)
+                                | (1u16 << action.actor);
+                            cards_known_mask = m;
+                            option_known_mask &= m;
+                        }
                     }
                 }
                 _ => {}
@@ -1693,6 +1695,23 @@ fn push_sorted_action_pairs(action: &VmAction, perm: &SymmetryPermuter, out: &mu
 // Part 3: Current Decision Frame Encoder (FOSG-Projected Markov + Belief Anchor)
 // ============================================================================
 
+/// Relative token offsets inside `decision_frame` of `[TOK_SEAT_ANCHOR]` (`0..N`) and
+/// `[TOK_HIDDEN_ZONE_ANCHOR]` (`0=Source, 1=Aux0, 2=Aux1`) for zero-scan PyTorch `torch.gather`!
+#[derive(Clone, Copy, Debug)]
+pub struct DecisionFrameAnchors {
+    pub seat_rel_offsets: [i16; MAX_SEATS],
+    pub hidden_zone_rel_offsets: [i16; 3],
+}
+
+impl Default for DecisionFrameAnchors {
+    fn default() -> Self {
+        Self {
+            seat_rel_offsets: [-1; MAX_SEATS],
+            hidden_zone_rel_offsets: [-1; 3],
+        }
+    }
+}
+
 pub fn encode_decision_frame(
     rule: &CompiledRule,
     st: &VmState,
@@ -1700,6 +1719,21 @@ pub fn encode_decision_frame(
     perm: &SymmetryPermuter,
 ) -> Vec<u16> {
     let mut out = Vec::with_capacity(220);
+    let mut anchors = DecisionFrameAnchors::default();
+    encode_decision_frame_into(rule, st, observer_seat, perm, &mut out, &mut anchors);
+    out
+}
+
+pub fn encode_decision_frame_into(
+    rule: &CompiledRule,
+    st: &VmState,
+    observer_seat: Option<u8>,
+    perm: &SymmetryPermuter,
+    out: &mut Vec<u16>,
+    anchors: &mut DecisionFrameAnchors,
+) {
+    out.clear();
+    *anchors = DecisionFrameAnchors::default();
     let n_seats = st.num_seats;
     let pub_all = st.public_mask_all();
     let unit_denom = rule.spec.money.ante.max(10);
@@ -1801,11 +1835,11 @@ pub fn encode_decision_frame(
     if let Some(obs) = observer_seat.filter(|&s| s < n_seats) {
         let obs_bit = 1u16 << obs;
         let hz = zone_seat_private(obs);
-        push_visible_zone_multiset(rule, st, hz, Some(obs_bit), perm, &mut out);
+        push_visible_zone_multiset(rule, st, hz, Some(obs_bit), perm, out);
     } else {
         // Omniscient inspector view: current_seat's private hand
         let hz = zone_seat_private(st.current_seat.min(n_seats.saturating_sub(1)));
-        push_visible_zone_multiset(rule, st, hz, None, perm, &mut out);
+        push_visible_zone_multiset(rule, st, hz, None, perm, out);
     }
 
     // Exact Unseen Card Pool (`UNSEEN_CARD_POOL` — eliminates counting drift even after window sliding!)
@@ -1822,18 +1856,18 @@ pub fn encode_decision_frame(
     } else {
         unseen = [0u8; MAX_TYPES];
     }
-    push_counts_sorted_by_card_tok(rule.num_types, &unseen, perm, &mut out);
+    push_counts_sorted_by_card_tok(rule.num_types, &unseen, perm, out);
 
     // Publicly Known `Aux0` & `Public` Table Multiset Summaries
     if st.zone_totals[ZONE_AUX0 as usize] > 0 {
         out.push(TOK_AUX0_CARDS);
         let mask_opt = observer_seat.filter(|&s| s < n_seats).map(|s| 1u16 << s);
-        push_visible_zone_multiset(rule, st, ZONE_AUX0, mask_opt, perm, &mut out);
+        push_visible_zone_multiset(rule, st, ZONE_AUX0, mask_opt, perm, out);
     }
     if st.zone_totals[ZONE_PUBLIC as usize] > 0 {
         out.push(TOK_PUBLIC_TABLE_CARDS);
         let mask_opt = observer_seat.filter(|&s| s < n_seats).map(|s| 1u16 << s);
-        push_visible_zone_multiset(rule, st, ZONE_PUBLIC, mask_opt, perm, &mut out);
+        push_visible_zone_multiset(rule, st, ZONE_PUBLIC, mask_opt, perm, out);
     }
 
     // Per-Seat Anchors in Observer-Relative Seat Order (`rel = 0 .. N-1`)
@@ -1844,6 +1878,9 @@ pub fn encode_decision_frame(
         let hz = zone_seat_private(s);
         let mz = zone_seat_public(s);
 
+        if (rel as usize) < MAX_SEATS {
+            anchors.seat_rel_offsets[rel as usize] = out.len() as i16;
+        }
         out.push(TOK_SEAT_ANCHOR);
         out.push(TOK_REL_SEAT_BASE + (rel.min(9) as u16));
 
@@ -1890,21 +1927,20 @@ pub fn encode_decision_frame(
             }
         }
 
-        // Exposed `SeatPublic[s]` cards (e.g. exposed tuples/melds or publicly revealed private hand)
+        // Exposed `SeatPublic[s]` cards (e.g. exposed tuples or publicly revealed private hand)
         if st.zone_totals[mz as usize] > 0 {
             out.push(TOK_SEAT_PUBLIC_CARDS);
-            push_visible_zone_multiset(rule, st, mz, obs_bit_opt, perm, &mut out);
+            push_visible_zone_multiset(rule, st, mz, obs_bit_opt, perm, out);
         }
         // User-declared per-seat `Box` slot 2 (`zone_seat_box(2, s)`, e.g. blind swap buffer or cup)
         let b2z = zone_seat_box(2, s);
         if st.zone_totals[b2z as usize] > 0
-            && obs_bit_opt.is_none_or(|b| (st.box_vis_exist[b2z as usize] & b) != 0)
+            && obs_bit_opt.is_none_or(|b| (rule.box_vis_exist[b2z as usize] & b) != 0)
         {
             out.push(TOK_SEAT_BOX2_CARDS);
-            push_visible_zone_multiset(rule, st, b2z, obs_bit_opt, perm, &mut out);
+            push_visible_zone_multiset(rule, st, b2z, obs_bit_opt, perm, out);
         }
 
-        // If any items in `SeatPrivate[s]` are known to observer (for `s != obs`, e.g. exposed box or shared-pair transfer), encode them!
         if Some(s) != observer_seat {
             let mask_opt = observer_seat.filter(|&o| o < n_seats).map(|o| 1u16 << o);
             if let Some(m) = mask_opt {
@@ -1912,21 +1948,21 @@ pub fn encode_decision_frame(
                 let mut any_known = false;
                 let mut feas_union = 0u128;
                 let mut any_hidden = false;
-                for inst in &st.instances[..(st.num_cards as usize)] {
+                for (idx, inst) in st.instances[..(st.num_cards as usize)].iter().enumerate() {
                     if inst.zone_id == hz {
                         if (inst.known_mask & m) != 0 {
                             known_in_opp[inst.type_id as usize] += 1;
                             any_known = true;
                         }
                         if inst.known_mask != pub_all {
-                            feas_union |= inst.public_feasible;
+                            feas_union |= st.inst_feasible[idx];
                             any_hidden = true;
                         }
                     }
                 }
                 if any_known {
                     out.push(TOK_SEAT_PUBLIC_CARDS);
-                    push_counts_sorted_by_card_tok(rule.num_types, &known_in_opp, perm, &mut out);
+                    push_counts_sorted_by_card_tok(rule.num_types, &known_in_opp, perm, out);
                 }
                 if any_hidden {
                     let elim = rule.all_types_mask & !feas_union;
@@ -1955,6 +1991,7 @@ pub fn encode_decision_frame(
             st.zone_totals[zid as usize]
         };
         if cnt > 0 {
+            anchors.hidden_zone_rel_offsets[code as usize] = out.len() as i16;
             out.push(TOK_HIDDEN_ZONE_ANCHOR);
             out.push(encode_nonneg_int(code));
             out.push(encode_nonneg_int(cnt));
@@ -1962,7 +1999,6 @@ pub fn encode_decision_frame(
     }
 
     out.push(TOK_EOS_DECISION);
-    out
 }
 
 fn push_visible_zone_multiset(
@@ -2270,5 +2306,148 @@ pub fn disassemble_token(tok: u16) -> String {
         TOK_GUARD_SITE_OCC => "GUARD_SITE_OCC".into(),
         TOK_FRAME_DEPTH_TAG => "FRAME_STACK".into(),
         _ => format!("RSV#{}", tok),
+    }
+}
+
+// ============================================================================
+// Part 4: Transformer Training Ground-Truth Belief Matrix & Fast Leaf Features
+// ============================================================================
+
+/// Number of observer-relative hidden containers for Pointer Belief Head (`0..9` = relative seat private
+/// hands `S+0 .. S+9`, `10` = `Source`, `11` = `Aux0`, `12` = `Aux1`).
+pub const BELIEF_NUM_CONTAINERS: usize = MAX_SEATS + 3;
+/// Fixed observer-relative normalized state delta dimension for `< 0.5M` `Fast Leaf Head`.
+pub const FAST_LEAF_FEATURE_DIM: usize = 64;
+
+/// Writes the exact omniscient ground-truth hidden card assignment matrix in permuted anonymous
+/// card-token space (`0..128`) for `Pointer Belief Head` Sinkhorn supervision (`L_Belief`):
+/// - `out_matrix`: `[BELIEF_NUM_CONTAINERS * 128]` (`u8` counts of cards UNKNOWN to `observer_seat`)
+/// - `out_capacities`: `[BELIEF_NUM_CONTAINERS]` (`u16` total unknown cards in each container)
+/// - `out_unseen_by_tok`: `[128]` (`u8` total unknown copies per permuted `card_tok 0..127`)
+///
+/// Strict Sinkhorn marginal conservation holds:
+/// `sum_c out_matrix[m, c] == out_capacities[m]` and `sum_m out_matrix[m, c] == out_unseen_by_tok[c]`.
+pub fn encode_belief_ground_truth(
+    rule: &CompiledRule,
+    st: &VmState,
+    observer_seat: u8,
+    perm: &SymmetryPermuter,
+    out_matrix: &mut [u8],
+    out_capacities: &mut [u16],
+    out_unseen_by_tok: &mut [u8],
+) {
+    debug_assert!(out_matrix.len() >= BELIEF_NUM_CONTAINERS * 128);
+    debug_assert!(out_capacities.len() >= BELIEF_NUM_CONTAINERS);
+    debug_assert!(out_unseen_by_tok.len() >= 128);
+
+    out_matrix[..BELIEF_NUM_CONTAINERS * 128].fill(0);
+    out_capacities[..BELIEF_NUM_CONTAINERS].fill(0);
+    out_unseen_by_tok[..128].fill(0);
+
+    let n_seats = st.num_seats.max(1);
+    let obs = observer_seat.min(n_seats - 1);
+    let obs_bit = 1u16 << obs;
+    let _ = rule;
+
+    for inst in &st.instances[..(st.num_cards as usize)] {
+        if (inst.known_mask & obs_bit) != 0 {
+            continue;
+        }
+        let z = inst.zone_id;
+        let container_idx = if z >= 4 && z < 4 + n_seats {
+            let s = z - 4;
+            ((s + n_seats - obs) % n_seats) as usize
+        } else if z >= 26 && z < 26 + n_seats {
+            // Per-seat hidden slot 2 (e.g. blind swap cup) folded into that relative seat's hidden pool
+            let s = z - 26;
+            ((s + n_seats - obs) % n_seats) as usize
+        } else if z == ZONE_SOURCE {
+            MAX_SEATS
+        } else if z == ZONE_AUX0 {
+            MAX_SEATS + 1
+        } else {
+            // `ZONE_AUX1` or any other hidden global buffer
+            MAX_SEATS + 2
+        };
+        let c_tok = (perm.card_tok(inst.type_id) as usize) & 127;
+        out_matrix[container_idx * 128 + c_tok] = out_matrix[container_idx * 128 + c_tok].saturating_add(1);
+        out_capacities[container_idx] = out_capacities[container_idx].saturating_add(1);
+        out_unseen_by_tok[c_tok] = out_unseen_by_tok[c_tok].saturating_add(1);
+    }
+}
+
+#[inline]
+fn sym_log_norm(v: i64, scale: f32) -> f32 {
+    if v == 0 {
+        0.0
+    } else {
+        let sign = if v > 0 { 1.0f32 } else { -1.0f32 };
+        sign * ((v.unsigned_abs() as f32) + 1.0).ln() / scale
+    }
+}
+
+/// Encodes a compact 64-dim observer-relative normalized `f32` state vector for `Fast Leaf Head`
+/// (`L_FastLeafDistill` & rapid leaf value/policy evaluation without full Transformer self-attention).
+/// Zero hidden opponent information is ever read.
+pub fn encode_fast_leaf_features(
+    rule: &CompiledRule,
+    st: &VmState,
+    observer_seat: u8,
+    out_feat: &mut [f32],
+) {
+    debug_assert!(out_feat.len() >= FAST_LEAF_FEATURE_DIM);
+    out_feat[..FAST_LEAF_FEATURE_DIM].fill(0.0);
+
+    let n_seats = st.num_seats.max(1);
+    let obs = observer_seat.min(n_seats - 1);
+    let obs_bit = 1u16 << obs;
+    let tot_cards = (st.num_cards.max(1)) as f32;
+    let max_steps = (rule.spec.max_steps_guard.max(1)) as f32;
+
+    // [0..14]: Global scalar state
+    out_feat[0] = (n_seats as f32) / 10.0;
+    out_feat[1] = (st.step_count as f32 / max_steps).min(1.5);
+    out_feat[2] = (st.block_pc as f32) / 255.0;
+    out_feat[3] = (st.pending_mode as u8 as f32) / 3.0;
+    out_feat[4] = (((st.current_seat + n_seats - obs) % n_seats) as f32) / (n_seats as f32);
+    out_feat[5] = (((st.pivot_seat + n_seats - obs) % n_seats) as f32) / (n_seats as f32);
+    out_feat[6] = ((st.money.global_mult.max(1) as f32).ln()) / 8.0;
+    out_feat[7] = sym_log_norm(st.money.pot, 16.0);
+    out_feat[8] = sym_log_norm(st.staging_score_acc as i64, 8.0);
+    out_feat[9] = (st.source_end.saturating_sub(st.source_cursor) as f32) / tot_cards;
+    out_feat[10] = (st.zone_totals[ZONE_AUX0 as usize] as f32) / tot_cards;
+    out_feat[11] = (st.zone_totals[ZONE_AUX1 as usize] as f32) / tot_cards;
+    out_feat[12] = (st.zone_totals[ZONE_PUBLIC as usize] as f32) / tot_cards;
+    let act_slot = &st.mem_slots[MEM_ACTIVE_SUBSET];
+    out_feat[13] = if act_slot.occupied {
+        0.5 + (act_slot.tier as f32) * 0.1 + (act_slot.primary_key as f32) / 100.0
+    } else {
+        0.0
+    };
+
+    // [14..64]: 10 relative seats * 5 normalized features (`hand_ratio`, `relation`, `emit_ratio`, `score_log`, `net_delta_log`)
+    for rel in 0..(n_seats.min(MAX_SEATS as u8)) {
+        let s = ((obs + rel) % n_seats) as usize;
+        let base = 14 + (rel as usize) * 5;
+        let hz = zone_seat_private(s as u8) as usize;
+        out_feat[base] = (st.zone_totals[hz] as f32) / tot_cards;
+        let rel_val = if s == (obs as usize) {
+            1.0
+        } else if (st.partition_known_mask[s] & obs_bit) != 0
+            && (st.partition_known_mask[obs as usize] & obs_bit) != 0
+            && st.partition_group[s] != 255
+        {
+            if st.partition_group[s] == st.partition_group[obs as usize] {
+                0.5
+            } else {
+                -0.5
+            }
+        } else {
+            0.0
+        };
+        out_feat[base + 1] = rel_val;
+        out_feat[base + 2] = (st.emit_counts[s] as f32 / 32.0).min(2.0);
+        out_feat[base + 3] = sym_log_norm(st.captured_scores[s] as i64, 8.0);
+        out_feat[base + 4] = sym_log_norm(st.money.net_delta[s], 14.0);
     }
 }

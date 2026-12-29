@@ -1,8 +1,22 @@
 [package]
 name = "unigame-vm"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
-description = "Zero-prior universal imperfect-information game VM (unigame-vm v1.1.0 KISS RISC ISA) — pure 7-block RISC CFG + 3 mathematical set-solver VPUs, advancing state RNG, zero-cheat IS-MCTS determinization, bilateral ledger primitive, 2D ray/hurdle graph board topology, WGSL 128-block GPU interpreter, zero-copy C-ABI/Python tensor batch bridge, and |V|=1024 pure-integer tokenizer"
+description = "Zero-prior universal imperfect-information game VM (unigame-vm v1.3.0) — pure 7-block RISC + 3 mathematical set-solver VPUs, 64B flat bytecode, .ugbc binary container & static verifier, hot/cold decoupled VmState, 100% 14/14 WGSL GPU parity, feature-gated zero-JS runtime, and full-pipeline zero-copy Transformer training bridge (|V|=1024)"
+
+[features]
+default = ["ts-frontend", "gpu-wgpu"]
+ts-frontend = [
+    "dep:boa_engine",
+    "dep:oxc_allocator",
+    "dep:oxc_ast",
+    "dep:oxc_codegen",
+    "dep:oxc_parser",
+    "dep:oxc_semantic",
+    "dep:oxc_span",
+    "dep:oxc_transformer",
+]
+gpu-wgpu = ["dep:pollster", "dep:wgpu"]
 
 [[bin]]
 name = "unigame-vm"
@@ -14,20 +28,20 @@ path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-boa_engine = { version = "0.22", default-features = false }
+boa_engine = { version = "0.22", default-features = false, optional = true }
 bytemuck = { version = "1.21", features = ["derive", "min_const_generics"] }
-oxc_allocator = "0.164"
-oxc_ast = "0.164"
-oxc_codegen = { version = "0.164", default-features = false }
-oxc_parser = "0.164"
-oxc_semantic = "0.164"
-oxc_span = "0.164"
-oxc_transformer = "0.164"
-pollster = "0.4"
+oxc_allocator = { version = "0.164", optional = true }
+oxc_ast = { version = "0.164", optional = true }
+oxc_codegen = { version = "0.164", default-features = false, optional = true }
+oxc_parser = { version = "0.164", optional = true }
+oxc_semantic = { version = "0.164", optional = true }
+oxc_span = { version = "0.164", optional = true }
+oxc_transformer = { version = "0.164", optional = true }
+pollster = { version = "0.4", optional = true }
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-wgpu = "24.0"
+wgpu = { version = "24.0", optional = true }
 
 [profile.release]
 opt-level = 3

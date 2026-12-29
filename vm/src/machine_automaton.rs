@@ -83,11 +83,7 @@ pub fn init_boxes_and_vars(rule: &CompiledRule, st: &mut VmState) {
     st.reg_vis = [pub_all; MAX_REGS];
     st.seat_reg_vis = [[pub_all; MAX_SEAT_REGS]; MAX_SEATS];
     st.seat_masks = [0; MAX_SEATS];
-    st.box_vis_exist = [pub_all; MAX_ZONES];
     st.box_vis_identity = [pub_all; MAX_ZONES];
-    st.box_sites = [1; MAX_ZONES];
-    st.box_ordered = [false; MAX_ZONES];
-    st.box_ordered[ZONE_SOURCE as usize] = true;
 
     st.box_vis_identity[ZONE_SOURCE as usize] = 0;
     st.box_vis_identity[ZONE_AUX0 as usize] = 0;
@@ -103,17 +99,11 @@ pub fn init_boxes_and_vars(rule: &CompiledRule, st: &mut VmState) {
         if b.per_seat {
             for s in 0..st.num_seats {
                 let z = zone_seat_box(b.slot, s) as usize;
-                st.box_vis_exist[z] = resolve_vis_mask(st, b.vis_exist, Some(s), Some(s));
                 st.box_vis_identity[z] = resolve_vis_mask(st, b.vis_identity, Some(s), Some(s));
-                st.box_sites[z] = b.sites.max(1);
-                st.box_ordered[z] = b.ordered;
             }
         } else {
             let z = zone_global_box(b.slot) as usize;
-            st.box_vis_exist[z] = resolve_vis_mask(st, b.vis_exist, None, None);
             st.box_vis_identity[z] = resolve_vis_mask(st, b.vis_identity, None, None);
-            st.box_sites[z] = b.sites.max(1);
-            st.box_ordered[z] = b.ordered;
         }
     }
 
@@ -284,10 +274,10 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
                 let mut taken = 0usize;
                 let mut last_tid: Option<u8> = None;
                 while taken < cap {
-                    let Some(idx) = crate::machine_isa::pick_inst_in_zone(st, src_z, from_site) else {
+                    let Some(idx) = crate::machine_isa::pick_inst_in_zone(rule, st, src_z, from_site) else {
                         break;
                     };
-                    let dst_site = crate::machine_isa::compute_dst_site_id(st, dst_z, to_site);
+                    let dst_site = crate::machine_isa::compute_dst_site_id(rule, st, dst_z, to_site);
                     if let Some(dbox) = displace_to_box {
                         let (disp_z, disp_o) = resolve_box_addr(rule, st, dbox, Some(actor));
                         let disp_kmask = resolve_vis_mask(st, vis, dst_owner, disp_o);
@@ -296,7 +286,7 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
                                 && st.instances[o_idx].zone_id == dst_z
                                 && st.instances[o_idx].site_id == dst_site
                             {
-                                let disp_site = crate::machine_isa::compute_dst_site_id(st, disp_z, SiteSel::Any);
+                                let disp_site = crate::machine_isa::compute_dst_site_id(rule, st, disp_z, SiteSel::Any);
                                 move_inst_direct_public(st, o_idx, disp_z, disp_kmask);
                                 st.instances[o_idx].site_id = disp_site;
                             }
@@ -456,7 +446,7 @@ pub fn exec_random_op(rule: &CompiledRule, st: &mut VmState, op: &RandomMicroOp)
                                     move_inst_direct_public(st, idx, src_z, 0);
                                     st.instances[idx].site_id = ord as u16;
                                     st.instances[idx].known_mask = 0;
-                                    st.instances[idx].public_feasible = rule.back_domain_masks[bgrp];
+                                    st.inst_feasible[idx] = rule.back_domain_masks[bgrp];
                                 }
                             }
                         }
@@ -482,7 +472,7 @@ pub fn exec_random_op(rule: &CompiledRule, st: &mut VmState, op: &RandomMicroOp)
                 last_tid = Some(st.instances[idx].type_id);
                 if src_z != dst_z {
                     let dst_site =
-                        crate::machine_isa::compute_dst_site_id(st, dst_z, SiteSel::Any);
+                        crate::machine_isa::compute_dst_site_id(rule, st, dst_z, SiteSel::Any);
                     move_inst_direct_public(st, idx, dst_z, kmask);
                     st.instances[idx].site_id = dst_site;
                 } else {

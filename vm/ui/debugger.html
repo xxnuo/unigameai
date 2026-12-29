@@ -744,18 +744,17 @@
 
       <div style="background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:8px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
-          <span style="font-size:11.5px;font-weight:700;color:var(--text);">🧠 IS-MCTS 零先验信念搜索</span>
+          <span style="font-size:11.5px;font-weight:700;color:var(--text);">🛡️ .ugbc 字节码校验 &amp; InfoSet / UGST 差分审计</span>
           <div style="display:flex;align-items:center;gap:5px;">
-            <select id="aiSimsSelect" title="模拟预算" style="font-size:11px;padding:2px 6px;">
-              <option value="128">128 模拟 (快)</option>
-              <option value="512" selected>512 模拟 (标准)</option>
-              <option value="2048">2048 模拟 (深算)</option>
+            <select id="verifyEpsSelect" title="差分校验局数" style="font-size:11px;padding:2px 6px;">
+              <option value="8">8 局 (快速)</option>
+              <option value="32" selected>32 局 (标准)</option>
+              <option value="64">64 局 (深度)</option>
             </select>
-            <button type="button" id="aiAnalyzeBtn" onclick="runAiSearch(false)" style="font-size:11px;padding:3px 8px;">🔍 分析</button>
-            <button type="button" id="aiPlayBtn" class="btn-primary" onclick="runAiSearch(true)" style="font-size:11px;padding:3px 8px;">🤖 AI 落子</button>
+            <button type="button" id="verifyUgbcBtn" class="btn-primary" onclick="runVerifyUgbc()" style="font-size:11px;padding:3px 8px;">✓ 校验字节码 &amp; 快照</button>
           </div>
         </div>
-        <div id="aiSearchResultBox" style="font-size:11px;color:var(--muted);">点击「分析」查看当前行动方视角零作弊 IS-MCTS 胜率/期望推荐，或「AI 落子」直接代打一步。</div>
+        <div id="verifyUgbcResultBox" style="font-size:11px;color:var(--muted);">点击执行零字符串 .ugbc 往返、静态无死循环验证、InfoSetKey 计算、UGST 快照重放与 CPU/SIMD/GPU 零和差分审计。</div>
       </div>
 
       <input id="actionFilterInput" type="text" placeholder="搜索过滤合法动作（牌面 / Op / 目标座位）..." style="width:100%;" oninput="renderActionsList()" />
@@ -1548,45 +1547,30 @@ async function runParseCards() {
 }
 
 
-async function runAiSearch(autoApply) {
-  const sims = parseInt(document.getElementById('aiSimsSelect').value, 10) || 512;
-  const worlds = sims >= 2048 ? 48 : 24;
-  const box = document.getElementById('aiSearchResultBox');
-  const b1 = document.getElementById('aiAnalyzeBtn');
-  const b2 = document.getElementById('aiPlayBtn');
-  b1.disabled = true; b2.disabled = true;
-  box.textContent = `⏳ 正在采样 ${worlds} 个相容暗牌世界并执行 ${sims} 次 IS-MCTS 推演...`;
+async function runVerifyUgbc() {
+  const eps = parseInt(document.getElementById('verifyEpsSelect').value, 10) || 32;
+  const box = document.getElementById('verifyUgbcResultBox');
+  const btn = document.getElementById('verifyUgbcBtn');
+  btn.disabled = true;
+  box.textContent = `⏳ 正在执行 .ugbc 零字符串编译校验、UGST 二进制快照重放与 ${eps} 局跨后端差分审计...`;
   try {
-    const rep = await apiPost('/api/search', {
-      simulations: sims,
-      num_worlds: worlds,
-      max_time_ms: 3500,
-      auto_apply: autoApply,
+    const rep = await apiPost('/api/verify_ugbc', {
+      episodes: eps,
       observer_seat: getObserverParam(),
     });
-    if (rep.snapshot) {
-      renderSnapshot(rep.snapshot);
-    }
-    const rows = (rep.candidates || []).slice(0, 5).map((c, idx) => {
-      const pct = Math.round((c.visit_share || 0) * 100);
-      const evStr = (c.expected_delta >= 0 ? '+' : '') + c.expected_delta.toFixed(2);
-      const clickAttr = autoApply ? '' : `onclick="stepAction(${c.action_index})" style="cursor:pointer;"`;
-      return `<div ${clickAttr} style="margin-top:4px;padding:4px 6px;border-radius:6px;background:var(--surface);border:1px solid var(--border);">
-        <div style="display:flex;justify-content:space-between;gap:6px;font-size:11px;">
-          <span class="mono" style="font-weight:${idx===0?700:500};color:var(--text);">${idx===0?'★ ':''}[#${c.action_index}] ${escHtml(c.label)}</span>
-          <span class="mono" style="color:var(--text-2);">N=${c.visits} (${pct}%) · EV=${evStr}</span>
-        </div>
-        <div class="bar-track" style="height:4px;margin-top:3px;"><div class="bar-fill" style="width:${pct}%"></div></div>
-      </div>`;
-    }).join('');
-    box.innerHTML = `<div style="display:flex;justify-content:space-between;color:var(--text-2);margin-bottom:3px;">
-      <span>座位 S${rep.actor_seat} · <strong class="mono">${escHtml(rep.tier_label)}</strong> · ${rep.worlds_sampled} 世界 / ${rep.simulations_run} 模拟</span>
-      <span class="mono">${rep.elapsed_ms.toFixed(1)}ms (${Math.round(rep.sims_per_sec)} sims/s)</span>
-    </div>` + rows;
+    const d = rep.diff_report;
+    const gpuBadge = d.gpu_checked
+      ? `WGSL GPU ✓ (${d.gpu_episodes} 局 / ${d.gpu_total_steps} 步 / 零和=${d.gpu_zero_sum_ok})`
+      : 'WGSL GPU 未启用';
+    box.innerHTML = `<div class="mono" style="line-height:1.55;color:var(--text);">
+      <div><strong>InfoSetKey(S${rep.observer_seat})</strong>: ${escHtml(rep.infoset_key_hex)} · <strong>Checksum64</strong>: ${escHtml(rep.checksum64_hex)}</div>
+      <div><strong>.ugbc (stripped)</strong>: ${rep.ugbc_stripped_bytes} B · <strong>UGST Snapshot</strong>: ${rep.ugst_snapshot_bytes} B · <strong>Non-Yielding Acyclic</strong>: ${rep.verify_report.non_yielding_acyclic ? '✓' : '✗'} (depth=${rep.verify_report.max_non_yielding_depth})</div>
+      <div style="color:var(--success-text);"><strong>差分审计 (${d.episodes} 局 / ${d.total_cpu_steps} 步)</strong>: Scalar=SIMD ${d.scalar_vs_simd_exact ? '✓' : '✗'} · .ugbc往返 ${d.ugbc_roundtrip_exact ? '✓' : '✗'} · UGST重放 ${d.ugst_snapshot_exact ? '✓' : '✗'} · 守恒/零和 ${d.conservation_all_ok && d.zero_sum_all_ok ? '✓' : '✗'} · ${escHtml(gpuBadge)}</div>
+    </div>`;
   } catch (e) {
     box.innerHTML = `<span style="color:var(--danger-text);">${escHtml(String(e))}</span>`;
   } finally {
-    b1.disabled = false; b2.disabled = false;
+    btn.disabled = false;
   }
 }
 

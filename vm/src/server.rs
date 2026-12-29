@@ -11,8 +11,11 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bytecode::{
+    encode_state_bytes, encode_ugbc_bytes, run_differential_audit, verify_bytecode_static,
+    BytecodeVerifyReport, DifferentialAuditReport,
+};
 use crate::compiler::{CompiledRule, RuleCompileReport};
-use crate::search::{search_ismcts, IsMctsConfig};
 use crate::machine::{
     legal_actions, new_episode_with_balances, observe_state, resample_hidden_for_observer, step,
     PlayerObservation,
@@ -20,6 +23,7 @@ use crate::machine::{
 use crate::pattern::parse_played_cards;
 use crate::scheduler::{HardwareInventory, HeterogeneousVmScheduler};
 use crate::simd_ops::FastRng;
+use crate::snapshot::compute_infoset_key;
 use crate::state::{ActionOp, VmAction, VmState};
 use crate::tokenizer::{
     encode_episode_observation, EncodedModelInput, SymmetryPermuter, TokenHistoryStep,
@@ -394,42 +398,22 @@ pub fn run_debugger_server(host: &str, port: u16) -> Result<(), String> {
 
 
 #[derive(Deserialize)]
-struct SearchApiReq {
+struct VerifyUgbcReq {
     #[serde(default)]
-    simulations: Option<u32>,
-    #[serde(default)]
-    num_worlds: Option<usize>,
-    #[serde(default)]
-    max_time_ms: Option<u64>,
-    #[serde(default)]
-    auto_apply: Option<bool>,
+    episodes: Option<u32>,
     #[serde(default)]
     observer_seat: Option<u8>,
 }
 
 #[derive(Serialize)]
-struct SearchUiCandidate {
-    action_index: usize,
-    label: String,
-    visits: u32,
-    visit_share: f32,
-    expected_delta: f64,
-    norm_q: f64,
-}
-
-#[derive(Serialize)]
-struct SearchApiResp {
-    actor_seat: u8,
-    tier_label: String,
-    best_action_index: usize,
-    best_label: String,
-    simulations_run: u32,
-    worlds_sampled: u32,
-    elapsed_ms: f64,
-    sims_per_sec: f64,
-    root_expected_delta: f64,
-    candidates: Vec<SearchUiCandidate>,
-    snapshot: Option<InspectorSnapshot>,
+struct VerifyUgbcResp {
+    observer_seat: u8,
+    infoset_key_hex: String,
+    ugbc_stripped_bytes: usize,
+    ugst_snapshot_bytes: usize,
+    checksum64_hex: String,
+    verify_report: BytecodeVerifyReport,
+    diff_report: DifferentialAuditReport,
 }
 
 fn handle_http_connection(
@@ -621,7 +605,7 @@ fn handle_http_connection(
                     }
                 } else {
                     unknown += 1;
-                    if (orig.public_feasible & (1u128 << rinst.type_id)) == 0 {
+                    if (guard.state.inst_feasible[i] & (1u128 << rinst.type_id)) == 0 {
                         feas_ok = false;
                     }
                 }
@@ -671,61 +655,33 @@ fn handle_http_connection(
             write_http_response(stream, 200, "application/json", &json)
         }
 
-        ("POST", "/api/search") => {
-            let req: SearchApiReq =
+        ("POST", "/api/verify_ugbc") => {
+            let req: VerifyUgbcReq =
                 serde_json::from_slice(body_bytes).map_err(|e| format!("Bad JSON: {}", e))?;
             let (rule_clone, state_clone, rng_seed) = {
                 let mut guard = session.lock().unwrap();
                 let seed = guard.rng.next_u64();
                 (guard.rule.clone(), guard.state, seed)
             };
-            if state_clone.is_terminal() {
-                return write_http_response(stream, 400, "text/plain", b"Episode is already terminal");
-            }
-            let actor = state_clone.current_seat;
-            let cfg = IsMctsConfig {
-                num_worlds: req.num_worlds.unwrap_or(24).clamp(1, 128),
-                simulations: req.simulations.unwrap_or(256).clamp(0, 16384),
-                max_time_ms: Some(req.max_time_ms.unwrap_or(2000).clamp(20, 9000)),
-                seed: rng_seed,
-                ..IsMctsConfig::default()
-            };
-            let rep = search_ismcts(&rule_clone, &state_clone, actor, &cfg, None);
-            let best_label = format_action_human(&rule_clone, &rep.best_action);
-            let candidates: Vec<SearchUiCandidate> = rep
-                .candidates
-                .iter()
-                .take(8)
-                .map(|c| SearchUiCandidate {
-                    action_index: c.action_index,
-                    label: format_action_human(&rule_clone, &c.action),
-                    visits: c.visits,
-                    visit_share: c.visit_share,
-                    expected_delta: c.expected_delta,
-                    norm_q: c.norm_q,
-                })
-                .collect();
-            let snapshot = if req.auto_apply.unwrap_or(false) {
-                let mut guard = session.lock().unwrap();
-                if !guard.state.is_terminal() && guard.state.step_count == state_clone.step_count {
-                    guard.apply_action(rep.best_action);
-                }
-                Some(guard.snapshot(req.observer_seat))
-            } else {
-                None
-            };
-            let resp = SearchApiResp {
-                actor_seat: actor,
-                tier_label: rep.tier_label,
-                best_action_index: rep.best_action_index,
-                best_label,
-                simulations_run: rep.simulations_run,
-                worlds_sampled: rep.worlds_sampled,
-                elapsed_ms: rep.elapsed_ms,
-                sims_per_sec: rep.sims_per_sec,
-                root_expected_delta: rep.root_expected_delta,
-                candidates,
-                snapshot,
+            let obs_seat = req
+                .observer_seat
+                .unwrap_or(state_clone.current_seat)
+                .min(state_clone.num_seats.saturating_sub(1));
+            let ikey = compute_infoset_key(&rule_clone, &state_clone, obs_seat);
+            let ugbc_bytes = encode_ugbc_bytes(&rule_clone, true)?;
+            let ugst_bytes = encode_state_bytes(&rule_clone, &state_clone);
+            let verify_report = verify_bytecode_static(&rule_clone)?;
+            let eps = req.episodes.unwrap_or(16).clamp(1, 128);
+            let diff_report =
+                run_differential_audit("debugger_session", &rule_clone, eps, rng_seed)?;
+            let resp = VerifyUgbcResp {
+                observer_seat: obs_seat,
+                infoset_key_hex: format!("0x{:016x}", ikey),
+                ugbc_stripped_bytes: ugbc_bytes.len(),
+                ugst_snapshot_bytes: ugst_bytes.len(),
+                checksum64_hex: format!("0x{:016x}", verify_report.checksum64),
+                verify_report,
+                diff_report,
             };
             let json = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
             write_http_response(stream, 200, "application/json", &json)
@@ -876,13 +832,17 @@ mod tests {
                 && r_res.contains(r#""feasibility_respected":true"#)
         );
 
-        let r_srch = send_raw_req(
+        let r_ver = send_raw_req(
             addr,
             "POST",
-            "/api/search",
-            r#"{"simulations":32,"num_worlds":4,"auto_apply":false,"observer_seat":0}"#,
+            "/api/verify_ugbc",
+            r#"{"episodes":4,"observer_seat":0}"#,
         );
-        assert!(r_srch.contains("best_action_index") && r_srch.contains("candidates"));
+        assert!(
+            r_ver.contains("ugbc_stripped_bytes")
+                && r_ver.contains(r#""ugbc_roundtrip_exact":true"#)
+                && r_ver.contains(r#""ugst_snapshot_exact":true"#)
+        );
 
         server_thread.join().unwrap();
     }

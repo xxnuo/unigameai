@@ -1,8 +1,10 @@
-//! `unigame-vm` v1.1.0 (KISS RISC ISA): Pure Zero-Game-Prior Universal Imperfect-Information Game Virtual Machine
+//! `unigame-vm` v1.3.0: Pure Zero-Domain-Prior Universal Imperfect-Information Game Virtual Machine
 //! built on 5 computer-science primitives, strictly 7 pure RISC `BlockKind`s + 3 mathematical set-solver VPUs
 //! (`GuardJump`, `KeeperOp`, `RandomOp`, `PlayerSelect`, `CallSub`, `RetSub`, `PlayerYield`),
-//! external TypeScript `stdlib/*.ts`, zero-copy `BatchEnv` C-ABI tensor bridge, and `|V| = 1024` pure-integer tokenizer.
+//! `.ugbc` zero-JS binary bytecode + static verifier, 14/14 unified WGSL GPU interpreter,
+//! zero-copy `BatchEnv` C-ABI tensor bridge, and `|V| = 1024` pure-integer tokenizer.
 
+pub mod bytecode;
 pub mod compiler;
 pub mod ffi;
 pub mod gpu_wgpu;
@@ -14,7 +16,6 @@ pub mod machine_trick;
 pub mod money;
 pub mod pattern;
 pub mod scheduler;
-pub mod search;
 pub mod server;
 pub mod simd_ops;
 pub mod snapshot;
@@ -1265,8 +1266,8 @@ mod tests {
     fn test_v08_board_graph_site_id_edges_bottom_draw_and_priority_interrupt_framestack() {
         use crate::state::{zone_seat_private, ActionOp, CardInst, ZONE_PUBLIC, ZONE_SOURCE};
 
-        // `CardInst.site_id: u16` occupies existing repr(C) padding -> +0 bytes!
-        assert_eq!(std::mem::size_of::<CardInst>(), 32);
+        // `CardInst` shrunk to 8 bytes (`u128` feasibility masks hoisted to SoA `st.inst_feasible`)!
+        assert_eq!(std::mem::size_of::<CardInst>(), 8);
 
         let rule = CompiledRule::compile(load_external_game_spec("board_graph_tactics_16")).unwrap();
         let n_cards = rule.total_cards as usize;
@@ -1376,7 +1377,7 @@ mod tests {
                 assert_eq!(net_sum + fin.money.pot + fin.money.rake_collected, 0, "zero-sum violated in '{}'", rule.spec.title);
             }
         }
-        assert_eq!(gpu_count, 8, "all 8 <=4-seat VPU games must be GPU-compatible");
+        assert_eq!(gpu_count, 14, "all 14 external games must be 100% WGSL GPU-compatible");
     }
 
     #[test]
@@ -1566,21 +1567,27 @@ mod tests {
     }
 
     #[test]
-    fn test_v12_flat_bytecode_infoset_anti_cheat_and_ismcts_arena() {
-        use crate::compiler::CompiledBlock;
-        use crate::ffi::BatchEnv;
-        use crate::search::{
-            compute_infoset_key, run_arena_vs_random, search_ismcts, IsMctsConfig,
+    fn test_v13_hot_cold_state_ugbc_verifier_gpu14_and_training_hooks() {
+        use crate::bytecode::{decode_ugbc_bytes, encode_ugbc_bytes, run_differential_audit};
+        use crate::compiler::{CompiledBlock, CompiledCardRom};
+        use crate::ffi::{BatchEnv, ACTION_TOKEN_STRIDE};
+        use crate::server::discover_external_games;
+        use crate::snapshot::{compute_infoset_key, fork_determinized_worlds};
+        use crate::state::{CardInst, VmState};
+        use crate::tokenizer::{
+            BELIEF_NUM_CONTAINERS, FAST_LEAF_FEATURE_DIM, TOK_HIDDEN_ZONE_ANCHOR, TOK_SEAT_ANCHOR,
         };
-        use crate::snapshot::fork_determinized_worlds;
-        use crate::ts_frontend::compile_ts_file;
+        use crate::ts_frontend::{compile_ts_file, locate_workspace_root};
         use std::sync::Arc;
 
-        // 1. Flat Copy bytecode fits within a single 64-byte CPU cache line
+        // 1. Hot/Cold struct layout invariants: CardInst == 8B, CompiledCardRom <= 24B, CompiledBlock <= 64B
+        assert_eq!(std::mem::size_of::<CardInst>(), 8);
+        assert!(std::mem::size_of::<CompiledCardRom>() <= 24);
+        assert!(std::mem::size_of::<CompiledBlock>() <= 64);
         assert!(
-            std::mem::size_of::<CompiledBlock>() <= 64,
-            "CompiledBlock size {} exceeds 64-byte L1 cache line",
-            std::mem::size_of::<CompiledBlock>()
+            std::mem::size_of::<VmState>() < 20_000,
+            "VmState size {} expected < 20,000 bytes after hot/cold split",
+            std::mem::size_of::<VmState>()
         );
 
         // 2. Anti-Strategy-Fusion: distinct determinized hidden worlds share identical observer InfoSetKey
@@ -1597,31 +1604,147 @@ mod tests {
             );
         }
 
-        // 3. BatchEnv::search_slot + ArgmaxVal* prior threshold + normalized MCTS visit target policy
-        let bg = Arc::new(compile_ts_file(&PathBuf::from("games/board_graph_tactics_16.ts")).unwrap());
-        let env = BatchEnv::new(Arc::clone(&bg), 2, 101, 512, 64, true);
-        let mut vprobs = vec![0.0f32; 64];
-        let l0_rep = search_ismcts(&bg, &new_episode(&bg, 101), 0, &IsMctsConfig { simulations: 0, ..IsMctsConfig::default() }, None);
-        assert_eq!(l0_rep.tier_label, "L0_INSTANT");
-        let (best_idx, _ev, sims) = env.search_slot(0, 8, 96, 500, 1.25, None, Some(&mut vprobs), 777);
-        assert!(sims == 96);
-        let p_sum: f32 = vprobs.iter().sum();
-        assert!((p_sum - 1.0).abs() < 1e-4, "visit_probs must sum to 1.0, got {}", p_sum);
-        assert!(vprobs[best_idx as usize] > 0.0);
+        // 3. Stripped `.ugbc` zero-string binary round-trip + tamper detection + static infinite-loop rejection
+        let mut ugbc_buf = encode_ugbc_bytes(&sgs, true).unwrap();
+        let reloaded = decode_ugbc_bytes(&ugbc_buf).unwrap();
+        assert_eq!(reloaded.canonical_ir_tokens, sgs.canonical_ir_tokens);
+        assert!(reloaded.spec.title.is_empty());
+        assert!(reloaded.spec.cards.iter().all(|c| c.label.is_empty()));
+        let last_idx = ugbc_buf.len() - 1;
+        ugbc_buf[last_idx] ^= 0x55;
+        assert!(decode_ugbc_bytes(&ugbc_buf).is_err(), "Tampered .ugbc must fail checksum");
 
-        // 4. Zero-prior IS-MCTS beats Uniform Random head-to-head in Arena
-        let cfg = IsMctsConfig {
-            num_worlds: 8,
-            simulations: 80,
-            max_time_ms: Some(500),
-            ..IsMctsConfig::default()
-        };
-        let arena = run_arena_vs_random(&bg, 24, 0, &cfg, 20261229);
+        let mut bad_loop_spec = sgs.spec.clone();
+        bad_loop_spec.blocks = vec![BlockSpec {
+            id: "spin_forever".into(),
+            kind: BlockKind::KeeperOp {
+                op: KeeperMicroOp::SetGlobalVar {
+                    reg: 0,
+                    val: 1,
+                    add: true,
+                    vis: BoxVisSpec::PublicAll,
+                },
+                next_block: "spin_forever".into(),
+            },
+        }];
+        let loop_err = CompiledRule::compile(bad_loop_spec).unwrap_err();
         assert!(
-            arena.win_rate >= 0.65 && arena.mean_net_delta > 0.0,
-            "Expected IS-MCTS to beat random decisively, got win_rate={:.2}, mean_delta={:.2}",
-            arena.win_rate,
-            arena.mean_net_delta
+            loop_err.contains("infinite loop"),
+            "Expected static infinite-loop verifier rejection, got: {}",
+            loop_err
         );
+
+        // 4. All 14 external games are 100% WGSL GPU compatible and pass cross-backend differential audit
+        let ws = locate_workspace_root(None);
+        let all_games = discover_external_games(&ws).unwrap();
+        assert_eq!(all_games.len(), 14);
+        for (key, _src, rule) in &all_games {
+            assert!(rule.gpu_compatible, "Rule {} expected gpu_compatible == true", key);
+            let audit = run_differential_audit(key, rule, 8, 20261230).unwrap();
+            assert!(audit.scalar_vs_simd_exact && audit.ugbc_roundtrip_exact && audit.ugst_snapshot_exact);
+            assert!(audit.conservation_all_ok && audit.zero_sum_all_ok && audit.gpu_zero_sum_ok);
+        }
+
+        // 5. Full-pipeline zero-copy Transformer training hooks & UGST slot checkpointing
+        let b = 4usize;
+        let l = 1024usize;
+        let a = 64usize;
+        let mut env = BatchEnv::new(Arc::new(reloaded), b, 4242, l, a, true);
+        let mut obs_toks = vec![0u16; b * l];
+        let mut obs_lens = vec![0u16; b];
+        let mut act_toks = vec![0u16; b * a * ACTION_TOKEN_STRIDE];
+        let mut leg_mask = vec![0u8; b * a];
+        let mut num_leg = vec![0u16; b];
+        let mut cur_seat = vec![0u8; b];
+        env.encode_into(
+            &mut obs_toks,
+            &mut obs_lens,
+            &mut act_toks,
+            &mut leg_mask,
+            &mut num_leg,
+            &mut cur_seat,
+        );
+
+        let mut p_lens = vec![0u16; b];
+        let mut h_lens = vec![0u16; b];
+        let mut d_lens = vec![0u16; b];
+        let mut seat_anc = vec![0i16; b * MAX_SEATS];
+        let mut hz_anc = vec![0i16; b * 3];
+        let mut macro_b = vec![0u8; b * a];
+        let mut decl_k = vec![0i16; b * a];
+        let mut act_sigs = vec![0u64; b * a];
+        let mut ikeys = vec![0u64; b];
+        let mut cfactors = vec![0u16; b];
+        env.encode_metadata_into(
+            &mut p_lens,
+            &mut h_lens,
+            &mut d_lens,
+            &mut seat_anc,
+            &mut hz_anc,
+            &mut macro_b,
+            &mut decl_k,
+            &mut act_sigs,
+            &mut ikeys,
+            &mut cfactors,
+        );
+
+        let mut belief_mat = vec![0u8; b * BELIEF_NUM_CONTAINERS * MAX_TYPES];
+        let mut hid_caps = vec![0u16; b * BELIEF_NUM_CONTAINERS];
+        let mut unseen = vec![0u8; b * MAX_TYPES];
+        env.encode_belief_targets_into(&mut belief_mat, &mut hid_caps, &mut unseen);
+
+        let mut leaf_feat = vec![0.0f32; b * FAST_LEAF_FEATURE_DIM];
+        env.encode_leaf_features_into(&mut leaf_feat);
+        assert!(leaf_feat.iter().all(|v| v.is_finite()));
+
+        for i in 0..b {
+            assert_eq!(p_lens[i] + h_lens[i] + d_lens[i], obs_lens[i]);
+            for r in 0..(sgs.spec.num_seats as usize) {
+                let pos = seat_anc[i * MAX_SEATS + r];
+                assert!(pos >= 0 && (pos as u16) < obs_lens[i]);
+                assert_eq!(obs_toks[i * l + pos as usize], TOK_SEAT_ANCHOR);
+            }
+            for z in 0..3 {
+                let zpos = hz_anc[i * 3 + z];
+                if zpos >= 0 {
+                    assert_eq!(obs_toks[i * l + zpos as usize], TOK_HIDDEN_ZONE_ANCHOR);
+                }
+            }
+            let mat_off = i * BELIEF_NUM_CONTAINERS * MAX_TYPES;
+            let mut col_sums = [0u16; MAX_TYPES];
+            for m in 0..BELIEF_NUM_CONTAINERS {
+                let mut rsum = 0u16;
+                for c in 0..MAX_TYPES {
+                    let v = belief_mat[mat_off + m * MAX_TYPES + c] as u16;
+                    rsum += v;
+                    col_sums[c] += v;
+                }
+                assert_eq!(rsum, hid_caps[i * BELIEF_NUM_CONTAINERS + m]);
+            }
+            for c in 0..MAX_TYPES {
+                assert_eq!(col_sums[c], unseen[i * MAX_TYPES + c] as u16);
+            }
+        }
+
+        let saved_ikey = ikeys[0];
+        let snap0 = env.save_slot_bytes(0);
+        let mut rews = vec![0.0f32; b * MAX_SEATS];
+        let mut dones = vec![0u8; b];
+        let mut wgrp = vec![0i8; b];
+        env.step_into(&[0, 0, 0, 0], true, &mut rews, &mut dones, &mut wgrp);
+        env.load_slot_bytes(0, &snap0).unwrap();
+        env.encode_metadata_into(
+            &mut p_lens,
+            &mut h_lens,
+            &mut d_lens,
+            &mut seat_anc,
+            &mut hz_anc,
+            &mut macro_b,
+            &mut decl_k,
+            &mut act_sigs,
+            &mut ikeys,
+            &mut cfactors,
+        );
+        assert_eq!(ikeys[0], saved_ikey);
     }
 }

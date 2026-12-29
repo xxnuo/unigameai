@@ -2,10 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use unigame_vm::bytecode::{
+    decode_ugbc_bytes, encode_ugbc_bytes, run_differential_audit, verify_bytecode_static,
+};
 use unigame_vm::compiler::CompiledRule;
 use unigame_vm::machine::{legal_actions, new_episode, observe_state, step};
 use unigame_vm::scheduler::HeterogeneousVmScheduler;
-use unigame_vm::search::{run_arena_vs_random, IsMctsConfig};
 use unigame_vm::server::{discover_external_games, format_action_human, run_debugger_server};
 use unigame_vm::simd_ops::FastRng;
 use unigame_vm::tokenizer::{
@@ -25,6 +27,62 @@ fn main() {
                 .unwrap_or_else(|| locate_workspace_root(None).join("games"));
             if let Err(e) = check_ts_programs(&target) {
                 eprintln!("check-ts error:\n{}", e);
+                std::process::exit(1);
+            }
+        }
+
+        "compile-ugbc" => {
+            let mut target = locate_workspace_root(None).join("games");
+            let mut out_dir: Option<PathBuf> = None;
+            let mut strip_debug = true;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" if i + 1 < args.len() => {
+                        out_dir = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    "--keep-debug" => {
+                        strip_debug = false;
+                        i += 1;
+                    }
+                    other if !other.starts_with("--") => {
+                        target = PathBuf::from(other);
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if let Err(e) = compile_ugbc_programs(&target, out_dir.as_deref(), strip_debug) {
+                eprintln!("compile-ugbc error:\n{}", e);
+                std::process::exit(1);
+            }
+        }
+
+        "verify-diff" => {
+            let mut rule_filter = "all".to_string();
+            let mut episodes: u32 = 64;
+            let mut seed: u64 = 20261230;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--rule" if i + 1 < args.len() => {
+                        rule_filter = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--episodes" if i + 1 < args.len() => {
+                        episodes = args[i + 1].parse().unwrap_or(64);
+                        i += 2;
+                    }
+                    "--seed" if i + 1 < args.len() => {
+                        seed = args[i + 1].parse().unwrap_or(20261230);
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if let Err(e) = run_cli_verify_diff(&rule_filter, episodes, seed) {
+                eprintln!("verify-diff error: {}", e);
                 std::process::exit(1);
             }
         }
@@ -89,7 +147,9 @@ fn main() {
                     _ => i += 1,
                 }
             }
-            if let Err(e) = run_cli_inspect(&rule_name, seed, max_print_steps, show_tokens, max_seq_len) {
+            if let Err(e) =
+                run_cli_inspect(&rule_name, seed, max_print_steps, show_tokens, max_seq_len)
+            {
                 eprintln!("inspect error: {}", e);
                 std::process::exit(1);
             }
@@ -118,66 +178,14 @@ fn main() {
             }
         }
 
-        "arena" => {
-            let mut rule_filter = "board_graph_tactics_16".to_string();
-            let mut episodes: u32 = 32;
-            let mut sims: u32 = 128;
-            let mut worlds: usize = 16;
-            let mut seed: u64 = 20261229;
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--rule" if i + 1 < args.len() => {
-                        rule_filter = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--episodes" if i + 1 < args.len() => {
-                        episodes = args[i + 1].parse().unwrap_or(32);
-                        i += 2;
-                    }
-                    "--sims" if i + 1 < args.len() => {
-                        sims = args[i + 1].parse().unwrap_or(128);
-                        i += 2;
-                    }
-                    "--worlds" if i + 1 < args.len() => {
-                        worlds = args[i + 1].parse().unwrap_or(16);
-                        i += 2;
-                    }
-                    "--seed" if i + 1 < args.len() => {
-                        seed = args[i + 1].parse().unwrap_or(20261229);
-                        i += 2;
-                    }
-                    _ => i += 1,
-                }
-            }
-            let ws_root = locate_workspace_root(None);
-            let games = discover_external_games(&ws_root).unwrap_or_default();
-            let cfg = IsMctsConfig {
-                num_worlds: worlds,
-                simulations: sims,
-                max_time_ms: Some(2500),
-                ..IsMctsConfig::default()
-            };
-            for (key, _src, rule) in &games {
-                if rule_filter != "all" && key != &rule_filter {
-                    continue;
-                }
-                let rep = run_arena_vs_random(rule, episodes, 0, &cfg, seed);
-                println!(
-                    "[ARENA IS-MCTS({}w, {}s) vs Random] {:26} | eps={} | W/D/L={}/{}/{} | win_rate={:.1}% | mean_delta={:+.2} | {:.1}ms | {}",
-                    worlds, sims, key, rep.episodes, rep.wins, rep.draws, rep.losses,
-                    rep.win_rate * 100.0, rep.mean_net_delta, rep.elapsed_ms, rule.spec.title
-                );
-            }
-        }
-
         _ => {
-            println!("UniGame-VM v1.2.0 (Frozen ISA): Pure 7-Block RISC + 3 Set-Solver VPU Game VM + |V|=1024 Pure-Integer Tokenizer");
+            println!("UniGame-VM v1.3.0: Pure 7-Block RISC + 3 Set-Solver VPU Game VM + .ugbc Binary Bytecode + |V|=1024 Zero-Copy Tokenizer");
             println!("Usage:");
-            println!("  unigame-vm check-ts [games_dir|file.ts]    Compile & verify external TypeScript programs");
-            println!("  unigame-vm bench [--rule all|key|file.ts] [--episodes 16384]");
-            println!("  unigame-vm inspect [--rule key|file.ts] [--seed 42] [--steps 12] [--tokens] [--max-seq-len 2048|none]");
-            println!("  unigame-vm arena [--rule key|all] [--episodes 32] [--sims 128] [--worlds 16]");
+            println!("  unigame-vm check-ts [games_dir|file.ts]                 Compile & verify external TypeScript / .ugbc programs");
+            println!("  unigame-vm compile-ugbc [games_dir|file.ts] [--out dir] [--keep-debug]");
+            println!("  unigame-vm verify-diff [--rule all|key|file] [--episodes 64] [--seed 20261230]");
+            println!("  unigame-vm bench [--rule all|key|file] [--episodes 16384]");
+            println!("  unigame-vm inspect [--rule key|file] [--seed 42] [--steps 12] [--tokens] [--max-seq-len 2048|none]");
             println!("  unigame-vm serve [--host 127.0.0.1] [--port 8765]");
         }
     }
@@ -189,9 +197,11 @@ fn load_programs_by_arg(arg: &str) -> Result<Vec<(String, CompiledRule)>, String
         return Ok(vec![(arg.to_string(), compiled)]);
     }
     let ws_root = locate_workspace_root(None);
-    let candidate = ws_root.join("games").join(format!("{}.ts", arg));
-    if candidate.is_file() {
-        return Ok(vec![(arg.to_string(), compile_ts_file(&candidate)?)]);
+    for ext in ["ugbc", "ts"] {
+        let candidate = ws_root.join("games").join(format!("{}.{}", arg, ext));
+        if candidate.is_file() {
+            return Ok(vec![(arg.to_string(), compile_ts_file(&candidate)?)]);
+        }
     }
     if arg == "all" || arg == "first" {
         let discovered = discover_external_games(&ws_root)?;
@@ -206,14 +216,14 @@ fn load_programs_by_arg(arg: &str) -> Result<Vec<(String, CompiledRule)>, String
         return Ok(items);
     }
     Err(format!(
-        "Program '{}' not found as a file path or under {}/games/{}.ts",
+        "Program '{}' not found as a file path or under {}/games/{}.{{ts,ugbc}}",
         arg,
         ws_root.display(),
         arg
     ))
 }
 
-fn check_ts_programs(target: &Path) -> Result<(), String> {
+fn collect_rule_files(target: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     if target.is_file() {
         files.push(target.to_path_buf());
@@ -222,25 +232,28 @@ fn check_ts_programs(target: &Path) -> Result<(), String> {
             let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.ends_with(".ts") && !name.ends_with(".d.ts") {
+                if (name.ends_with(".ts") && !name.ends_with(".d.ts")) || name.ends_with(".ugbc") {
                     files.push(path);
                 }
             }
         }
         files.sort();
     }
-
     if files.is_empty() {
-        return Err(format!("No .ts files found in {}", target.display()));
+        return Err(format!("No .ts or .ugbc files found in {}", target.display()));
     }
+    Ok(files)
+}
 
+fn check_ts_programs(target: &Path) -> Result<(), String> {
+    let files = collect_rule_files(target)?;
     for path in files {
         let t0 = Instant::now();
         let compiled = compile_ts_file(&path)?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let rep = compiled.report();
         println!(
-            "[TS -> 5-Primitive IR OK in {:.2}ms] {} -> {} ({} seats, {} card types, {} cards, {} blocks, {} IR tokens | Money: {})",
+            "[Rule -> Verified IR OK in {:.2}ms] {} -> {} ({} seats, {} types, {} cards, {} blocks, {} IR tokens, .ugbc={}B, GPU={}, csum={})",
             ms,
             path.display(),
             rep.title,
@@ -249,9 +262,100 @@ fn check_ts_programs(target: &Path) -> Result<(), String> {
             rep.total_cards,
             compiled.spec.blocks.len(),
             rep.canonical_token_len,
-            rep.money_mode_summary
+            rep.ugbc_stripped_bytes,
+            rep.gpu_compatible,
+            rep.bytecode_checksum_hex
         );
     }
+    Ok(())
+}
+
+fn compile_ugbc_programs(
+    target: &Path,
+    out_dir: Option<&Path>,
+    strip_debug: bool,
+) -> Result<(), String> {
+    let files = collect_rule_files(target)?;
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {}", dir.display(), e))?;
+    }
+    for path in files {
+        let compiled = compile_ts_file(&path)?;
+        let vrep = verify_bytecode_static(&compiled)?;
+        let blob = encode_ugbc_bytes(&compiled, strip_debug)?;
+        let reloaded = decode_ugbc_bytes(&blob)?;
+        if reloaded.canonical_ir_tokens != compiled.canonical_ir_tokens {
+            return Err(format!(
+                "Canonical IR token mismatch after .ugbc round-trip for {}",
+                path.display()
+            ));
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("program");
+        if let Some(dir) = out_dir {
+            let dst = dir.join(format!("{}.ugbc", stem));
+            fs::write(&dst, &blob)
+                .map_err(|e| format!("Failed writing {}: {}", dst.display(), e))?;
+            println!(
+                "[UGBC EMITTED] {} -> {} ({} bytes, stripped={}, blocks={}, checksum=0x{:016x})",
+                path.display(),
+                dst.display(),
+                blob.len(),
+                strip_debug,
+                vrep.num_blocks,
+                vrep.checksum64
+            );
+        } else {
+            println!(
+                "[UGBC VERIFIED] {} ({} bytes, stripped={}, blocks={}, checksum=0x{:016x})",
+                path.display(),
+                blob.len(),
+                strip_debug,
+                vrep.num_blocks,
+                vrep.checksum64
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_cli_verify_diff(rule_filter: &str, episodes: u32, seed: u64) -> Result<(), String> {
+    let rules = load_programs_by_arg(rule_filter)?;
+    let mut total_cpu = 0u64;
+    let mut total_gpu = 0u64;
+    let mut gpu_active_rules = 0usize;
+    for (key, rule) in &rules {
+        let t0 = Instant::now();
+        let rep = run_differential_audit(key, rule, episodes, seed)?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        total_cpu += rep.total_cpu_steps;
+        total_gpu += rep.gpu_total_steps;
+        if rep.gpu_checked {
+            gpu_active_rules += 1;
+        }
+        println!(
+            "[DIFF-AUDIT OK in {:6.1}ms] {:26} | eps={:4} | cpu_steps={:6} | .ugbc={:5}B | UGST={:4}B | GPU={:5} ({:6} steps, zero_sum={})",
+            ms,
+            key,
+            rep.episodes,
+            rep.total_cpu_steps,
+            rep.ugbc_bytes_len,
+            rep.ugst_bytes_len,
+            if rep.gpu_checked { "PASS" } else { "SKIP" },
+            rep.gpu_total_steps,
+            rep.gpu_zero_sum_ok
+        );
+    }
+    println!(
+        "[ALL {} PROGRAMS VERIFIED] total_cpu_steps={} | gpu_active={}/{} | total_gpu_steps={}",
+        rules.len(),
+        total_cpu,
+        gpu_active_rules,
+        rules.len(),
+        total_gpu
+    );
     Ok(())
 }
 
@@ -371,7 +475,11 @@ fn run_cli_inspect(
                 enc.legal_action_tokens[pick]
             );
         }
-        println!("   -> Action #{}: {}", pick, format_action_human(rule, &chosen));
+        println!(
+            "   -> Action #{}: {}",
+            pick,
+            format_action_human(rule, &chosen)
+        );
         tok_hist.push(TokenHistoryStep::record_before_step(rule, &st, chosen));
         let _ = step(rule, &mut st, chosen);
     }

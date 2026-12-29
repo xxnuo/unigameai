@@ -341,4 +341,15 @@ impl MoneyLedger {
         }
         self.pot = 0;
     }
+
+    /// Verifies exact zero-sum accounting conservation (`sum(net_delta[0..N]) + pot + rake_collected == 0`)
+    /// and non-negative solvency when `allow_negative == false`.
+    #[inline]
+    pub fn verify_accounting_conservation(&self, allow_negative: bool) -> bool {
+        let n = (self.num_seats as usize).min(MAX_SEATS);
+        let sum_delta: i64 = self.net_delta[..n].iter().sum();
+        let zero_sum_ok = sum_delta + self.pot + self.rake_collected == 0;
+        let solvency_ok = allow_negative || self.balance[..n].iter().all(|&b| b >= 0);
+        zero_sum_ok && solvency_ok
+    }
 }

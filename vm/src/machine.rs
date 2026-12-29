@@ -105,8 +105,8 @@ fn deal_and_reset_zones(rule: &CompiledRule, st: &mut VmState, rng: &mut FastRng
     }
 
     let mut idx: usize = 0;
-    for c in &rule.spec.cards {
-        let feas = rule.back_domain_masks[(c.back_group as usize).min(15)];
+    for tid in 0..rule.num_types {
+        let c = &rule.cards_rom[tid];
         for _ in 0..c.count {
             st.instances[idx] = CardInst {
                 type_id: c.id,
@@ -115,7 +115,6 @@ fn deal_and_reset_zones(rule: &CompiledRule, st: &mut VmState, rng: &mut FastRng
                 order_idx: (idx & 0xFF) as u8,
                 known_mask: 0,
                 site_id: idx as u16,
-                public_feasible: feas,
             };
             idx += 1;
         }
@@ -131,6 +130,7 @@ fn deal_and_reset_zones(rule: &CompiledRule, st: &mut VmState, rng: &mut FastRng
     for (pos, inst) in st.instances[..idx].iter_mut().enumerate() {
         inst.order_idx = (pos & 0xFF) as u8;
         inst.site_id = pos as u16;
+        st.inst_feasible[pos] = rule.back_domain_masks[(inst.back_group as usize).min(15)];
     }
     for pos in 0..idx {
         let tid = st.instances[pos].type_id;
@@ -199,20 +199,21 @@ fn deal_and_reset_zones(rule: &CompiledRule, st: &mut VmState, rng: &mut FastRng
             let p = st.source_cursor as usize;
             let pub_all = st.public_mask_all();
             st.instances[p].known_mask |= pub_all;
-            st.instances[p].public_feasible = 1u128 << st.instances[p].type_id;
+            st.inst_feasible[p] = 1u128 << st.instances[p].type_id;
             st.instances[p].type_id
         } else {
             (rng.next_bounded(rule.num_types)) as u8
         };
         st.marker_type_id = ind_tid as i16;
-        let p0 = rule.spec.cards[ind_tid as usize].rank.clamp(min_rank, max_rank);
+        let p0 = rule.cards_rom[ind_tid as usize].rank.clamp(min_rank, max_rank);
         let span = (max_rank - min_rank + 1).max(1);
         let p1 = if cyclic_next {
             min_rank + ((p0 - min_rank + 1).rem_euclid(span))
         } else {
             p0
         };
-        for c in &rule.spec.cards {
+        for tid in 0..rule.num_types {
+            let c = &rule.cards_rom[tid];
             if c.rank == p0 || c.rank == p1 {
                 st.wild_mask |= 1u128 << c.id;
             }
@@ -277,7 +278,7 @@ fn move_inst_direct(st: &mut VmState, idx: usize, dst_zone: u8, or_known_mask: u
     }
     st.instances[idx].known_mask |= or_known_mask;
     if st.instances[idx].known_mask == st.public_mask_all() {
-        st.instances[idx].public_feasible = 1u128 << tid;
+        st.inst_feasible[idx] = 1u128 << tid;
     }
 }
 
@@ -288,7 +289,7 @@ fn expose_zone_to_mask(st: &mut VmState, zone: u8, viewer_mask: u16) {
             st.instances[idx].known_mask |= viewer_mask;
             if st.instances[idx].known_mask == pub_all {
                 let tid = st.instances[idx].type_id;
-                st.instances[idx].public_feasible = 1u128 << tid;
+                st.inst_feasible[idx] = 1u128 << tid;
             }
         }
     }
@@ -332,7 +333,7 @@ pub fn refresh_dynamic_attrs(rule: &CompiledRule, st: &mut VmState) {
             max_rank,
         } = rule.spec.setup.marker_wild
         {
-            let p0 = rule.spec.cards[st.marker_type_id as usize]
+            let p0 = rule.cards_rom[st.marker_type_id as usize]
                 .rank
                 .clamp(min_rank, max_rank);
             let span = (max_rank - min_rank + 1).max(1);
@@ -341,7 +342,8 @@ pub fn refresh_dynamic_attrs(rule: &CompiledRule, st: &mut VmState) {
             } else {
                 p0
             };
-            for c in &rule.spec.cards {
+            for tid in 0..rule.num_types {
+                let c = &rule.cards_rom[tid];
                 if c.rank == p0 || c.rank == p1 {
                     st.wild_mask |= 1u128 << c.id;
                 }

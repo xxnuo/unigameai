@@ -103,21 +103,21 @@ pub fn generate_subset_actions(
         pm &= pm - 1;
     }
 
-    for meld in &rule.spec.subset_patterns {
-        match &meld.kind {
+    for pat in &rule.spec.subset_patterns {
+        match &pat.kind {
             SubsetPatternKind::ExactMultiset { required } => {
                 if let Some(t) = active_target {
-                    if meld.tier < t.tier || (meld.tier == t.tier && (i16::MAX <= t.primary_key)) {
+                    if pat.tier < t.tier || (pat.tier == t.tier && (i16::MAX <= t.primary_key)) {
                         continue;
                     }
                 }
                 let mut ok = true;
                 let mut act = VmAction::empty(ActionOp::EmitSubset, actor);
-                act.macro_bucket = meld.macro_bucket;
-                act.declared_tier = meld.tier;
+                act.macro_bucket = pat.macro_bucket;
+                act.declared_tier = pat.tier;
                 act.declared_key = i16::MAX;
                 act.declared_shape =
-                    encode_shape_sig(meld.id, 1, required.len() as u8, AttachmentSpec::None);
+                    encode_shape_sig(pat.id, 1, required.len() as u8, AttachmentSpec::None);
                 for &(tid, req_c) in required {
                     if hand_counts[tid as usize] < req_c {
                         ok = false;
@@ -181,7 +181,7 @@ pub fn generate_subset_actions(
                         } else {
                             raw_tier
                         };
-                        let shape_sig = encode_shape_sig(meld.id, 1, cnt, AttachmentSpec::None);
+                        let shape_sig = encode_shape_sig(pat.id, 1, cnt, AttachmentSpec::None);
 
                         if let Some(t) = active_target {
                             if eff_tier < t.tier || (eff_tier == t.tier && ep <= t.primary_key) {
@@ -190,7 +190,7 @@ pub fn generate_subset_actions(
                         }
 
                         let mut act = VmAction::empty(ActionOp::EmitSubset, actor);
-                        act.macro_bucket = meld.macro_bucket;
+                        act.macro_bucket = pat.macro_bucket;
                         act.declared_tier = eff_tier;
                         act.declared_key = ep;
                         act.declared_shape = shape_sig;
@@ -239,16 +239,16 @@ pub fn generate_subset_actions(
                 attach,
             } => {
                 if let Some(t) = active_target {
-                    if meld.tier < t.tier {
+                    if pat.tier < t.tier {
                         continue;
                     }
                 }
                 let can_use_wild = *allow_wild && !*pure_only && wild_total > 0;
 
                 if *step_delta == 0 {
-                    let shape_sig = encode_shape_sig(meld.id, 1, *tuple_size, *attach);
+                    let shape_sig = encode_shape_sig(pat.id, 1, *tuple_size, *attach);
                     if let Some(t) = active_target {
-                        if meld.tier == t.tier && t.tier == 0 && t.shape_sig != shape_sig {
+                        if pat.tier == t.tier && t.tier == 0 && t.shape_sig != shape_sig {
                             continue;
                         }
                     }
@@ -259,7 +259,7 @@ pub fn generate_subset_actions(
                             continue;
                         }
                         if let Some(t) = active_target {
-                            if meld.tier == t.tier && ep <= t.primary_key {
+                            if pat.tier == t.tier && ep <= t.primary_key {
                                 continue;
                             }
                         }
@@ -280,8 +280,8 @@ pub fn generate_subset_actions(
                         }
 
                         let mut base_act = VmAction::empty(ActionOp::EmitSubset, actor);
-                        base_act.macro_bucket = meld.macro_bucket;
-                        base_act.declared_tier = meld.tier;
+                        base_act.macro_bucket = pat.macro_bucket;
+                        base_act.declared_tier = pat.tier;
                         base_act.declared_key = ep;
                         base_act.declared_shape = shape_sig;
 
@@ -353,9 +353,9 @@ pub fn generate_subset_actions(
 
                         for len in *len_min..=*len_max {
                             let shape_sig =
-                                encode_shape_sig(meld.id, len, *tuple_size, *attach);
+                                encode_shape_sig(pat.id, len, *tuple_size, *attach);
                             if let Some(t) = active_target {
-                                if meld.tier == t.tier && t.tier == 0 && t.shape_sig != shape_sig {
+                                if pat.tier == t.tier && t.tier == 0 && t.shape_sig != shape_sig {
                                     continue;
                                 }
                             }
@@ -367,7 +367,7 @@ pub fn generate_subset_actions(
                                     continue;
                                 }
                                 if let Some(t) = active_target {
-                                    if meld.tier == t.tier && end_c <= t.primary_key {
+                                    if pat.tier == t.tier && end_c <= t.primary_key {
                                         continue;
                                     }
                                 }
@@ -376,8 +376,8 @@ pub fn generate_subset_actions(
                                 let mut deficit = 0u8;
                                 let mut possible = true;
                                 let mut base_act = VmAction::empty(ActionOp::EmitSubset, actor);
-                                base_act.macro_bucket = meld.macro_bucket;
-                                base_act.declared_tier = meld.tier;
+                                base_act.macro_bucket = pat.macro_bucket;
+                                base_act.declared_tier = pat.tier;
                                 base_act.declared_key = end_c;
                                 base_act.declared_shape = shape_sig;
 
@@ -459,9 +459,9 @@ pub fn generate_subset_actions(
                     }
                 } else {
                     for len in *len_min..=*len_max {
-                        let shape_sig = encode_shape_sig(meld.id, len, *tuple_size, *attach);
+                        let shape_sig = encode_shape_sig(pat.id, len, *tuple_size, *attach);
                         if let Some(t) = active_target {
-                            if meld.tier == t.tier && t.tier == 0 && t.shape_sig != shape_sig {
+                            if pat.tier == t.tier && t.tier == 0 && t.shape_sig != shape_sig {
                                 continue;
                             }
                         }
@@ -481,7 +481,7 @@ pub fn generate_subset_actions(
                         for start_ep in min_ep..=max_start {
                             let end_ep = start_ep + span;
                             if let Some(t) = active_target {
-                                if meld.tier == t.tier && end_ep <= t.primary_key {
+                                if pat.tier == t.tier && end_ep <= t.primary_key {
                                     continue;
                                 }
                             }
@@ -490,8 +490,8 @@ pub fn generate_subset_actions(
                             let mut deficit = 0u8;
                             let mut possible = true;
                             let mut base_act = VmAction::empty(ActionOp::EmitSubset, actor);
-                            base_act.macro_bucket = meld.macro_bucket;
-                            base_act.declared_tier = meld.tier;
+                            base_act.macro_bucket = pat.macro_bucket;
+                            base_act.declared_tier = pat.tier;
                             base_act.declared_key = end_ep;
                             base_act.declared_shape = shape_sig;
 

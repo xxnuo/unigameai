@@ -4,7 +4,7 @@
 //! 3. Physical Container `site_id` Indexed, Ordered (`Top` / `Bottom`) & Graph-Edge (`edges`) Addressing
 //! 4. Multi-Domain & VPU Vector `PlayerYield` (`IntRange`, `DiscreteOptions`, `BoardSite`, `Vpu*`)
 
-use crate::compiler::{CompiledBoardSiteSpec, CompiledBoxTargetSpec, CompiledRule, CompiledSchedule, CompiledYieldDomain, BLOCK_HALT};
+use crate::compiler::{CompiledBoardSiteSpec, CompiledBoxTargetSpec, CompiledCardRom, CompiledRule, CompiledSchedule, CompiledYieldDomain, BLOCK_HALT};
 use crate::ir::*;
 use crate::machine::{
     count_unfinished_seats_public, enter_block_public, expose_zone_to_mask_public,
@@ -17,6 +17,17 @@ use crate::pattern::{
     best_partition_tier, generate_subset_actions, is_ready_for_partition, matches_any_partition,
 };
 use crate::state::*;
+
+#[inline(always)]
+pub fn read_card_rom_col(c: &CompiledCardRom, col: u8) -> i32 {
+    match col {
+        0..=3 => c.attrs[col as usize] as i32,
+        4 => c.group as i32,
+        5 => c.rank as i32,
+        6 => c.score as i32,
+        _ => 0,
+    }
+}
 
 #[inline(always)]
 pub fn read_card_col(c: &CardDef, col: u8) -> i32 {
@@ -176,7 +187,7 @@ pub fn eval_var_operand_lane(
         VarOperand::CardAttr { type_reg, col } => {
             let tid = st.regs.get(type_reg as usize).copied().unwrap_or(-1);
             if tid >= 0 && (tid as usize) < rule.num_types {
-                read_card_col(&rule.spec.cards[tid as usize], col)
+                read_card_rom_col(&rule.cards_rom[tid as usize], col)
             } else {
                 -1
             }
@@ -207,7 +218,7 @@ pub fn eval_var_operand_lane(
                 let tid = pm.trailing_zeros() as usize;
                 pm &= pm - 1;
                 if tid < rule.num_types {
-                    pts += (rule.spec.cards[tid].score as i32)
+                    pts += (rule.cards_rom[tid].score as i32)
                         * (st.zone_counts[z as usize][tid] as i32);
                 }
             }
@@ -235,7 +246,7 @@ pub fn eval_var_operand_lane(
             while pm != 0 {
                 let tid = pm.trailing_zeros() as usize;
                 pm &= pm - 1;
-                if tid < rule.num_types && read_card_col(&rule.spec.cards[tid], col) == val as i32 {
+                if tid < rule.num_types && read_card_rom_col(&rule.cards_rom[tid], col) == val as i32 {
                     sum += st.zone_counts[z as usize][tid] as i32;
                 }
             }
@@ -362,7 +373,7 @@ pub fn exec_ret_sub(st: &mut VmState, fallback_pc: u8) -> u8 {
     frame.return_pc
 }
 
-pub fn pick_inst_in_zone(st: &VmState, src_z: u8, sel: SiteSel) -> Option<usize> {
+pub fn pick_inst_in_zone(rule: &CompiledRule, st: &VmState, src_z: u8, sel: SiteSel) -> Option<usize> {
     let n = st.num_cards as usize;
     match sel {
         SiteSel::Any => (0..n).find(|&i| st.instances[i].zone_id == src_z),
@@ -370,7 +381,7 @@ pub fn pick_inst_in_zone(st: &VmState, src_z: u8, sel: SiteSel) -> Option<usize>
             if src_z == ZONE_SOURCE {
                 let start = st.source_cursor as usize;
                 (start..n).find(|&i| st.instances[i].zone_id == ZONE_SOURCE)
-            } else if st.box_ordered[src_z as usize] {
+            } else if rule.box_ordered[src_z as usize] {
                 (0..n)
                     .filter(|&i| st.instances[i].zone_id == src_z)
                     .max_by_key(|&i| st.instances[i].site_id)
@@ -381,7 +392,7 @@ pub fn pick_inst_in_zone(st: &VmState, src_z: u8, sel: SiteSel) -> Option<usize>
         SiteSel::Bottom => {
             if src_z == ZONE_SOURCE {
                 (0..n).rev().find(|&i| st.instances[i].zone_id == ZONE_SOURCE)
-            } else if st.box_ordered[src_z as usize] {
+            } else if rule.box_ordered[src_z as usize] {
                 (0..n)
                     .filter(|&i| st.instances[i].zone_id == src_z)
                     .min_by_key(|&i| st.instances[i].site_id)
@@ -404,7 +415,7 @@ pub fn pick_inst_in_zone(st: &VmState, src_z: u8, sel: SiteSel) -> Option<usize>
     }
 }
 
-pub fn compute_dst_site_id(st: &VmState, dst_z: u8, to_site: SiteSel) -> u16 {
+pub fn compute_dst_site_id(rule: &CompiledRule, st: &VmState, dst_z: u8, to_site: SiteSel) -> u16 {
     let n = st.num_cards as usize;
     match to_site {
         SiteSel::Exact(su) => su,
@@ -418,7 +429,7 @@ pub fn compute_dst_site_id(st: &VmState, dst_z: u8, to_site: SiteSel) -> u16 {
         }
         SiteSel::Bottom => 0,
         SiteSel::Any => {
-            if st.box_ordered[dst_z as usize] {
+            if rule.box_ordered[dst_z as usize] {
                 let cur_max = (0..n)
                     .filter(|&i| st.instances[i].zone_id == dst_z)
                     .map(|i| st.instances[i].site_id)
@@ -1194,7 +1205,7 @@ pub fn legal_actions_player_yield(
                 out.push(VmAction::empty(ActionOp::Pass, actor));
             }
             let (tz, _) = resolve_box_addr(rule, st, target_box, Some(actor));
-            let lim = st.box_sites[tz as usize].max(1).min(512);
+            let lim = rule.box_sites[tz as usize].max(1).min(512);
             let mut occ = [false; 512];
             let mut occ_grp = [-1i16; 512];
             for inst in &st.instances[..(st.num_cards as usize)] {
@@ -1522,8 +1533,8 @@ pub fn legal_actions_player_yield(
                     if tid >= rule.num_types {
                         continue;
                     }
-                    let cdef = &rule.spec.cards[tid];
-                    if want < 0 || read_card_col(cdef, col) == want {
+                    let crom = &rule.cards_rom[tid];
+                    if want < 0 || read_card_rom_col(crom, col) == want {
                         let aop = if want < 0 {
                             ActionOp::TransferCards
                         } else {
@@ -1532,16 +1543,16 @@ pub fn legal_actions_player_yield(
                         let mut a = VmAction::empty(aop, actor);
                         a.target_seat = actor as i8;
                         a.macro_bucket = if want < 0 { 6 } else { 9 };
-                        a.declared_key = cdef.rank;
+                        a.declared_key = crom.rank;
                         a.push_card(tid as u8, 1);
                         out.push(a);
                     }
                 }
             } else {
-                let eval_site_src = |ss: SiteSource, cdef: &CardDef| -> i32 {
+                let eval_site_src = |ss: SiteSource, crom: &CompiledCardRom| -> i32 {
                     match ss {
                         SiteSource::Const(k) => k as i32,
-                        SiteSource::CardAttrCol(col) => read_card_col(cdef, col).max(0),
+                        SiteSource::CardAttrCol(col) => read_card_rom_col(crom, col).max(0),
                         SiteSource::GlobalVar(r) => st.regs.get(r as usize).copied().unwrap_or(0).max(0),
                         _ => 0,
                     }
@@ -1562,7 +1573,7 @@ pub fn legal_actions_player_yield(
                     if tid >= rule.num_types {
                         continue;
                     }
-                    let cdef = &rule.spec.cards[tid];
+                    let crom = &rule.cards_rom[tid];
                     let mut rmask = type_masks[tid];
                     while rmask != 0 {
                         let r_idx = rmask.trailing_zeros() as usize;
@@ -1618,7 +1629,7 @@ pub fn legal_actions_player_yield(
                                         occupied,
                                     } => {
                                         let (bz, _) = resolve_box_addr(rule, st, box_addr, Some(t));
-                                        let sv = eval_site_src(site, cdef) as u16;
+                                        let sv = eval_site_src(site, crom) as u16;
                                         let is_occ = if sv < 16 {
                                             (zone_site_occ[bz as usize] & (1u16 << sv)) != 0
                                         } else {
@@ -1666,7 +1677,7 @@ pub fn legal_actions_player_yield(
                             a.param = sub_p;
                             a.declared_tier = (r_idx as u8).saturating_add(1);
                             a.macro_bucket = ((r_idx as u8) & 15) + 1;
-                            a.declared_key = cdef.rank;
+                            a.declared_key = crom.rank;
                             a.push_card(tid as u8, 1);
                             out.push(a);
                         };
@@ -1752,7 +1763,7 @@ fn apply_yield_domain(
                 let (dst_z, dst_o) = resolve_box_addr(rule, st, target_box, Some(actor));
                 if let Some(fbox) = move_from_box {
                     let (src_z, src_o) = resolve_box_addr(rule, st, fbox, Some(actor));
-                    if let Some(idx) = pick_inst_in_zone(st, src_z, move_from_site) {
+                    if let Some(idx) = pick_inst_in_zone(rule, st, src_z, move_from_site) {
                         if let Some(dbox) = displace_to_box {
                             let (disp_z, disp_o) = resolve_box_addr(rule, st, dbox, Some(actor));
                             let disp_kmask = resolve_vis_mask(st, vis, dst_o, disp_o);
@@ -1761,7 +1772,7 @@ fn apply_yield_domain(
                                     && st.instances[o_idx].zone_id == dst_z
                                     && st.instances[o_idx].site_id == dst_su
                                 {
-                                    let disp_site = compute_dst_site_id(st, disp_z, SiteSel::Any);
+                                    let disp_site = compute_dst_site_id(rule, st, disp_z, SiteSel::Any);
                                     move_inst_direct_public(st, o_idx, disp_z, disp_kmask);
                                     st.instances[o_idx].site_id = disp_site;
                                 }
@@ -1785,7 +1796,7 @@ fn apply_yield_domain(
                         if st.instances[o_idx].zone_id == dst_z
                             && st.instances[o_idx].site_id == dst_su
                         {
-                            let disp_site = compute_dst_site_id(st, disp_z, SiteSel::Any);
+                            let disp_site = compute_dst_site_id(rule, st, disp_z, SiteSel::Any);
                             move_inst_direct_public(st, o_idx, disp_z, disp_kmask);
                             st.instances[o_idx].site_id = disp_site;
                         }
@@ -1813,7 +1824,7 @@ fn apply_yield_domain(
                     let hz = zone_seat_private(actor);
                     for idx in 0..(st.num_cards as usize) {
                         if st.instances[idx].zone_id == hz {
-                            st.instances[idx].public_feasible &= !elim_mask;
+                            st.inst_feasible[idx] &= !elim_mask;
                         }
                     }
                 }
@@ -1824,14 +1835,14 @@ fn apply_yield_domain(
                 for i in 0..(action.num_pairs as usize) {
                     let (tid, cnt) = action.pairs[i];
                     if i == 0 {
-                        lead_group = rule.spec.cards[tid as usize].group;
+                        lead_group = rule.cards_rom[tid as usize].group;
                     }
                     if (st.reveal_emit_mask & (1u128 << tid)) != 0 {
                         st.partition_known_mask[actor as usize] = pub_all;
                     }
                     if collect_staging_score {
                         st.staging_score_acc +=
-                            (rule.spec.cards[tid as usize].score as i32) * (cnt as i32);
+                            (rule.cards_rom[tid as usize].score as i32) * (cnt as i32);
                     }
                     move_cards_by_type_public(st, src, ZONE_PUBLIC, tid, cnt, pub_all);
                     if let Some(ev) = ev_cards.as_deref_mut() {
@@ -2032,19 +2043,19 @@ fn apply_yield_domain(
                     let dbox = rl.dest_box.unwrap();
                     let (custom_z, custom_o) = resolve_box_addr(rule, st, dbox, Some(tgt));
                     let custom_kmask = resolve_vis_mask(st, *vis, src_o, custom_o);
-                    let cdef = &rule.spec.cards[tid as usize];
+                    let crom = &rule.cards_rom[tid as usize];
                     let slot_site = match rl.dest_site {
                         SiteSource::Const(k) => k,
-                        SiteSource::CardAttrCol(col) => read_card_col(cdef, col).max(0) as u16,
+                        SiteSource::CardAttrCol(col) => read_card_rom_col(crom, col).max(0) as u16,
                         SiteSource::GlobalVar(r) => st.regs.get(r as usize).copied().unwrap_or(0).max(0) as u16,
-                        SiteSource::Top => compute_dst_site_id(st, custom_z, SiteSel::Top),
+                        SiteSource::Top => compute_dst_site_id(rule, st, custom_z, SiteSel::Top),
                         SiteSource::Bottom => 0,
-                        SiteSource::Any => compute_dst_site_id(st, custom_z, SiteSel::Any),
+                        SiteSource::Any => compute_dst_site_id(rule, st, custom_z, SiteSel::Any),
                     };
                     if rl.displace_existing_to_default {
                         for idx in 0..(st.num_cards as usize) {
                             if st.instances[idx].zone_id == custom_z && st.instances[idx].site_id == slot_site {
-                                let disp_site = compute_dst_site_id(st, def_z, SiteSel::Any);
+                                let disp_site = compute_dst_site_id(rule, st, def_z, SiteSel::Any);
                                 move_inst_direct_public(st, idx, def_z, def_kmask);
                                 st.instances[idx].site_id = disp_site;
                             }
@@ -2058,7 +2069,7 @@ fn apply_yield_domain(
                         }
                     }
                 } else {
-                    let dst_site = compute_dst_site_id(st, def_z, SiteSel::Any);
+                    let dst_site = compute_dst_site_id(rule, st, def_z, SiteSel::Any);
                     for idx in 0..(st.num_cards as usize) {
                         if st.instances[idx].zone_id == src_z && st.instances[idx].type_id == tid {
                             move_inst_direct_public(st, idx, def_z, def_kmask);

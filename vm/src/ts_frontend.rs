@@ -1,28 +1,50 @@
-//! Zero-Hidden-Code Pure-Rust Multi-File TypeScript (`.ts`) Compiler & Sandboxed ES Module Loader.
+//! Decoupled Rule Loader & Optional Pure-Rust TypeScript (`.ts`) Frontend.
 //!
-//! Architecture:
-//! - **Zero embedded game or SDK code**: This module knows NOTHING about cards, decks, or game flows.
-//!   All core primitives (`stdlib/core.ts`), standard library builders (`stdlib/*.ts`), and games (`games/*.ts`)
-//!   live transparently as external `.ts` source files on disk.
-//! - **`Oxc` (`oxc_parser` + `oxc_semantic` + `oxc_transformer` + `oxc_codegen`)**: Parses full TypeScript
-//!   syntax, verifies relative-only module specifiers, and strips TypeScript type annotations down to
-//!   standard ECMAScript Modules (`import` / `export`).
-//! - **`Boa` (`boa_engine::Module` + `SandboxedTsModuleLoader`)**: Links and evaluates multi-file ES Modules
-//!   inside a strict workspace directory jail (`workspace_root`), extracts `export default`, and deserializes
-//!   into `RuleSpec` (`#[serde(deny_unknown_fields)]`) for Pass 1..3 compilation.
+//! - **Always available (`--no-default-features` zero-JS lean runtime)**:
+//!   Loads self-contained `.ugbc` binary bytecode images (`bytecode::decode_ugbc_bytes`) and raw IR JSON
+//!   with ZERO `boa_engine` / `oxc_*` dependencies.
+//! - **Feature `ts-frontend` (enabled by default)**:
+//!   Sandboxed multi-file `.ts` compiler (`Oxc` type-stripping + `(mtime, size)` ESM cache + `Boa` with
+//!   hard `RuntimeLimits` against infinite loops/recursion).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fs;
-use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
 
-use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer};
-use boa_engine::vm::RuntimeLimits;
-use boa_engine::{js_string, Context, JsError, JsNativeError, JsResult, Module, Source as BoaSource};
+use crate::bytecode::{decode_ugbc_bytes, is_ugbc_bytes};
+use crate::compiler::CompiledRule;
+use crate::ir::RuleSpec;
+
+#[cfg(feature = "ts-frontend")]
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    future::Future,
+    rc::Rc,
+    sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
+};
+
+#[cfg(feature = "ts-frontend")]
+use boa_engine::{
+    js_string,
+    module::{ModuleLoader, ModuleRequest, Referrer},
+    vm::RuntimeLimits,
+    Context, JsError, JsNativeError, JsResult, Module, Source as BoaSource,
+};
+#[cfg(feature = "ts-frontend")]
+use oxc_allocator::Allocator;
+#[cfg(feature = "ts-frontend")]
+use oxc_ast::ast::Statement;
+#[cfg(feature = "ts-frontend")]
+use oxc_codegen::Codegen;
+#[cfg(feature = "ts-frontend")]
+use oxc_parser::Source as OxcSource;
+#[cfg(feature = "ts-frontend")]
+use oxc_semantic::SemanticBuilder;
+#[cfg(feature = "ts-frontend")]
+use oxc_span::SourceType;
+#[cfg(feature = "ts-frontend")]
+use oxc_transformer::{TransformOptions, Transformer};
 
 /// Hard sandbox limits for compile-time TypeScript evaluation (prevents runaway loops/recursion in AI-authored rules).
 pub const TS_MAX_LOOP_ITERATIONS: u64 = 500_000;
@@ -30,7 +52,55 @@ pub const TS_MAX_RECURSION_DEPTH: usize = 128;
 pub const TS_MAX_STACK_SIZE: usize = 4_096;
 pub const TS_MAX_BACKTRACE_FRAMES: usize = 32;
 
-/// Converts a 0-based UTF-8 byte offset in `src` into 1-based `(line, column, line_text)`.
+/// Normalizes lexical `.` and `..` components without requiring the target file to exist yet.
+fn normalize_lexical_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Locates the VM workspace root directory (containing `stdlib/` or `games/`) from an explicit hint or CWD.
+pub fn locate_workspace_root(hint: Option<&Path>) -> PathBuf {
+    if let Some(h) = hint {
+        let base = if h.is_file() {
+            h.parent().unwrap_or(h)
+        } else {
+            h
+        };
+        let abs = fs::canonicalize(base).unwrap_or_else(|_| normalize_lexical_path(base));
+        for anc in abs.ancestors() {
+            if anc.join("stdlib").is_dir() || anc.join("games").is_dir() {
+                return anc.to_path_buf();
+            }
+        }
+        return abs;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors() {
+            if anc.join("stdlib").is_dir() {
+                return anc.to_path_buf();
+            }
+            if anc.join("vm/stdlib").is_dir() {
+                return anc.join("vm");
+            }
+        }
+        if let Ok(canon) = fs::canonicalize(&cwd) {
+            return canon;
+        }
+        return cwd;
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+#[cfg(feature = "ts-frontend")]
 fn byte_offset_to_line_col(src: &str, byte_offset: u32) -> (usize, usize, &str) {
     let clamped = (byte_offset as usize).min(src.len());
     let mut line_start = 0usize;
@@ -53,7 +123,7 @@ fn byte_offset_to_line_col(src: &str, byte_offset: u32) -> (usize, usize, &str) 
     (line_no, col_no, line_text)
 }
 
-/// Formats an Oxc diagnostic detail with exact `file:line:col` and offending source line snippet.
+#[cfg(feature = "ts-frontend")]
 fn format_span_diagnostic(
     src: &str,
     display: &str,
@@ -83,7 +153,7 @@ fn format_span_diagnostic(
     out
 }
 
-/// Formats a Boa `JsError` extracting native/thrown `Error.message` alongside shadow-stack trace frames.
+#[cfg(feature = "ts-frontend")]
 fn format_boa_error(err: &JsError, ctx: &mut Context) -> String {
     let raw = err.to_string();
     if let Ok(native) = err.try_native(ctx) {
@@ -95,66 +165,8 @@ fn format_boa_error(err: &JsError, ctx: &mut Context) -> String {
     }
     raw
 }
-use oxc_allocator::Allocator;
-use oxc_ast::ast::Statement;
-use oxc_codegen::Codegen;
-use oxc_parser::Source as OxcSource;
-use oxc_semantic::SemanticBuilder;
-use oxc_span::SourceType;
-use oxc_transformer::{TransformOptions, Transformer};
 
-use crate::compiler::CompiledRule;
-use crate::ir::RuleSpec;
-
-/// Normalizes lexical `.` and `..` components without requiring the target file to exist yet.
-fn normalize_lexical_path(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Locates the VM workspace root directory (containing `stdlib/`) from an explicit hint, file path, or CWD.
-pub fn locate_workspace_root(hint: Option<&Path>) -> PathBuf {
-    if let Some(h) = hint {
-        let base = if h.is_file() {
-            h.parent().unwrap_or(h)
-        } else {
-            h
-        };
-        let abs = fs::canonicalize(base).unwrap_or_else(|_| normalize_lexical_path(base));
-        for anc in abs.ancestors() {
-            if anc.join("stdlib").is_dir() {
-                return anc.to_path_buf();
-            }
-        }
-        return abs;
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors() {
-            if anc.join("stdlib").is_dir() {
-                return anc.to_path_buf();
-            }
-            if anc.join("vm/stdlib").is_dir() {
-                return anc.join("vm");
-            }
-        }
-        if let Ok(canon) = fs::canonicalize(&cwd) {
-            return canon;
-        }
-        return cwd;
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-/// Verifies that a module specifier is strictly relative (`./` or `../`) and resolves it inside `workspace_root`.
+#[cfg(feature = "ts-frontend")]
 fn resolve_ts_import_jailed(
     workspace_root: &Path,
     referrer_file: &Path,
@@ -181,21 +193,18 @@ fn resolve_ts_import_jailed(
         raw_join.join("index.ts"),
     ];
 
-    let found = candidates
-        .iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            format!(
-                "Module not found: '{}' imported from '{}' (tried .ts and /index.ts)",
-                specifier,
-                referrer_file.display()
-            )
-        })?;
+    let found = candidates.iter().find(|p| p.is_file()).ok_or_else(|| {
+        format!(
+            "Module not found: '{}' imported from '{}' (tried .ts and /index.ts)",
+            specifier,
+            referrer_file.display()
+        )
+    })?;
 
     let canon_root =
         fs::canonicalize(workspace_root).unwrap_or_else(|_| normalize_lexical_path(workspace_root));
-    let canon_target =
-        fs::canonicalize(found).map_err(|e| format!("Failed resolving {}: {}", found.display(), e))?;
+    let canon_target = fs::canonicalize(found)
+        .map_err(|e| format!("Failed resolving {}: {}", found.display(), e))?;
 
     if !canon_target.starts_with(&canon_root) {
         return Err(format!(
@@ -208,7 +217,7 @@ fn resolve_ts_import_jailed(
     Ok(canon_target)
 }
 
-/// Transpiles a single `.ts` source file to clean ES Module JavaScript via Oxc (preserving ESM `import`/`export`).
+#[cfg(feature = "ts-frontend")]
 pub fn transpile_ts_module_to_esm_js(ts_source: &str, filename: &Path) -> Result<String, String> {
     let allocator = Allocator::default();
     let source_type = SourceType::ts();
@@ -238,7 +247,6 @@ pub fn transpile_ts_module_to_esm_js(ts_source: &str, filename: &Path) -> Result
         ));
     }
 
-    // Check every module specifier BEFORE Oxc strips type-only imports (`import type ... from "evil"`).
     for stmt in &parsed.program.body {
         let maybe_src = match stmt {
             Statement::ImportDeclaration(imp) => Some(imp.source.value.as_str().unwrap_or("")),
@@ -312,18 +320,22 @@ pub fn transpile_ts_module_to_esm_js(ts_source: &str, filename: &Path) -> Result
     Ok(Codegen::new().build(&parsed.program).code)
 }
 
+#[cfg(feature = "ts-frontend")]
 type EsmCacheEntry = (Option<SystemTime>, u64, Arc<String>);
 
+#[cfg(feature = "ts-frontend")]
 fn global_esm_cache() -> &'static Mutex<HashMap<PathBuf, EsmCacheEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, EsmCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(feature = "ts-frontend")]
 fn file_stamp(p: &Path) -> Option<(Option<SystemTime>, u64)> {
     let meta = fs::metadata(p).ok()?;
     Some((meta.modified().ok(), meta.len()))
 }
 
+#[cfg(feature = "ts-frontend")]
 fn transpile_disk_ts_cached(
     target_path: &Path,
 ) -> Result<(Option<SystemTime>, u64, Arc<String>), String> {
@@ -344,12 +356,13 @@ fn transpile_disk_ts_cached(
     Ok((mtime, size, esm_js))
 }
 
-/// Sandboxed multi-file TypeScript ES Module loader backed by `(mtime, size)`-cached `Oxc` ESM + workspace jail.
+#[cfg(feature = "ts-frontend")]
 struct SandboxedTsModuleLoader {
     workspace_root: PathBuf,
     cache: RefCell<HashMap<PathBuf, (Option<SystemTime>, u64, Module)>>,
 }
 
+#[cfg(feature = "ts-frontend")]
 impl SandboxedTsModuleLoader {
     fn new(workspace_root: PathBuf) -> Self {
         Self {
@@ -357,9 +370,9 @@ impl SandboxedTsModuleLoader {
             cache: RefCell::new(HashMap::new()),
         }
     }
-
 }
 
+#[cfg(feature = "ts-frontend")]
 impl ModuleLoader for SandboxedTsModuleLoader {
     fn load_imported_module(
         self: Rc<Self>,
@@ -402,8 +415,7 @@ impl ModuleLoader for SandboxedTsModuleLoader {
     }
 }
 
-/// Evaluates a TypeScript module string (resolved relative to `virtual_entry_path` inside `workspace_root`)
-/// into a strictly validated `RuleSpec`.
+/// Evaluates a raw JSON IR or TypeScript module string into a strictly validated `RuleSpec`.
 pub fn eval_ts_source_to_rule_spec(
     ts_source: &str,
     virtual_entry_path: &Path,
@@ -415,99 +427,125 @@ pub fn eval_ts_source_to_rule_spec(
             .map_err(|e| format!("Raw IR JSON validation error: {}", e));
     }
 
-    let esm_js = transpile_ts_module_to_esm_js(ts_source, virtual_entry_path)?;
-    let loader = Rc::new(SandboxedTsModuleLoader::new(workspace_root.to_path_buf()));
-
-    let mut ctx = Context::builder()
-        .module_loader(loader)
-        .build()
-        .map_err(|e| format!("Failed initializing Boa context: {}", e))?;
-
-    let mut limits = RuntimeLimits::default();
-    limits.set_loop_iteration_limit(TS_MAX_LOOP_ITERATIONS);
-    limits.set_recursion_limit(TS_MAX_RECURSION_DEPTH);
-    limits.set_stack_size_limit(TS_MAX_STACK_SIZE);
-    limits.set_backtrace_limit(TS_MAX_BACKTRACE_FRAMES);
-    ctx.set_runtime_limits(limits);
-
-    let boa_src = BoaSource::from_bytes(esm_js.as_bytes()).with_path(virtual_entry_path);
-    let entry_mod = Module::parse(boa_src, None, &mut ctx).map_err(|e| {
-        let detail = format_boa_error(&e, &mut ctx);
-        format!(
-            "ES Module Parse Error in {}: {}",
-            virtual_entry_path.display(),
-            detail
+    #[cfg(not(feature = "ts-frontend"))]
+    {
+        let _ = (virtual_entry_path, workspace_root);
+        Err(
+            "TypeScript compiler frontend (`ts-frontend` feature) is disabled in this lean runtime build; load a precompiled `.ugbc` binary bytecode file or raw IR JSON instead."
+                .into(),
         )
-    })?;
-
-    let eval_res = entry_mod.load_link_evaluate(&mut ctx).await_blocking(&mut ctx);
-    if let Err(e) = eval_res {
-        let detail = format_boa_error(&e, &mut ctx);
-        return Err(format!(
-            "TypeScript Module Evaluation Error in {}: {}",
-            virtual_entry_path.display(),
-            detail
-        ));
     }
 
-    let default_val = entry_mod
-        .get_value(js_string!("default"), &mut ctx)
-        .map_err(|e| {
+    #[cfg(feature = "ts-frontend")]
+    {
+        let esm_js = transpile_ts_module_to_esm_js(ts_source, virtual_entry_path)?;
+        let loader = Rc::new(SandboxedTsModuleLoader::new(workspace_root.to_path_buf()));
+
+        let mut ctx = Context::builder()
+            .module_loader(loader)
+            .build()
+            .map_err(|e| format!("Failed initializing Boa context: {}", e))?;
+
+        let mut limits = RuntimeLimits::default();
+        limits.set_loop_iteration_limit(TS_MAX_LOOP_ITERATIONS);
+        limits.set_recursion_limit(TS_MAX_RECURSION_DEPTH);
+        limits.set_stack_size_limit(TS_MAX_STACK_SIZE);
+        limits.set_backtrace_limit(TS_MAX_BACKTRACE_FRAMES);
+        ctx.set_runtime_limits(limits);
+
+        let boa_src = BoaSource::from_bytes(esm_js.as_bytes()).with_path(virtual_entry_path);
+        let entry_mod = Module::parse(boa_src, None, &mut ctx).map_err(|e| {
+            let detail = format_boa_error(&e, &mut ctx);
             format!(
-                "Missing `export default` in {}: {}",
+                "ES Module Parse Error in {}: {}",
                 virtual_entry_path.display(),
-                e
+                detail
             )
         })?;
 
-    if default_val.is_undefined() || default_val.is_null() {
-        return Err(format!(
-            "Module {} did not `export default` a valid VM program specification",
-            virtual_entry_path.display()
-        ));
+        let eval_res = entry_mod.load_link_evaluate(&mut ctx).await_blocking(&mut ctx);
+        if let Err(e) = eval_res {
+            let detail = format_boa_error(&e, &mut ctx);
+            return Err(format!(
+                "TypeScript Module Evaluation Error in {}: {}",
+                virtual_entry_path.display(),
+                detail
+            ));
+        }
+
+        let default_val = entry_mod
+            .get_value(js_string!("default"), &mut ctx)
+            .map_err(|e| {
+                format!(
+                    "Missing `export default` in {}: {}",
+                    virtual_entry_path.display(),
+                    e
+                )
+            })?;
+
+        if default_val.is_undefined() || default_val.is_null() {
+            return Err(format!(
+                "Module {} did not `export default` a valid VM program specification",
+                virtual_entry_path.display()
+            ));
+        }
+
+        let json_obj = ctx
+            .global_object()
+            .get(js_string!("JSON"), &mut ctx)
+            .map_err(|e| e.to_string())?;
+        let stringify_fn = json_obj
+            .as_object()
+            .and_then(|o| o.get(js_string!("stringify"), &mut ctx).ok())
+            .and_then(|v| v.as_callable())
+            .ok_or_else(|| "Missing JSON.stringify".to_string())?;
+
+        let json_val = stringify_fn
+            .call(&json_obj, std::slice::from_ref(&default_val), &mut ctx)
+            .map_err(|e| format!("Failed serializing exported specification: {}", e))?;
+        let json_str = json_val
+            .as_string()
+            .ok_or_else(|| "Exported default value is not JSON-serializable".to_string())?
+            .to_std_string_escaped();
+
+        drop(default_val);
+        drop(entry_mod);
+        drop(ctx);
+
+        serde_json::from_str::<RuleSpec>(&json_str).map_err(|e| {
+            format!(
+                "VM IR Schema Constraint Error in {}: {}",
+                virtual_entry_path.display(),
+                e
+            )
+        })
     }
-
-    let json_obj = ctx
-        .global_object()
-        .get(js_string!("JSON"), &mut ctx)
-        .map_err(|e| e.to_string())?;
-    let stringify_fn = json_obj
-        .as_object()
-        .and_then(|o| o.get(js_string!("stringify"), &mut ctx).ok())
-        .and_then(|v| v.as_callable())
-        .ok_or_else(|| "Missing JSON.stringify".to_string())?;
-
-    let json_val = stringify_fn
-        .call(&json_obj, std::slice::from_ref(&default_val), &mut ctx)
-        .map_err(|e| format!("Failed serializing exported specification: {}", e))?;
-    let json_str = json_val
-        .as_string()
-        .ok_or_else(|| "Exported default value is not JSON-serializable".to_string())?
-        .to_std_string_escaped();
-
-    // Explicitly trigger Boa GC sweep before Context drops on the active thread
-    drop(default_val);
-    drop(entry_mod);
-    drop(ctx);
-
-    serde_json::from_str::<RuleSpec>(&json_str).map_err(|e| {
-        format!(
-            "VM IR Schema Constraint Error in {}: {}",
-            virtual_entry_path.display(),
-            e
-        )
-    })
 }
 
-/// Compiles a `.ts` file from disk into a fully verified `CompiledRule` (`Pass 1..3`).
+/// Auto-loads a `.ugbc` binary bytecode file, raw `.json` IR file, or `.ts` rule file from disk.
 pub fn compile_ts_file(path: &Path) -> Result<CompiledRule, String> {
     let abs_path = fs::canonicalize(path)
         .map_err(|e| format!("Failed locating {}: {}", path.display(), e))?;
-    let ws_root = locate_workspace_root(Some(&abs_path));
-    let src = fs::read_to_string(&abs_path)
+    let raw = fs::read(&abs_path)
         .map_err(|e| format!("Failed reading {}: {}", abs_path.display(), e))?;
-    let spec = eval_ts_source_to_rule_spec(&src, &abs_path, &ws_root)?;
+    if is_ugbc_bytes(&raw) {
+        return decode_ugbc_bytes(&raw);
+    }
+    let src = std::str::from_utf8(&raw)
+        .map_err(|e| format!("Invalid UTF-8 in {}: {}", abs_path.display(), e))?;
+    let ws_root = locate_workspace_root(Some(&abs_path));
+    let spec = eval_ts_source_to_rule_spec(src, &abs_path, &ws_root)?;
     CompiledRule::compile(spec)
+}
+
+/// Auto-loads in-memory `.ugbc` bytes, raw JSON IR, or TypeScript source.
+pub fn compile_rule_bytes(raw: &[u8], virtual_name: &str) -> Result<CompiledRule, String> {
+    if is_ugbc_bytes(raw) {
+        return decode_ugbc_bytes(raw);
+    }
+    let src = std::str::from_utf8(raw)
+        .map_err(|e| format!("Invalid UTF-8 in {}: {}", virtual_name, e))?;
+    compile_rule_source(src, virtual_name)
 }
 
 /// Compiles an in-memory `.ts` (or raw IR JSON) string resolved as `games/<virtual_name>` inside `workspace_root`.
@@ -527,7 +565,7 @@ pub fn compile_rule_source(ts_or_json: &str, virtual_name: &str) -> Result<Compi
     CompiledRule::compile(spec)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ts-frontend"))]
 mod tests {
     use super::*;
 
