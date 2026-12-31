@@ -305,7 +305,7 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
                 }
                 if let (Some(greg), Some(ltid)) = (set_group_reg_from_last, last_tid) {
                     if (greg as usize) < MAX_REGS && st.regs[greg as usize] < 0 {
-                        let g = rule.spec.cards[ltid as usize].group;
+                        let g = rule.cards_rom[ltid as usize].group;
                         if g >= 0 {
                             st.regs[greg as usize] = g as i32;
                             refresh_dynamic_attrs(rule, st);
@@ -575,7 +575,7 @@ pub fn legal_actions_player_select(
         if cnt == 0 || (forbid & (1u128 << tid)) != 0 {
             continue;
         }
-        let c = &rule.spec.cards[tid];
+        let c = &rule.cards_rom[tid];
         if c.group >= 0 && c.group < 16 && (selector.groups_mask & (1u16 << c.group)) == 0 {
             continue;
         }
@@ -653,7 +653,7 @@ pub fn legal_actions_player_select(
                     let mut glen = 0usize;
                     let mut gsum = 0u16;
                     for &(t, c) in &matching[..filtered_len] {
-                        if rule.spec.cards[t as usize].group == g {
+                        if rule.cards_rom[t as usize].group == g {
                             gcands[glen] = (t, c);
                             glen += 1;
                             gsum += c as u16;
@@ -716,7 +716,7 @@ pub fn step_player_select(
 
     if let (Some(greg), Some(ltid)) = (set_group_reg_from_last, last_tid) {
         if (greg as usize) < MAX_REGS && st.regs[greg as usize] < 0 {
-            let g = rule.spec.cards[ltid as usize].group;
+            let g = rule.cards_rom[ltid as usize].group;
             if g >= 0 {
                 st.regs[greg as usize] = g as i32;
                 refresh_dynamic_attrs(rule, st);

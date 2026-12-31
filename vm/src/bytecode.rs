@@ -3,6 +3,8 @@
 //!
 //! Operates with **ZERO JavaScript / Oxc dependencies** (`--no-default-features` compatible).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::{
@@ -10,11 +12,17 @@ use crate::compiler::{
     BLOCK_TRAP_NON_YIELDING,
 };
 use crate::ir::{
-    BlockKind, BoxAddr, GuardCond, KeeperMicroOp, RandomMicroOp, RuleSpec, SeatRef, SiteFilter,
-    VarDest, VarOperand, MAX_BLOCKS, MAX_CARDS, MAX_MEM_SLOTS, MAX_REGS, MAX_SEATS, MAX_TYPES,
-    MAX_ZONES,
+    AluBinOp, AttachmentSpec, BlockKind, BlockSpec, BoxAddr, BoxDecl, BoxVisSpec, CardDef,
+    CardIdMask128, CmpOp, CountSource, DiscreteOptionSpec, GroupRemap, GuardCond, InitSeatVarSpec,
+    InitialActorPolicy, ItemSelector, ItemTargetRule, KeeperMicroOp, MarkerWildSpec,
+    PartitionMode, PartitionPatternSpec, PlayerScheduleMode, RandomMicroOp, RankRemap, ReduceMode,
+    RoleGroupList, RuleSpec, SeatRef, SeatTarget, SelectorExtremum, SetupSpec, SiteFilter, SiteSel,
+    SiteSource, SubsetPatternKind, SubsetPatternSpec, TargetBoxCond, TargetSeatScope, VarDest,
+    VarOperand, WildSelector, YieldDomain, YieldSchedule, MAX_BLOCKS, MAX_CARDS, MAX_MEM_SLOTS,
+    MAX_REGS, MAX_SEATS, MAX_TYPES, MAX_ZONES,
 };
 use crate::machine::{legal_actions, new_episode, step_fast};
+use crate::money::MoneyRuleSpec;
 use crate::simd_ops::FastRng;
 use crate::snapshot::{action_signature, compute_infoset_key};
 use crate::state::{
@@ -23,10 +31,14 @@ use crate::state::{
 };
 
 pub const UGBC_MAGIC: [u8; 4] = *b"UGBC";
-pub const UGBC_VERSION: u16 = 1;
+pub const UGBC_VERSION_V1: u16 = 1;
+pub const UGBC_VERSION: u16 = 2;
 pub const UGBC_FLAG_STRIPPED: u16 = 1 << 0;
 pub const UGBC_FLAG_VERIFIED: u16 = 1 << 1;
 pub const UGBC_HEADER_LEN: usize = 24;
+
+const UGBC_V2_TARGET_EMPTY: u8 = 254;
+const UGBC_V2_TARGET_HALT: u8 = BLOCK_HALT;
 
 pub const UGST_MAGIC: [u8; 4] = *b"UGST";
 pub const UGST_VERSION: u16 = 1;
@@ -59,14 +71,25 @@ pub struct DifferentialAuditReport {
 
 #[inline]
 pub fn hash_bytes64(bytes: &[u8]) -> u64 {
+    hash_bytes64_slices(&[bytes])
+}
+
+/// Streaming 64-bit FNV/SplitMix hash over consecutive slices where every non-final slice
+/// has length divisible by 8 (bit-exact with concatenating the slices into a single buffer,
+/// with zero temporary heap allocation).
+#[inline]
+fn hash_bytes64_slices(slices: &[&[u8]]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for chunk in bytes.chunks(8) {
-        let mut word = 0u64;
-        for (i, &b) in chunk.iter().enumerate() {
-            word |= (b as u64) << (i * 8);
+    for (si, &bytes) in slices.iter().enumerate() {
+        debug_assert!(si + 1 == slices.len() || bytes.len() % 8 == 0);
+        for chunk in bytes.chunks(8) {
+            let mut word = 0u64;
+            for (i, &b) in chunk.iter().enumerate() {
+                word |= (b as u64) << (i * 8);
+            }
+            h = (h ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= h >> 31;
         }
-        h = (h ^ word).wrapping_mul(0x0000_0100_0000_01b3);
-        h ^= h >> 31;
     }
     let mut z = h.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -156,41 +179,57 @@ pub fn strip_spec_debug_strings(spec: &RuleSpec) -> RuleSpec {
     out
 }
 
-/// Encodes a verified `CompiledRule` into a self-contained `.ugbc` binary bytecode container.
-pub fn encode_ugbc_bytes(rule: &CompiledRule, strip_debug: bool) -> Result<Vec<u8>, String> {
-    let _ver = verify_bytecode_static(rule)?;
-    let target_spec = if strip_debug {
-        strip_spec_debug_strings(&rule.spec)
-    } else {
-        rule.spec.clone()
-    };
-    let payload = serde_json::to_vec(&target_spec).map_err(|e| format!("UGBC encode: {}", e))?;
+fn wrap_ugbc_container(
+    rule: &CompiledRule,
+    version: u16,
+    strip_debug: bool,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
     if payload.len() > (u32::MAX as usize) {
         return Err("UGBC payload exceeds u32 ceiling".into());
     }
     let flags = UGBC_FLAG_VERIFIED | if strip_debug { UGBC_FLAG_STRIPPED } else { 0 };
     let mut header_pre = [0u8; 16];
     header_pre[0..4].copy_from_slice(&UGBC_MAGIC);
-    header_pre[4..6].copy_from_slice(&UGBC_VERSION.to_le_bytes());
+    header_pre[4..6].copy_from_slice(&version.to_le_bytes());
     header_pre[6..8].copy_from_slice(&flags.to_le_bytes());
     header_pre[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     header_pre[12..14].copy_from_slice(&(rule.bytecode.len() as u16).to_le_bytes());
     header_pre[14] = rule.num_types as u8;
     header_pre[15] = rule.spec.num_seats;
 
-    let mut hash_in = Vec::with_capacity(16 + payload.len());
-    hash_in.extend_from_slice(&header_pre);
-    hash_in.extend_from_slice(&payload);
-    let checksum = hash_bytes64(&hash_in);
+    let checksum = hash_bytes64_slices(&[&header_pre, payload]);
 
     let mut out = Vec::with_capacity(UGBC_HEADER_LEN + payload.len());
     out.extend_from_slice(&header_pre);
     out.extend_from_slice(&checksum.to_le_bytes());
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(payload);
     Ok(out)
 }
 
+/// Encodes a verified `CompiledRule` into a legacy `UGBC v1` (JSON payload) container.
+/// Retained for backward-compatibility testing and `v1` vs `v2` size/speed benchmarking.
+pub fn encode_ugbc_bytes_v1(rule: &CompiledRule, strip_debug: bool) -> Result<Vec<u8>, String> {
+    let _ver = verify_bytecode_static(rule)?;
+    let target_spec = if strip_debug {
+        strip_spec_debug_strings(&rule.spec)
+    } else {
+        rule.spec.clone()
+    };
+    let payload = serde_json::to_vec(&target_spec).map_err(|e| format!("UGBC v1 encode: {}", e))?;
+    wrap_ugbc_container(rule, UGBC_VERSION_V1, strip_debug, &payload)
+}
+
+/// Encodes a verified `CompiledRule` into a self-contained `UGBC v2` pure-binary bytecode container
+/// (zero JSON text overhead; `decode_ugbc_bytes` seamlessly decodes both `v1` and `v2`).
+pub fn encode_ugbc_bytes(rule: &CompiledRule, strip_debug: bool) -> Result<Vec<u8>, String> {
+    let _ver = verify_bytecode_static(rule)?;
+    let payload = encode_rule_spec_v2(&rule.spec, strip_debug)?;
+    wrap_ugbc_container(rule, UGBC_VERSION, strip_debug, &payload)
+}
+
 /// Decodes and statically verifies a `.ugbc` binary bytecode container without any JS/TS engine.
+/// Automatically dispatches `version == 1` (legacy JSON payload) and `version == 2` (compact pure binary).
 pub fn decode_ugbc_bytes(bytes: &[u8]) -> Result<CompiledRule, String> {
     if bytes.len() < UGBC_HEADER_LEN {
         return Err(format!(
@@ -203,12 +242,13 @@ pub fn decode_ugbc_bytes(bytes: &[u8]) -> Result<CompiledRule, String> {
         return Err("UGBC Error: invalid magic header (expected 'UGBC')".into());
     }
     let ver = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if ver != UGBC_VERSION {
+    if ver != UGBC_VERSION_V1 && ver != UGBC_VERSION {
         return Err(format!(
-            "UGBC Error: unsupported bytecode version {} (expected {})",
-            ver, UGBC_VERSION
+            "UGBC Error: unsupported bytecode version {} (expected {} or {})",
+            ver, UGBC_VERSION_V1, UGBC_VERSION
         ));
     }
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
     let payload_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     if bytes.len() != UGBC_HEADER_LEN + payload_len {
         return Err(format!(
@@ -221,10 +261,7 @@ pub fn decode_ugbc_bytes(bytes: &[u8]) -> Result<CompiledRule, String> {
         bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
     ]);
     let payload = &bytes[UGBC_HEADER_LEN..];
-    let mut hash_in = Vec::with_capacity(16 + payload_len);
-    hash_in.extend_from_slice(&bytes[0..16]);
-    hash_in.extend_from_slice(payload);
-    let actual_sum = hash_bytes64(&hash_in);
+    let actual_sum = hash_bytes64_slices(&[&bytes[0..16], payload]);
     if actual_sum != expected_sum {
         return Err(format!(
             "UGBC Error: integrity checksum mismatch (expected 0x{:016x}, got 0x{:016x})",
@@ -236,8 +273,13 @@ pub fn decode_ugbc_bytes(bytes: &[u8]) -> Result<CompiledRule, String> {
     let hdr_types = bytes[14] as usize;
     let hdr_seats = bytes[15];
 
-    let spec: RuleSpec =
-        serde_json::from_slice(payload).map_err(|e| format!("UGBC decode error: {}", e))?;
+    let spec: RuleSpec = match ver {
+        UGBC_VERSION_V1 => {
+            serde_json::from_slice(payload).map_err(|e| format!("UGBC v1 decode error: {}", e))?
+        }
+        UGBC_VERSION => decode_rule_spec_v2(payload, (flags & UGBC_FLAG_STRIPPED) != 0)?,
+        _ => unreachable!(),
+    };
     let compiled = CompiledRule::compile(spec)?;
     if compiled.bytecode.len() != hdr_blocks
         || compiled.num_types != hdr_types
@@ -1255,6 +1297,52 @@ impl BinWriter {
     fn u128(&mut self, v: u128) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
+    #[inline]
+    fn varu32(&mut self, mut v: u32) {
+        while v >= 0x80 {
+            self.buf.push(((v as u8) & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        self.buf.push(v as u8);
+    }
+    #[inline]
+    fn vars32(&mut self, v: i32) {
+        let zz = ((v << 1) ^ (v >> 31)) as u32;
+        self.varu32(zz);
+    }
+    #[inline]
+    fn vars16(&mut self, v: i16) {
+        let zz = ((v << 1) ^ (v >> 15)) as u16;
+        self.varu32(zz as u32);
+    }
+    #[inline]
+    fn varu64(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.buf.push(((v as u8) & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        self.buf.push(v as u8);
+    }
+    #[inline]
+    fn vars64(&mut self, v: i64) {
+        let zz = ((v << 1) ^ (v >> 63)) as u64;
+        self.varu64(zz);
+    }
+    #[inline]
+    fn str(&mut self, s: &str) {
+        self.varu32(s.len() as u32);
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+    #[inline]
+    fn opt_u8(&mut self, v: Option<u8>) {
+        match v {
+            None => self.u8(0),
+            Some(x) => {
+                self.u8(1);
+                self.u8(x);
+            }
+        }
+    }
 }
 
 struct BinReader<'a> {
@@ -1266,9 +1354,13 @@ impl<'a> BinReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
-            return Err("UGST binary snapshot unexpectedly truncated".into());
+        if self.pos.saturating_add(n) > self.data.len() {
+            return Err("Binary stream unexpectedly truncated".into());
         }
         let s = &self.data[self.pos..self.pos + n];
         self.pos += n;
@@ -1317,6 +1409,2812 @@ impl<'a> BinReader<'a> {
         arr.copy_from_slice(b);
         Ok(u128::from_le_bytes(arr))
     }
+    fn varu32(&mut self) -> Result<u32, String> {
+        let mut out = 0u32;
+        let mut shift = 0u32;
+        for _ in 0..5 {
+            let b = self.u8()?;
+            if shift == 28 && (b & 0xF0) != 0 {
+                return Err("UGBC v2 Error: varu32 overflow".into());
+            }
+            out |= ((b & 0x7F) as u32) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+        }
+        Err("UGBC v2 Error: unterminated varu32".into())
+    }
+    fn vars32(&mut self) -> Result<i32, String> {
+        let z = self.varu32()?;
+        Ok(((z >> 1) as i32) ^ -((z & 1) as i32))
+    }
+    fn vars16(&mut self) -> Result<i16, String> {
+        let z = self.varu32()?;
+        if z > (u16::MAX as u32) {
+            return Err("UGBC v2 Error: vars16 out of range".into());
+        }
+        let zu = z as u16;
+        Ok(((zu >> 1) as i16) ^ -((zu & 1) as i16))
+    }
+    fn varu64(&mut self) -> Result<u64, String> {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = self.u8()?;
+            if shift == 63 && (b & 0xFE) != 0 {
+                return Err("UGBC v2 Error: varu64 overflow".into());
+            }
+            out |= ((b & 0x7F) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+        }
+        Err("UGBC v2 Error: unterminated varu64".into())
+    }
+    fn vars64(&mut self) -> Result<i64, String> {
+        let z = self.varu64()?;
+        Ok(((z >> 1) as i64) ^ -((z & 1) as i64))
+    }
+    fn str(&mut self) -> Result<String, String> {
+        let len = self.varu32()? as usize;
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes)
+            .map(|s| s.to_string())
+            .map_err(|_| "UGBC v2 Error: invalid UTF-8 string".into())
+    }
+    fn opt_u8(&mut self) -> Result<Option<u8>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u8()?)),
+            x => Err(format!("UGBC v2 Error: invalid Option<u8> tag {}", x)),
+        }
+    }
+    fn vec_len(&mut self, min_elem_bytes: usize, hard_cap: usize) -> Result<usize, String> {
+        let n = self.varu32()? as usize;
+        if n > hard_cap || n.saturating_mul(min_elem_bytes) > self.remaining() {
+            return Err(format!(
+                "UGBC v2 Error: vector length {} exceeds bounds/remaining bytes",
+                n
+            ));
+        }
+        Ok(n)
+    }
+}
+
+// ============================================================================
+// Compact Pure-Binary `UGBC v2` RuleSpec Codec (Zero JSON Parsing Overhead)
+// ============================================================================
+
+fn write_box_vis(w: &mut BinWriter, v: BoxVisSpec) {
+    match v {
+        BoxVisSpec::HiddenNone => w.u8(0),
+        BoxVisSpec::OwnerOnly => w.u8(1),
+        BoxVisSpec::SharedPair => w.u8(2),
+        BoxVisSpec::PublicAll => w.u8(3),
+        BoxVisSpec::SeatMask(m) => {
+            w.u8(4);
+            w.u16(m);
+        }
+    }
+}
+
+fn read_box_vis(r: &mut BinReader<'_>) -> Result<BoxVisSpec, String> {
+    match r.u8()? {
+        0 => Ok(BoxVisSpec::HiddenNone),
+        1 => Ok(BoxVisSpec::OwnerOnly),
+        2 => Ok(BoxVisSpec::SharedPair),
+        3 => Ok(BoxVisSpec::PublicAll),
+        4 => Ok(BoxVisSpec::SeatMask(r.u16()?)),
+        x => Err(format!("UGBC v2 Error: invalid BoxVisSpec tag {}", x)),
+    }
+}
+
+fn write_seat_ref(w: &mut BinWriter, sr: SeatRef) {
+    match sr {
+        SeatRef::Fixed(s) => {
+            w.u8(0);
+            w.u8(s);
+        }
+        SeatRef::CurrentActor => w.u8(1),
+        SeatRef::PivotSeat => w.u8(2),
+        SeatRef::PriorOrderIndex(i) => {
+            w.u8(3);
+            w.i8(i);
+        }
+        SeatRef::FromGlobalVar(r) => {
+            w.u8(4);
+            w.u8(r);
+        }
+        SeatRef::IterSeat => w.u8(5),
+    }
+}
+
+fn read_seat_ref(r: &mut BinReader<'_>) -> Result<SeatRef, String> {
+    match r.u8()? {
+        0 => Ok(SeatRef::Fixed(r.u8()?)),
+        1 => Ok(SeatRef::CurrentActor),
+        2 => Ok(SeatRef::PivotSeat),
+        3 => Ok(SeatRef::PriorOrderIndex(r.i8()?)),
+        4 => Ok(SeatRef::FromGlobalVar(r.u8()?)),
+        5 => Ok(SeatRef::IterSeat),
+        x => Err(format!("UGBC v2 Error: invalid SeatRef tag {}", x)),
+    }
+}
+
+fn write_opt_seat_ref(w: &mut BinWriter, v: Option<SeatRef>) {
+    match v {
+        None => w.u8(0),
+        Some(sr) => {
+            w.u8(1);
+            write_seat_ref(w, sr);
+        }
+    }
+}
+
+fn read_opt_seat_ref(r: &mut BinReader<'_>) -> Result<Option<SeatRef>, String> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(read_seat_ref(r)?)),
+        x => Err(format!("UGBC v2 Error: invalid Option<SeatRef> tag {}", x)),
+    }
+}
+
+fn write_box_addr(w: &mut BinWriter, b: BoxAddr) {
+    match b {
+        BoxAddr::Global(slot) => {
+            w.u8(0);
+            w.u8(slot);
+        }
+        BoxAddr::SeatSlot { slot, seat } => {
+            w.u8(1);
+            w.u8(slot);
+            write_seat_ref(w, seat);
+        }
+    }
+}
+
+fn read_box_addr(r: &mut BinReader<'_>) -> Result<BoxAddr, String> {
+    match r.u8()? {
+        0 => Ok(BoxAddr::Global(r.u8()?)),
+        1 => Ok(BoxAddr::SeatSlot {
+            slot: r.u8()?,
+            seat: read_seat_ref(r)?,
+        }),
+        x => Err(format!("UGBC v2 Error: invalid BoxAddr tag {}", x)),
+    }
+}
+
+fn write_opt_box_addr(w: &mut BinWriter, v: Option<BoxAddr>) {
+    match v {
+        None => w.u8(0),
+        Some(b) => {
+            w.u8(1);
+            write_box_addr(w, b);
+        }
+    }
+}
+
+fn read_opt_box_addr(r: &mut BinReader<'_>) -> Result<Option<BoxAddr>, String> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(read_box_addr(r)?)),
+        x => Err(format!("UGBC v2 Error: invalid Option<BoxAddr> tag {}", x)),
+    }
+}
+
+fn write_seat_target(w: &mut BinWriter, t: SeatTarget) {
+    match t {
+        SeatTarget::AllSeats => w.u8(0),
+        SeatTarget::OneSeat(sr) => {
+            w.u8(1);
+            write_seat_ref(w, sr);
+        }
+        SeatTarget::OtherThan(sr) => {
+            w.u8(2);
+            write_seat_ref(w, sr);
+        }
+    }
+}
+
+fn read_seat_target(r: &mut BinReader<'_>) -> Result<SeatTarget, String> {
+    match r.u8()? {
+        0 => Ok(SeatTarget::AllSeats),
+        1 => Ok(SeatTarget::OneSeat(read_seat_ref(r)?)),
+        2 => Ok(SeatTarget::OtherThan(read_seat_ref(r)?)),
+        x => Err(format!("UGBC v2 Error: invalid SeatTarget tag {}", x)),
+    }
+}
+
+fn write_count_source(w: &mut BinWriter, c: CountSource) {
+    match c {
+        CountSource::Fixed(v) => {
+            w.u8(0);
+            w.u8(v);
+        }
+        CountSource::GlobalVar(r) => {
+            w.u8(1);
+            w.u8(r);
+        }
+        CountSource::SeatVar(r) => {
+            w.u8(2);
+            w.u8(r);
+        }
+    }
+}
+
+fn read_count_source(r: &mut BinReader<'_>) -> Result<CountSource, String> {
+    match r.u8()? {
+        0 => Ok(CountSource::Fixed(r.u8()?)),
+        1 => Ok(CountSource::GlobalVar(r.u8()?)),
+        2 => Ok(CountSource::SeatVar(r.u8()?)),
+        x => Err(format!("UGBC v2 Error: invalid CountSource tag {}", x)),
+    }
+}
+
+fn write_cmp_op(w: &mut BinWriter, op: CmpOp) {
+    w.u8(match op {
+        CmpOp::Eq => 0,
+        CmpOp::Ne => 1,
+        CmpOp::Lt => 2,
+        CmpOp::Le => 3,
+        CmpOp::Gt => 4,
+        CmpOp::Ge => 5,
+    });
+}
+
+fn read_cmp_op(r: &mut BinReader<'_>) -> Result<CmpOp, String> {
+    match r.u8()? {
+        0 => Ok(CmpOp::Eq),
+        1 => Ok(CmpOp::Ne),
+        2 => Ok(CmpOp::Lt),
+        3 => Ok(CmpOp::Le),
+        4 => Ok(CmpOp::Gt),
+        5 => Ok(CmpOp::Ge),
+        x => Err(format!("UGBC v2 Error: invalid CmpOp tag {}", x)),
+    }
+}
+
+fn write_var_dest(w: &mut BinWriter, d: VarDest) {
+    match d {
+        VarDest::GlobalVar(r) => {
+            w.u8(0);
+            w.u8(r);
+        }
+        VarDest::SeatVar { target, reg } => {
+            w.u8(1);
+            write_seat_target(w, target);
+            w.u8(reg);
+        }
+    }
+}
+
+fn read_var_dest(r: &mut BinReader<'_>) -> Result<VarDest, String> {
+    match r.u8()? {
+        0 => Ok(VarDest::GlobalVar(r.u8()?)),
+        1 => Ok(VarDest::SeatVar {
+            target: read_seat_target(r)?,
+            reg: r.u8()?,
+        }),
+        x => Err(format!("UGBC v2 Error: invalid VarDest tag {}", x)),
+    }
+}
+
+fn write_opt_var_dest(w: &mut BinWriter, v: Option<VarDest>) {
+    match v {
+        None => w.u8(0),
+        Some(d) => {
+            w.u8(1);
+            write_var_dest(w, d);
+        }
+    }
+}
+
+fn read_opt_var_dest(r: &mut BinReader<'_>) -> Result<Option<VarDest>, String> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(read_var_dest(r)?)),
+        x => Err(format!("UGBC v2 Error: invalid Option<VarDest> tag {}", x)),
+    }
+}
+
+fn write_var_operand(w: &mut BinWriter, vo: VarOperand) {
+    match vo {
+        VarOperand::Const(v) => {
+            w.u8(0);
+            w.vars32(v);
+        }
+        VarOperand::GlobalVar(r) => {
+            w.u8(1);
+            w.u8(r);
+        }
+        VarOperand::SeatVar { seat, reg } => {
+            w.u8(2);
+            write_seat_ref(w, seat);
+            w.u8(reg);
+        }
+        VarOperand::MoneyBalance(sr) => {
+            w.u8(3);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::MoneyPot => w.u8(4),
+        VarOperand::BoxCount(b) => {
+            w.u8(5);
+            write_box_addr(w, b);
+        }
+        VarOperand::NumSeats => w.u8(6),
+        VarOperand::SeatIndex(sr) => {
+            w.u8(7);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::FrameDepth => w.u8(8),
+        VarOperand::RedealCount => w.u8(9),
+        VarOperand::FinishCount => w.u8(10),
+        VarOperand::UnfinishedCount => w.u8(11),
+        VarOperand::LastActionOpCode => w.u8(12),
+        VarOperand::LastActionActor => w.u8(13),
+        VarOperand::LastActionTier => w.u8(14),
+        VarOperand::LastActionParam => w.u8(15),
+        VarOperand::PartitionGroupOf(sr) => {
+            w.u8(16);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::PartitionGroupFinished(sr) => {
+            w.u8(17);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::EmitCount(sr) => {
+            w.u8(18);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::NonPivotEmitSum => w.u8(19),
+        VarOperand::TrickPlaysTaken => w.u8(20),
+        VarOperand::InterruptPendingCount => w.u8(21),
+        VarOperand::IsTerminalState => w.u8(22),
+        VarOperand::CardAttr { type_reg, col } => {
+            w.u8(23);
+            w.u8(type_reg);
+            w.u8(col);
+        }
+        VarOperand::IsSeatActive(sr) => {
+            w.u8(24);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::IsSeatFinished(sr) => {
+            w.u8(25);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::IsPartitionReady(sr) => {
+            w.u8(26);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::NextActiveSeat(sr) => {
+            w.u8(27);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::ActiveSeatCount => w.u8(28),
+        VarOperand::ActiveGroupCount(g) => {
+            w.u8(29);
+            w.u8(g);
+        }
+        VarOperand::SeatMult(sr) => {
+            w.u8(30);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::CapturedScore(sr) => {
+            w.u8(31);
+            write_seat_ref(w, sr);
+        }
+        VarOperand::StagingScoreAcc => w.u8(32),
+        VarOperand::BoxScoreSum(b) => {
+            w.u8(33);
+            write_box_addr(w, b);
+        }
+        VarOperand::SeatAtFinishOrder(idx) => {
+            w.u8(34);
+            w.u8(idx);
+        }
+        VarOperand::InterruptSourceSeat => w.u8(35),
+        VarOperand::TrickWinnerSeat => w.u8(36),
+        VarOperand::TrickTupleSize => w.u8(37),
+        VarOperand::TrickChainLen => w.u8(38),
+        VarOperand::BoxHasAttrCol { box_addr, col, val } => {
+            w.u8(39);
+            write_box_addr(w, box_addr);
+            w.u8(col);
+            w.vars16(val);
+        }
+    }
+}
+
+fn read_var_operand(r: &mut BinReader<'_>) -> Result<VarOperand, String> {
+    match r.u8()? {
+        0 => Ok(VarOperand::Const(r.vars32()?)),
+        1 => Ok(VarOperand::GlobalVar(r.u8()?)),
+        2 => Ok(VarOperand::SeatVar {
+            seat: read_seat_ref(r)?,
+            reg: r.u8()?,
+        }),
+        3 => Ok(VarOperand::MoneyBalance(read_seat_ref(r)?)),
+        4 => Ok(VarOperand::MoneyPot),
+        5 => Ok(VarOperand::BoxCount(read_box_addr(r)?)),
+        6 => Ok(VarOperand::NumSeats),
+        7 => Ok(VarOperand::SeatIndex(read_seat_ref(r)?)),
+        8 => Ok(VarOperand::FrameDepth),
+        9 => Ok(VarOperand::RedealCount),
+        10 => Ok(VarOperand::FinishCount),
+        11 => Ok(VarOperand::UnfinishedCount),
+        12 => Ok(VarOperand::LastActionOpCode),
+        13 => Ok(VarOperand::LastActionActor),
+        14 => Ok(VarOperand::LastActionTier),
+        15 => Ok(VarOperand::LastActionParam),
+        16 => Ok(VarOperand::PartitionGroupOf(read_seat_ref(r)?)),
+        17 => Ok(VarOperand::PartitionGroupFinished(read_seat_ref(r)?)),
+        18 => Ok(VarOperand::EmitCount(read_seat_ref(r)?)),
+        19 => Ok(VarOperand::NonPivotEmitSum),
+        20 => Ok(VarOperand::TrickPlaysTaken),
+        21 => Ok(VarOperand::InterruptPendingCount),
+        22 => Ok(VarOperand::IsTerminalState),
+        23 => Ok(VarOperand::CardAttr {
+            type_reg: r.u8()?,
+            col: r.u8()?,
+        }),
+        24 => Ok(VarOperand::IsSeatActive(read_seat_ref(r)?)),
+        25 => Ok(VarOperand::IsSeatFinished(read_seat_ref(r)?)),
+        26 => Ok(VarOperand::IsPartitionReady(read_seat_ref(r)?)),
+        27 => Ok(VarOperand::NextActiveSeat(read_seat_ref(r)?)),
+        28 => Ok(VarOperand::ActiveSeatCount),
+        29 => Ok(VarOperand::ActiveGroupCount(r.u8()?)),
+        30 => Ok(VarOperand::SeatMult(read_seat_ref(r)?)),
+        31 => Ok(VarOperand::CapturedScore(read_seat_ref(r)?)),
+        32 => Ok(VarOperand::StagingScoreAcc),
+        33 => Ok(VarOperand::BoxScoreSum(read_box_addr(r)?)),
+        34 => Ok(VarOperand::SeatAtFinishOrder(r.u8()?)),
+        35 => Ok(VarOperand::InterruptSourceSeat),
+        36 => Ok(VarOperand::TrickWinnerSeat),
+        37 => Ok(VarOperand::TrickTupleSize),
+        38 => Ok(VarOperand::TrickChainLen),
+        39 => Ok(VarOperand::BoxHasAttrCol {
+            box_addr: read_box_addr(r)?,
+            col: r.u8()?,
+            val: r.vars16()?,
+        }),
+        x => Err(format!("UGBC v2 Error: invalid VarOperand tag {}", x)),
+    }
+}
+
+fn write_opt_var_operand(w: &mut BinWriter, v: Option<VarOperand>) {
+    match v {
+        None => w.u8(0),
+        Some(vo) => {
+            w.u8(1);
+            write_var_operand(w, vo);
+        }
+    }
+}
+
+fn read_opt_var_operand(r: &mut BinReader<'_>) -> Result<Option<VarOperand>, String> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(read_var_operand(r)?)),
+        x => Err(format!("UGBC v2 Error: invalid Option<VarOperand> tag {}", x)),
+    }
+}
+
+fn write_site_sel(w: &mut BinWriter, s: SiteSel) {
+    match s {
+        SiteSel::Any => w.u8(0),
+        SiteSel::Top => w.u8(1),
+        SiteSel::Bottom => w.u8(2),
+        SiteSel::Exact(v) => {
+            w.u8(3);
+            w.varu32(v as u32);
+        }
+        SiteSel::FromVar(r) => {
+            w.u8(4);
+            w.u8(r);
+        }
+    }
+}
+
+fn read_site_sel(r: &mut BinReader<'_>) -> Result<SiteSel, String> {
+    match r.u8()? {
+        0 => Ok(SiteSel::Any),
+        1 => Ok(SiteSel::Top),
+        2 => Ok(SiteSel::Bottom),
+        3 => {
+            let v = r.varu32()?;
+            if v > (u16::MAX as u32) {
+                return Err("UGBC v2 Error: SiteSel::Exact overflow".into());
+            }
+            Ok(SiteSel::Exact(v as u16))
+        }
+        4 => Ok(SiteSel::FromVar(r.u8()?)),
+        x => Err(format!("UGBC v2 Error: invalid SiteSel tag {}", x)),
+    }
+}
+
+fn write_site_source(w: &mut BinWriter, s: SiteSource) {
+    match s {
+        SiteSource::Any => w.u8(0),
+        SiteSource::Top => w.u8(1),
+        SiteSource::Bottom => w.u8(2),
+        SiteSource::Const(v) => {
+            w.u8(3);
+            w.varu32(v as u32);
+        }
+        SiteSource::CardAttrCol(c) => {
+            w.u8(4);
+            w.u8(c);
+        }
+        SiteSource::GlobalVar(r) => {
+            w.u8(5);
+            w.u8(r);
+        }
+    }
+}
+
+fn read_site_source(r: &mut BinReader<'_>) -> Result<SiteSource, String> {
+    match r.u8()? {
+        0 => Ok(SiteSource::Any),
+        1 => Ok(SiteSource::Top),
+        2 => Ok(SiteSource::Bottom),
+        3 => {
+            let v = r.varu32()?;
+            if v > (u16::MAX as u32) {
+                return Err("UGBC v2 Error: SiteSource::Const overflow".into());
+            }
+            Ok(SiteSource::Const(v as u16))
+        }
+        4 => Ok(SiteSource::CardAttrCol(r.u8()?)),
+        5 => Ok(SiteSource::GlobalVar(r.u8()?)),
+        x => Err(format!("UGBC v2 Error: invalid SiteSource tag {}", x)),
+    }
+}
+
+fn write_guard_cond(w: &mut BinWriter, c: GuardCond) {
+    match c {
+        GuardCond::PriorOrderMinLen(n) => {
+            w.u8(0);
+            w.u8(n);
+        }
+        GuardCond::SamePartitionGroup { a, b } => {
+            w.u8(1);
+            write_seat_ref(w, a);
+            write_seat_ref(w, b);
+        }
+        GuardCond::PartitionCardCountAtLeast {
+            seat,
+            card_id,
+            min_count,
+        } => {
+            w.u8(2);
+            write_seat_ref(w, seat);
+            w.u8(card_id);
+            w.u8(min_count);
+        }
+        GuardCond::SeatCardCountAtLeast {
+            seat,
+            card_id,
+            min_count,
+        } => {
+            w.u8(3);
+            write_seat_ref(w, seat);
+            w.u8(card_id);
+            w.u8(min_count);
+        }
+        GuardCond::RegAtLeast { reg, min_val } => {
+            w.u8(4);
+            w.u8(reg);
+            w.vars32(min_val);
+        }
+        GuardCond::SeatVarAtLeast { seat, reg, min_val } => {
+            w.u8(5);
+            write_seat_ref(w, seat);
+            w.u8(reg);
+            w.vars32(min_val);
+        }
+        GuardCond::CmpVars { op, lhs, rhs } => {
+            w.u8(6);
+            write_cmp_op(w, op);
+            write_var_operand(w, lhs);
+            write_var_operand(w, rhs);
+        }
+        GuardCond::BoxSiteOccupied { box_addr, site } => {
+            w.u8(7);
+            write_box_addr(w, box_addr);
+            write_var_operand(w, site);
+        }
+    }
+}
+
+fn read_guard_cond(r: &mut BinReader<'_>) -> Result<GuardCond, String> {
+    match r.u8()? {
+        0 => Ok(GuardCond::PriorOrderMinLen(r.u8()?)),
+        1 => Ok(GuardCond::SamePartitionGroup {
+            a: read_seat_ref(r)?,
+            b: read_seat_ref(r)?,
+        }),
+        2 => Ok(GuardCond::PartitionCardCountAtLeast {
+            seat: read_seat_ref(r)?,
+            card_id: r.u8()?,
+            min_count: r.u8()?,
+        }),
+        3 => Ok(GuardCond::SeatCardCountAtLeast {
+            seat: read_seat_ref(r)?,
+            card_id: r.u8()?,
+            min_count: r.u8()?,
+        }),
+        4 => Ok(GuardCond::RegAtLeast {
+            reg: r.u8()?,
+            min_val: r.vars32()?,
+        }),
+        5 => Ok(GuardCond::SeatVarAtLeast {
+            seat: read_seat_ref(r)?,
+            reg: r.u8()?,
+            min_val: r.vars32()?,
+        }),
+        6 => Ok(GuardCond::CmpVars {
+            op: read_cmp_op(r)?,
+            lhs: read_var_operand(r)?,
+            rhs: read_var_operand(r)?,
+        }),
+        7 => Ok(GuardCond::BoxSiteOccupied {
+            box_addr: read_box_addr(r)?,
+            site: read_var_operand(r)?,
+        }),
+        x => Err(format!("UGBC v2 Error: invalid GuardCond tag {}", x)),
+    }
+}
+
+fn write_keeper_op(w: &mut BinWriter, op: KeeperMicroOp) {
+    match op {
+        KeeperMicroOp::SetGlobalVar { reg, val, add, vis } => {
+            w.u8(0);
+            w.u8(reg);
+            w.vars32(val);
+            w.bool(add);
+            write_box_vis(w, vis);
+        }
+        KeeperMicroOp::SetSeatVar {
+            target,
+            reg,
+            val,
+            add,
+            vis,
+        } => {
+            w.u8(1);
+            write_seat_target(w, target);
+            w.u8(reg);
+            w.vars32(val);
+            w.bool(add);
+            write_box_vis(w, vis);
+        }
+        KeeperMicroOp::SetVisVar {
+            is_seat,
+            target,
+            reg,
+            vis,
+        } => {
+            w.u8(2);
+            w.bool(is_seat);
+            write_seat_target(w, target);
+            w.u8(reg);
+            write_box_vis(w, vis);
+        }
+        KeeperMicroOp::MoveBox {
+            from_box,
+            to_box,
+            from_site,
+            to_site,
+            displace_to_box,
+            ring_offset,
+            max_items,
+            vis,
+            set_group_reg_from_last,
+            set_pivot_to,
+        } => {
+            w.u8(3);
+            write_box_addr(w, from_box);
+            write_box_addr(w, to_box);
+            let mut flags = 0u8;
+            if from_site != SiteSel::Any {
+                flags |= 1 << 0;
+            }
+            if to_site != SiteSel::Any {
+                flags |= 1 << 1;
+            }
+            if displace_to_box.is_some() {
+                flags |= 1 << 2;
+            }
+            if ring_offset.is_some() {
+                flags |= 1 << 3;
+            }
+            if max_items.is_some() {
+                flags |= 1 << 4;
+            }
+            if vis != BoxVisSpec::PublicAll {
+                flags |= 1 << 5;
+            }
+            if set_group_reg_from_last.is_some() {
+                flags |= 1 << 6;
+            }
+            if set_pivot_to.is_some() {
+                flags |= 1 << 7;
+            }
+            w.u8(flags);
+            if from_site != SiteSel::Any {
+                write_site_sel(w, from_site);
+            }
+            if to_site != SiteSel::Any {
+                write_site_sel(w, to_site);
+            }
+            if let Some(db) = displace_to_box {
+                write_box_addr(w, db);
+            }
+            if let Some(ro) = ring_offset {
+                w.i8(ro);
+            }
+            if let Some(mi) = max_items {
+                write_count_source(w, mi);
+            }
+            if vis != BoxVisSpec::PublicAll {
+                write_box_vis(w, vis);
+            }
+            if let Some(gr) = set_group_reg_from_last {
+                w.u8(gr);
+            }
+            if let Some(sp) = set_pivot_to {
+                write_seat_ref(w, sp);
+            }
+        }
+        KeeperMicroOp::AluCompute {
+            dst,
+            op,
+            lhs,
+            rhs,
+            vis,
+        } => {
+            w.u8(4);
+            write_var_dest(w, dst);
+            w.u8(match op {
+                AluBinOp::Add => 0,
+                AluBinOp::Sub => 1,
+                AluBinOp::Mul => 2,
+                AluBinOp::Div => 3,
+                AluBinOp::Mod => 4,
+                AluBinOp::Min => 5,
+                AluBinOp::Max => 6,
+                AluBinOp::BitAnd => 7,
+                AluBinOp::BitOr => 8,
+                AluBinOp::CmpEq => 9,
+                AluBinOp::CmpGt => 10,
+                AluBinOp::CmpGe => 11,
+            });
+            write_var_operand(w, lhs);
+            write_var_operand(w, rhs);
+            write_box_vis(w, vis);
+        }
+        KeeperMicroOp::ReduceSeats {
+            dst,
+            reg,
+            mode,
+            filter_nonzero_reg,
+        } => {
+            w.u8(5);
+            write_var_dest(w, dst);
+            w.u8(reg);
+            w.u8(match mode {
+                ReduceMode::Sum => 0,
+                ReduceMode::Max => 1,
+                ReduceMode::Min => 2,
+                ReduceMode::CountNonZero => 3,
+                ReduceMode::ArgMaxSeat => 4,
+            });
+            w.opt_u8(filter_nonzero_reg);
+        }
+        KeeperMicroOp::TransferMoneyVar {
+            from_seat,
+            to_seat,
+            amount,
+        } => {
+            w.u8(6);
+            write_opt_seat_ref(w, from_seat);
+            write_opt_seat_ref(w, to_seat);
+            write_var_operand(w, amount);
+        }
+        KeeperMicroOp::QueryBestPattern {
+            box_a,
+            box_b,
+            out_score_var,
+        } => {
+            w.u8(7);
+            write_box_addr(w, box_a);
+            write_opt_box_addr(w, box_b);
+            write_var_dest(w, out_score_var);
+        }
+        KeeperMicroOp::QuerySitePiece {
+            box_addr,
+            site,
+            out_type_var,
+            out_rank_var,
+            out_group_var,
+            out_score_var,
+        } => {
+            w.u8(8);
+            write_box_addr(w, box_addr);
+            write_var_operand(w, site);
+            write_opt_var_dest(w, out_type_var);
+            write_opt_var_dest(w, out_rank_var);
+            write_opt_var_dest(w, out_group_var);
+            write_opt_var_dest(w, out_score_var);
+        }
+        KeeperMicroOp::SetCurrentSeat { seat, step_offset } => {
+            w.u8(9);
+            write_seat_ref(w, seat);
+            w.i8(step_offset);
+        }
+        KeeperMicroOp::SetTerminal { winning_group_var } => {
+            w.u8(10);
+            write_opt_var_operand(w, winning_group_var);
+        }
+        KeeperMicroOp::FindCardHolder { card_id, out_var } => {
+            w.u8(11);
+            w.u8(card_id);
+            write_var_dest(w, out_var);
+        }
+        KeeperMicroOp::SetPartition {
+            target,
+            group,
+            vis,
+            set_pivot,
+        } => {
+            w.u8(12);
+            write_seat_target(w, target);
+            write_var_operand(w, group);
+            write_box_vis(w, vis);
+            w.bool(set_pivot);
+        }
+        KeeperMicroOp::SetPartitionByVar {
+            seat_var,
+            group,
+            vis,
+            set_pivot,
+        } => {
+            w.u8(13);
+            write_var_operand(w, seat_var);
+            write_var_operand(w, group);
+            write_box_vis(w, vis);
+            w.bool(set_pivot);
+        }
+        KeeperMicroOp::ExposeBox { target_box, vis } => {
+            w.u8(14);
+            write_box_addr(w, target_box);
+            write_box_vis(w, vis);
+        }
+        KeeperMicroOp::ScaleMoney {
+            target_seat,
+            factor,
+            is_floor,
+        } => {
+            w.u8(15);
+            write_opt_seat_ref(w, target_seat);
+            write_var_operand(w, factor);
+            w.bool(is_floor);
+        }
+        KeeperMicroOp::ApplySeatMultipliers {
+            factor_seat_reg,
+            expose_flag_seat_reg,
+        } => {
+            w.u8(16);
+            w.u8(factor_seat_reg);
+            w.opt_u8(expose_flag_seat_reg);
+        }
+        KeeperMicroOp::ConfigCardMask {
+            is_reveal_on_emit,
+            card_ids,
+        } => {
+            w.u8(17);
+            w.bool(is_reveal_on_emit);
+            w.u64(card_ids.words[0]);
+            w.u64(card_ids.words[1]);
+            w.opt_u8(card_ids.max_raw_id);
+        }
+        KeeperMicroOp::ResetSubsetRound { set_actor_to_pivot } => {
+            w.u8(18);
+            w.bool(set_actor_to_pivot);
+        }
+        KeeperMicroOp::RouteAfterSubsetEmit {
+            non_pivot_threshold_reg,
+            ring_probe_offset,
+            collect_staging_score,
+        } => {
+            w.u8(19);
+            w.opt_u8(non_pivot_threshold_reg);
+            w.opt_u8(ring_probe_offset);
+            w.bool(collect_staging_score);
+        }
+        KeeperMicroOp::AdvanceSubsetPass {
+            collect_staging_score,
+            ring_probe_offset,
+        } => {
+            w.u8(20);
+            w.bool(collect_staging_score);
+            w.opt_u8(ring_probe_offset);
+        }
+        KeeperMicroOp::SettleBilateral {
+            weight_seat_reg,
+            unit_stake,
+            scale_by_global_mult,
+            pair_equal_sides,
+            award_pot_to_positive,
+        } => {
+            w.u8(21);
+            w.u8(weight_seat_reg);
+            write_var_operand(w, unit_stake);
+            let flags = u8::from(scale_by_global_mult)
+                | (u8::from(pair_equal_sides) << 1)
+                | (u8::from(award_pot_to_positive) << 2);
+            w.u8(flags);
+        }
+        KeeperMicroOp::MarkSeatFinished { seat } => {
+            w.u8(22);
+            write_seat_ref(w, seat);
+        }
+        KeeperMicroOp::FlushStagingScore { to_seat } => {
+            w.u8(23);
+            write_seat_ref(w, to_seat);
+        }
+        KeeperMicroOp::AdvanceNextUnfinished {
+            from_interrupt_source,
+        } => {
+            w.u8(24);
+            w.bool(from_interrupt_source);
+        }
+        KeeperMicroOp::PreparePartitionClaimInterrupt {
+            chain_groups_mask,
+            chain_next_seat_only,
+            allow_triplet_claim,
+            allow_quad_claim,
+        } => {
+            w.u8(25);
+            w.u16(chain_groups_mask);
+            let flags = u8::from(chain_next_seat_only)
+                | (u8::from(allow_triplet_claim) << 1)
+                | (u8::from(allow_quad_claim) << 2);
+            w.u8(flags);
+        }
+        KeeperMicroOp::ResetTrickRound {
+            set_leader_to_pivot,
+        } => {
+            w.u8(26);
+            w.bool(set_leader_to_pivot);
+        }
+        KeeperMicroOp::CompleteTrickRound => w.u8(27),
+        KeeperMicroOp::EliminateSeat { seat } => {
+            w.u8(28);
+            write_seat_ref(w, seat);
+        }
+    }
+}
+
+fn read_keeper_op(r: &mut BinReader<'_>) -> Result<KeeperMicroOp, String> {
+    match r.u8()? {
+        0 => Ok(KeeperMicroOp::SetGlobalVar {
+            reg: r.u8()?,
+            val: r.vars32()?,
+            add: r.bool()?,
+            vis: read_box_vis(r)?,
+        }),
+        1 => Ok(KeeperMicroOp::SetSeatVar {
+            target: read_seat_target(r)?,
+            reg: r.u8()?,
+            val: r.vars32()?,
+            add: r.bool()?,
+            vis: read_box_vis(r)?,
+        }),
+        2 => Ok(KeeperMicroOp::SetVisVar {
+            is_seat: r.bool()?,
+            target: read_seat_target(r)?,
+            reg: r.u8()?,
+            vis: read_box_vis(r)?,
+        }),
+        3 => {
+            let from_box = read_box_addr(r)?;
+            let to_box = read_box_addr(r)?;
+            let flags = r.u8()?;
+            let from_site = if (flags & (1 << 0)) != 0 {
+                read_site_sel(r)?
+            } else {
+                SiteSel::Any
+            };
+            let to_site = if (flags & (1 << 1)) != 0 {
+                read_site_sel(r)?
+            } else {
+                SiteSel::Any
+            };
+            let displace_to_box = if (flags & (1 << 2)) != 0 {
+                Some(read_box_addr(r)?)
+            } else {
+                None
+            };
+            let ring_offset = if (flags & (1 << 3)) != 0 {
+                Some(r.i8()?)
+            } else {
+                None
+            };
+            let max_items = if (flags & (1 << 4)) != 0 {
+                Some(read_count_source(r)?)
+            } else {
+                None
+            };
+            let vis = if (flags & (1 << 5)) != 0 {
+                read_box_vis(r)?
+            } else {
+                BoxVisSpec::PublicAll
+            };
+            let set_group_reg_from_last = if (flags & (1 << 6)) != 0 {
+                Some(r.u8()?)
+            } else {
+                None
+            };
+            let set_pivot_to = if (flags & (1 << 7)) != 0 {
+                Some(read_seat_ref(r)?)
+            } else {
+                None
+            };
+            Ok(KeeperMicroOp::MoveBox {
+                from_box,
+                to_box,
+                from_site,
+                to_site,
+                displace_to_box,
+                ring_offset,
+                max_items,
+                vis,
+                set_group_reg_from_last,
+                set_pivot_to,
+            })
+        }
+        4 => {
+            let dst = read_var_dest(r)?;
+            let op = match r.u8()? {
+                0 => AluBinOp::Add,
+                1 => AluBinOp::Sub,
+                2 => AluBinOp::Mul,
+                3 => AluBinOp::Div,
+                4 => AluBinOp::Mod,
+                5 => AluBinOp::Min,
+                6 => AluBinOp::Max,
+                7 => AluBinOp::BitAnd,
+                8 => AluBinOp::BitOr,
+                9 => AluBinOp::CmpEq,
+                10 => AluBinOp::CmpGt,
+                11 => AluBinOp::CmpGe,
+                x => return Err(format!("UGBC v2 Error: invalid AluBinOp tag {}", x)),
+            };
+            let lhs = read_var_operand(r)?;
+            let rhs = read_var_operand(r)?;
+            let vis = read_box_vis(r)?;
+            Ok(KeeperMicroOp::AluCompute {
+                dst,
+                op,
+                lhs,
+                rhs,
+                vis,
+            })
+        }
+        5 => {
+            let dst = read_var_dest(r)?;
+            let reg = r.u8()?;
+            let mode = match r.u8()? {
+                0 => ReduceMode::Sum,
+                1 => ReduceMode::Max,
+                2 => ReduceMode::Min,
+                3 => ReduceMode::CountNonZero,
+                4 => ReduceMode::ArgMaxSeat,
+                x => return Err(format!("UGBC v2 Error: invalid ReduceMode tag {}", x)),
+            };
+            let filter_nonzero_reg = r.opt_u8()?;
+            Ok(KeeperMicroOp::ReduceSeats {
+                dst,
+                reg,
+                mode,
+                filter_nonzero_reg,
+            })
+        }
+        6 => Ok(KeeperMicroOp::TransferMoneyVar {
+            from_seat: read_opt_seat_ref(r)?,
+            to_seat: read_opt_seat_ref(r)?,
+            amount: read_var_operand(r)?,
+        }),
+        7 => Ok(KeeperMicroOp::QueryBestPattern {
+            box_a: read_box_addr(r)?,
+            box_b: read_opt_box_addr(r)?,
+            out_score_var: read_var_dest(r)?,
+        }),
+        8 => Ok(KeeperMicroOp::QuerySitePiece {
+            box_addr: read_box_addr(r)?,
+            site: read_var_operand(r)?,
+            out_type_var: read_opt_var_dest(r)?,
+            out_rank_var: read_opt_var_dest(r)?,
+            out_group_var: read_opt_var_dest(r)?,
+            out_score_var: read_opt_var_dest(r)?,
+        }),
+        9 => Ok(KeeperMicroOp::SetCurrentSeat {
+            seat: read_seat_ref(r)?,
+            step_offset: r.i8()?,
+        }),
+        10 => Ok(KeeperMicroOp::SetTerminal {
+            winning_group_var: read_opt_var_operand(r)?,
+        }),
+        11 => Ok(KeeperMicroOp::FindCardHolder {
+            card_id: r.u8()?,
+            out_var: read_var_dest(r)?,
+        }),
+        12 => Ok(KeeperMicroOp::SetPartition {
+            target: read_seat_target(r)?,
+            group: read_var_operand(r)?,
+            vis: read_box_vis(r)?,
+            set_pivot: r.bool()?,
+        }),
+        13 => Ok(KeeperMicroOp::SetPartitionByVar {
+            seat_var: read_var_operand(r)?,
+            group: read_var_operand(r)?,
+            vis: read_box_vis(r)?,
+            set_pivot: r.bool()?,
+        }),
+        14 => Ok(KeeperMicroOp::ExposeBox {
+            target_box: read_box_addr(r)?,
+            vis: read_box_vis(r)?,
+        }),
+        15 => Ok(KeeperMicroOp::ScaleMoney {
+            target_seat: read_opt_seat_ref(r)?,
+            factor: read_var_operand(r)?,
+            is_floor: r.bool()?,
+        }),
+        16 => Ok(KeeperMicroOp::ApplySeatMultipliers {
+            factor_seat_reg: r.u8()?,
+            expose_flag_seat_reg: r.opt_u8()?,
+        }),
+        17 => Ok(KeeperMicroOp::ConfigCardMask {
+            is_reveal_on_emit: r.bool()?,
+            card_ids: CardIdMask128 {
+                words: [r.u64()?, r.u64()?],
+                max_raw_id: r.opt_u8()?,
+            },
+        }),
+        18 => Ok(KeeperMicroOp::ResetSubsetRound {
+            set_actor_to_pivot: r.bool()?,
+        }),
+        19 => Ok(KeeperMicroOp::RouteAfterSubsetEmit {
+            non_pivot_threshold_reg: r.opt_u8()?,
+            ring_probe_offset: r.opt_u8()?,
+            collect_staging_score: r.bool()?,
+        }),
+        20 => Ok(KeeperMicroOp::AdvanceSubsetPass {
+            collect_staging_score: r.bool()?,
+            ring_probe_offset: r.opt_u8()?,
+        }),
+        21 => {
+            let weight_seat_reg = r.u8()?;
+            let unit_stake = read_var_operand(r)?;
+            let flags = r.u8()?;
+            Ok(KeeperMicroOp::SettleBilateral {
+                weight_seat_reg,
+                unit_stake,
+                scale_by_global_mult: (flags & 1) != 0,
+                pair_equal_sides: (flags & 2) != 0,
+                award_pot_to_positive: (flags & 4) != 0,
+            })
+        }
+        22 => Ok(KeeperMicroOp::MarkSeatFinished {
+            seat: read_seat_ref(r)?,
+        }),
+        23 => Ok(KeeperMicroOp::FlushStagingScore {
+            to_seat: read_seat_ref(r)?,
+        }),
+        24 => Ok(KeeperMicroOp::AdvanceNextUnfinished {
+            from_interrupt_source: r.bool()?,
+        }),
+        25 => {
+            let chain_groups_mask = r.u16()?;
+            let flags = r.u8()?;
+            Ok(KeeperMicroOp::PreparePartitionClaimInterrupt {
+                chain_groups_mask,
+                chain_next_seat_only: (flags & 1) != 0,
+                allow_triplet_claim: (flags & 2) != 0,
+                allow_quad_claim: (flags & 4) != 0,
+            })
+        }
+        26 => Ok(KeeperMicroOp::ResetTrickRound {
+            set_leader_to_pivot: r.bool()?,
+        }),
+        27 => Ok(KeeperMicroOp::CompleteTrickRound),
+        28 => Ok(KeeperMicroOp::EliminateSeat {
+            seat: read_seat_ref(r)?,
+        }),
+        x => Err(format!("UGBC v2 Error: invalid KeeperMicroOp tag {}", x)),
+    }
+}
+
+fn write_random_op(w: &mut BinWriter, op: RandomMicroOp) {
+    match op {
+        RandomMicroOp::ShuffleBox { target_box } => {
+            w.u8(0);
+            write_box_addr(w, target_box);
+        }
+        RandomMicroOp::RollVar {
+            seat,
+            reg,
+            min_val,
+            max_val,
+            vis,
+        } => {
+            w.u8(1);
+            write_opt_seat_ref(w, seat);
+            w.u8(reg);
+            w.vars32(min_val);
+            w.vars32(max_val);
+            write_box_vis(w, vis);
+        }
+        RandomMicroOp::RedealEpisode => w.u8(2),
+        RandomMicroOp::PermutePartitions {
+            role_groups,
+            pivot_public,
+        } => {
+            w.u8(3);
+            w.u8(role_groups.raw_len);
+            let stored = (role_groups.raw_len as usize).min(MAX_SEATS);
+            for &g in &role_groups.items[..stored] {
+                w.u8(g);
+            }
+            w.bool(pivot_public);
+        }
+        RandomMicroOp::DrawBox {
+            from_box,
+            to_box,
+            recycle_from_box,
+            count,
+            vis,
+            out_last_type_var,
+        } => {
+            w.u8(4);
+            write_box_addr(w, from_box);
+            write_box_addr(w, to_box);
+            write_opt_box_addr(w, recycle_from_box);
+            write_var_operand(w, count);
+            write_box_vis(w, vis);
+            write_opt_var_dest(w, out_last_type_var);
+        }
+    }
+}
+
+fn read_random_op(r: &mut BinReader<'_>) -> Result<RandomMicroOp, String> {
+    match r.u8()? {
+        0 => Ok(RandomMicroOp::ShuffleBox {
+            target_box: read_box_addr(r)?,
+        }),
+        1 => Ok(RandomMicroOp::RollVar {
+            seat: read_opt_seat_ref(r)?,
+            reg: r.u8()?,
+            min_val: r.vars32()?,
+            max_val: r.vars32()?,
+            vis: read_box_vis(r)?,
+        }),
+        2 => Ok(RandomMicroOp::RedealEpisode),
+        3 => {
+            let raw_len = r.u8()?;
+            let stored = (raw_len as usize).min(MAX_SEATS);
+            let mut items = [0u8; MAX_SEATS];
+            for item in &mut items[..stored] {
+                *item = r.u8()?;
+            }
+            let pivot_public = r.bool()?;
+            Ok(RandomMicroOp::PermutePartitions {
+                role_groups: RoleGroupList { items, raw_len },
+                pivot_public,
+            })
+        }
+        4 => Ok(RandomMicroOp::DrawBox {
+            from_box: read_box_addr(r)?,
+            to_box: read_box_addr(r)?,
+            recycle_from_box: read_opt_box_addr(r)?,
+            count: read_var_operand(r)?,
+            vis: read_box_vis(r)?,
+            out_last_type_var: read_opt_var_dest(r)?,
+        }),
+        x => Err(format!("UGBC v2 Error: invalid RandomMicroOp tag {}", x)),
+    }
+}
+
+fn write_item_selector(w: &mut BinWriter, sel: ItemSelector) {
+    write_count_source(w, sel.min_count);
+    write_count_source(w, sel.max_count);
+    w.bool(sel.same_group);
+    w.u16(sel.groups_mask);
+    w.vars16(sel.min_base_rank);
+    w.vars16(sel.max_base_rank);
+    w.u8(match sel.extremum {
+        SelectorExtremum::Any => 0,
+        SelectorExtremum::HighestEffRankNonWild => 1,
+        SelectorExtremum::LowestEffRankNonWild => 2,
+    });
+    w.opt_u8(sel.forbid_seat_mask_var);
+}
+
+fn read_item_selector(r: &mut BinReader<'_>) -> Result<ItemSelector, String> {
+    let min_count = read_count_source(r)?;
+    let max_count = read_count_source(r)?;
+    let same_group = r.bool()?;
+    let groups_mask = r.u16()?;
+    let min_base_rank = r.vars16()?;
+    let max_base_rank = r.vars16()?;
+    let extremum = match r.u8()? {
+        0 => SelectorExtremum::Any,
+        1 => SelectorExtremum::HighestEffRankNonWild,
+        2 => SelectorExtremum::LowestEffRankNonWild,
+        x => return Err(format!("UGBC v2 Error: invalid SelectorExtremum tag {}", x)),
+    };
+    let forbid_seat_mask_var = r.opt_u8()?;
+    Ok(ItemSelector {
+        min_count,
+        max_count,
+        same_group,
+        groups_mask,
+        min_base_rank,
+        max_base_rank,
+        extremum,
+        forbid_seat_mask_var,
+    })
+}
+
+fn write_site_filter(w: &mut BinWriter, sf: SiteFilter) {
+    match sf {
+        SiteFilter::EmptyOnly => w.u8(0),
+        SiteFilter::OccupiedOnly => w.u8(1),
+        SiteFilter::AdjacentAlongEdges {
+            box_decl_slot,
+            per_seat,
+            from_site_var,
+            allow_occupied,
+        } => {
+            w.u8(2);
+            w.u8(box_decl_slot);
+            w.u8(u8::from(per_seat) | (u8::from(allow_occupied) << 1));
+            write_var_operand(w, from_site_var);
+        }
+        SiteFilter::ReachableAlongGraph {
+            box_decl_slot,
+            per_seat,
+            from_site_var,
+            max_steps,
+            follow_same_dir,
+            exact_hurdles,
+            dest_occupancy,
+            exclude_occupant_group,
+        } => {
+            w.u8(3);
+            w.u8(box_decl_slot);
+            w.u8(u8::from(per_seat) | (u8::from(follow_same_dir) << 1));
+            write_var_operand(w, from_site_var);
+            w.u8(max_steps);
+            w.u8(exact_hurdles);
+            w.u8(dest_occupancy);
+            write_opt_var_operand(w, exclude_occupant_group);
+        }
+    }
+}
+
+fn read_site_filter(r: &mut BinReader<'_>) -> Result<SiteFilter, String> {
+    match r.u8()? {
+        0 => Ok(SiteFilter::EmptyOnly),
+        1 => Ok(SiteFilter::OccupiedOnly),
+        2 => {
+            let box_decl_slot = r.u8()?;
+            let flags = r.u8()?;
+            let from_site_var = read_var_operand(r)?;
+            Ok(SiteFilter::AdjacentAlongEdges {
+                box_decl_slot,
+                per_seat: (flags & 1) != 0,
+                from_site_var,
+                allow_occupied: (flags & 2) != 0,
+            })
+        }
+        3 => {
+            let box_decl_slot = r.u8()?;
+            let flags = r.u8()?;
+            let from_site_var = read_var_operand(r)?;
+            let max_steps = r.u8()?;
+            let exact_hurdles = r.u8()?;
+            let dest_occupancy = r.u8()?;
+            let exclude_occupant_group = read_opt_var_operand(r)?;
+            Ok(SiteFilter::ReachableAlongGraph {
+                box_decl_slot,
+                per_seat: (flags & 1) != 0,
+                from_site_var,
+                max_steps,
+                follow_same_dir: (flags & 2) != 0,
+                exact_hurdles,
+                dest_occupancy,
+                exclude_occupant_group,
+            })
+        }
+        x => Err(format!("UGBC v2 Error: invalid SiteFilter tag {}", x)),
+    }
+}
+
+fn write_item_target_rule(w: &mut BinWriter, rl: &ItemTargetRule) {
+    let mut flags = 0u16;
+    if rl.card_attr_eq.is_some() {
+        flags |= 1 << 0;
+    }
+    if rl.actor_cond.is_some() {
+        flags |= 1 << 1;
+    }
+    if rl.actor_or_cond.is_some() {
+        flags |= 1 << 2;
+    }
+    if rl.scope != TargetSeatScope::SelfSeat {
+        flags |= 1 << 3;
+    }
+    if rl.max_ring_dist.is_some() {
+        flags |= 1 << 4;
+    }
+    if rl.dist_out_seat_reg.is_some() {
+        flags |= 1 << 5;
+    }
+    if rl.dist_in_seat_reg.is_some() {
+        flags |= 1 << 6;
+    }
+    if rl.target_cond.is_some() {
+        flags |= 1 << 7;
+    }
+    if rl.subtarget_within_seat_reg.is_some() {
+        flags |= 1 << 8;
+    }
+    if rl.dest_box.is_some() {
+        flags |= 1 << 9;
+    }
+    if rl.dest_site != SiteSource::Any {
+        flags |= 1 << 10;
+    }
+    if rl.displace_existing_to_default {
+        flags |= 1 << 11;
+    }
+    w.u16(flags);
+    if let Some((c, v)) = rl.card_attr_eq {
+        w.u8(c);
+        w.vars16(v);
+    }
+    if let Some((op, l, r)) = rl.actor_cond {
+        write_cmp_op(w, op);
+        write_var_operand(w, l);
+        write_var_operand(w, r);
+    }
+    if let Some((op, l, r)) = rl.actor_or_cond {
+        write_cmp_op(w, op);
+        write_var_operand(w, l);
+        write_var_operand(w, r);
+    }
+    if let Some(m) = rl.max_ring_dist {
+        write_var_operand(w, m);
+    }
+    if let Some(x) = rl.dist_out_seat_reg {
+        w.u8(x);
+    }
+    if let Some(x) = rl.dist_in_seat_reg {
+        w.u8(x);
+    }
+    if let Some(tc) = rl.target_cond {
+        match tc {
+            TargetBoxCond::AnySeatBoxNonEmpty => w.u8(0),
+            TargetBoxCond::SiteOccupancy {
+                box_addr,
+                site,
+                occupied,
+            } => {
+                w.u8(1);
+                write_box_addr(w, box_addr);
+                write_site_source(w, site);
+                w.bool(occupied);
+            }
+        }
+    }
+    if let Some(x) = rl.subtarget_within_seat_reg {
+        w.u8(x);
+    }
+    if let Some(b) = rl.dest_box {
+        write_box_addr(w, b);
+    }
+    if rl.dest_site != SiteSource::Any {
+        write_site_source(w, rl.dest_site);
+    }
+}
+
+fn read_item_target_rule(r: &mut BinReader<'_>) -> Result<ItemTargetRule, String> {
+    let flags = r.u16()?;
+    let card_attr_eq = if (flags & (1 << 0)) != 0 {
+        Some((r.u8()?, r.vars16()?))
+    } else {
+        None
+    };
+    let actor_cond = if (flags & (1 << 1)) != 0 {
+        Some((read_cmp_op(r)?, read_var_operand(r)?, read_var_operand(r)?))
+    } else {
+        None
+    };
+    let actor_or_cond = if (flags & (1 << 2)) != 0 {
+        Some((read_cmp_op(r)?, read_var_operand(r)?, read_var_operand(r)?))
+    } else {
+        None
+    };
+    let scope = if (flags & (1 << 3)) != 0 {
+        TargetSeatScope::OtherActive
+    } else {
+        TargetSeatScope::SelfSeat
+    };
+    let max_ring_dist = if (flags & (1 << 4)) != 0 {
+        Some(read_var_operand(r)?)
+    } else {
+        None
+    };
+    let dist_out_seat_reg = if (flags & (1 << 5)) != 0 {
+        Some(r.u8()?)
+    } else {
+        None
+    };
+    let dist_in_seat_reg = if (flags & (1 << 6)) != 0 {
+        Some(r.u8()?)
+    } else {
+        None
+    };
+    let target_cond = if (flags & (1 << 7)) != 0 {
+        Some(match r.u8()? {
+            0 => TargetBoxCond::AnySeatBoxNonEmpty,
+            1 => TargetBoxCond::SiteOccupancy {
+                box_addr: read_box_addr(r)?,
+                site: read_site_source(r)?,
+                occupied: r.bool()?,
+            },
+            x => return Err(format!("UGBC v2 Error: invalid TargetBoxCond tag {}", x)),
+        })
+    } else {
+        None
+    };
+    let subtarget_within_seat_reg = if (flags & (1 << 8)) != 0 {
+        Some(r.u8()?)
+    } else {
+        None
+    };
+    let dest_box = if (flags & (1 << 9)) != 0 {
+        Some(read_box_addr(r)?)
+    } else {
+        None
+    };
+    let dest_site = if (flags & (1 << 10)) != 0 {
+        read_site_source(r)?
+    } else {
+        SiteSource::Any
+    };
+    let displace_existing_to_default = (flags & (1 << 11)) != 0;
+    Ok(ItemTargetRule {
+        card_attr_eq,
+        actor_cond,
+        actor_or_cond,
+        scope,
+        max_ring_dist,
+        dist_out_seat_reg,
+        dist_in_seat_reg,
+        target_cond,
+        subtarget_within_seat_reg,
+        dest_box,
+        dest_site,
+        displace_existing_to_default,
+    })
+}
+
+fn resolve_target_v2(label_map: &HashMap<&str, u8>, target: &str) -> Result<u8, String> {
+    if target.is_empty() {
+        Ok(UGBC_V2_TARGET_EMPTY)
+    } else if target == "HALT" {
+        Ok(UGBC_V2_TARGET_HALT)
+    } else {
+        label_map
+            .get(target)
+            .copied()
+            .ok_or_else(|| format!("UGBC v2 encode: unknown block label '{}'", target))
+    }
+}
+
+fn decode_target_v2(block_ids: &[String], idx: u8) -> Result<String, String> {
+    match idx {
+        UGBC_V2_TARGET_EMPTY => Ok(String::new()),
+        UGBC_V2_TARGET_HALT => Ok("HALT".to_string()),
+        i if (i as usize) < block_ids.len() => Ok(block_ids[i as usize].clone()),
+        i => Err(format!(
+            "UGBC v2 Error: block target index {} >= {}",
+            i,
+            block_ids.len()
+        )),
+    }
+}
+
+fn encode_rule_spec_v2(spec: &RuleSpec, strip_debug: bool) -> Result<Vec<u8>, String> {
+    if spec.blocks.len() > MAX_BLOCKS {
+        return Err(format!(
+            "UGBC v2 encode: blocks count {} > MAX_BLOCKS {}",
+            spec.blocks.len(),
+            MAX_BLOCKS
+        ));
+    }
+    let label_map: HashMap<&str, u8> = spec
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id.as_str(), i as u8))
+        .collect();
+
+    let mut w = BinWriter::with_capacity(512 + spec.cards.len() * 12 + spec.blocks.len() * 20);
+
+    // 1. Header metadata & title
+    if !strip_debug {
+        w.str(&spec.title);
+    }
+    w.u8(spec.num_seats);
+    w.varu32(spec.max_steps_guard as u32);
+
+    // 2. Cards table (compact flag-packed numeric rows)
+    w.varu32(spec.cards.len() as u32);
+    for c in &spec.cards {
+        w.u8(c.id);
+        if !strip_debug {
+            w.str(&c.label);
+        }
+        w.vars16(c.group);
+        w.vars16(c.rank);
+        w.u8(c.count);
+        let mut cflags = 0u8;
+        if c.score != 0 {
+            cflags |= 1 << 0;
+        }
+        if c.attrs != [0; 4] {
+            cflags |= 1 << 1;
+        }
+        if c.coords != [-1, -1] {
+            cflags |= 1 << 2;
+        }
+        if c.back_group != 0 {
+            cflags |= 1 << 3;
+        }
+        w.u8(cflags);
+        if c.score != 0 {
+            w.vars16(c.score);
+        }
+        if c.attrs != [0; 4] {
+            for &a in &c.attrs {
+                w.vars16(a);
+            }
+        }
+        if c.coords != [-1, -1] {
+            w.i8(c.coords[0]);
+            w.i8(c.coords[1]);
+        }
+        if c.back_group != 0 {
+            w.u8(c.back_group);
+        }
+    }
+
+    // 3. Partition mode & MoneyRuleSpec
+    w.u8(match spec.partition_mode {
+        PartitionMode::Independent => 0,
+        PartitionMode::AlternatingPairs => 1,
+        PartitionMode::DynamicPivotVsRest => 2,
+    });
+    w.vars64(spec.money.initial_balance);
+    w.vars64(spec.money.ante);
+    let mflags = u8::from(spec.money.ante_to_pot)
+        | (u8::from(spec.money.allow_negative) << 1)
+        | (u8::from(spec.money.cap_win_by_own_money) << 2)
+        | (u8::from(spec.money.max_payout.is_some()) << 3);
+    w.u8(mflags);
+    if let Some(mp) = spec.money.max_payout {
+        w.vars64(mp);
+    }
+    w.vars32(spec.money.mult_cap);
+
+    // 4. Dynamic card remaps
+    match &spec.wild_selector {
+        WildSelector::None => w.u8(0),
+        WildSelector::FixedIds(ids) => {
+            w.u8(1);
+            w.varu32(ids.len() as u32);
+            for &id in ids {
+                w.u8(id);
+            }
+        }
+        WildSelector::MatchGroupAndRankReg { group, reg } => {
+            w.u8(2);
+            w.vars16(*group);
+            w.u8(*reg);
+        }
+        WildSelector::MatchRankReg { reg } => {
+            w.u8(3);
+            w.u8(*reg);
+        }
+    }
+    match spec.rank_remap {
+        RankRemap::None => w.u8(0),
+        RankRemap::MatchRankReg { reg, mapped_rank } => {
+            w.u8(1);
+            w.u8(reg);
+            w.vars16(mapped_rank);
+        }
+    }
+    match &spec.group_remap {
+        GroupRemap::None => w.u8(0),
+        GroupRemap::MergeToTarget {
+            target_group,
+            match_group_reg,
+            match_rank_reg,
+            fixed_ranks,
+            group_rank_boost,
+            fixed_rank_base,
+            level_rank_base,
+        } => {
+            w.u8(1);
+            w.vars16(*target_group);
+            w.opt_u8(*match_group_reg);
+            w.opt_u8(*match_rank_reg);
+            w.varu32(fixed_ranks.len() as u32);
+            for &fr in fixed_ranks {
+                w.vars16(fr);
+            }
+            w.vars16(*group_rank_boost);
+            w.vars16(*fixed_rank_base);
+            w.vars16(*level_rank_base);
+        }
+    }
+
+    // 5. Subset patterns & Partition patterns
+    w.varu32(spec.subset_patterns.len() as u32);
+    for p in &spec.subset_patterns {
+        w.u8(p.id);
+        if !strip_debug {
+            w.str(&p.name);
+        }
+        w.u8(p.macro_bucket);
+        w.u8(p.tier);
+        match &p.kind {
+            SubsetPatternKind::AdjacencyChain {
+                len_min,
+                len_max,
+                tuple_size,
+                step_delta,
+                use_coords,
+                max_rank,
+                same_group,
+                allow_wild,
+                pure_only,
+                attach,
+            } => {
+                w.u8(0);
+                w.u8(*len_min);
+                w.u8(*len_max);
+                w.u8(*tuple_size);
+                w.u8(*step_delta);
+                w.vars16(*max_rank);
+                let bflags = u8::from(*use_coords)
+                    | (u8::from(*same_group) << 1)
+                    | (u8::from(*allow_wild) << 2)
+                    | (u8::from(*pure_only) << 3);
+                w.u8(bflags);
+                w.u8(match attach {
+                    AttachmentSpec::None => 0,
+                    AttachmentSpec::SinglePerStep => 1,
+                    AttachmentSpec::TwoSinglesTotal => 2,
+                    AttachmentSpec::PairPerStep => 3,
+                    AttachmentSpec::TwoPairsTotal => 4,
+                });
+            }
+            SubsetPatternKind::UniformTupleScale {
+                min_len,
+                max_len,
+                max_rank,
+                tier_base,
+                tier_step,
+                allow_wild,
+                wild_tier_offset,
+            } => {
+                w.u8(1);
+                w.u8(*min_len);
+                w.u8(*max_len);
+                w.vars16(*max_rank);
+                w.u8(*tier_base);
+                w.u8(*tier_step);
+                w.bool(*allow_wild);
+                w.u8(*wild_tier_offset);
+            }
+            SubsetPatternKind::ExactMultiset { required } => {
+                w.u8(2);
+                w.varu32(required.len() as u32);
+                for &(cid, cnt) in required {
+                    w.u8(cid);
+                    w.u8(cnt);
+                }
+            }
+        }
+    }
+
+    w.varu32(spec.partition_patterns.len() as u32);
+    for pp in &spec.partition_patterns {
+        match pp {
+            PartitionPatternSpec::ChainTuplePlusPair {
+                name,
+                chain_groups_mask,
+                allow_triplets,
+                tier,
+            } => {
+                w.u8(0);
+                if !strip_debug {
+                    w.str(name);
+                }
+                w.u16(*chain_groups_mask);
+                w.bool(*allow_triplets);
+                w.u8(*tier);
+            }
+            PartitionPatternSpec::UniformPairs {
+                name,
+                pair_count,
+                allow_quad_as_two,
+                tier,
+            } => {
+                w.u8(1);
+                if !strip_debug {
+                    w.str(name);
+                }
+                w.u8(*pair_count);
+                w.bool(*allow_quad_as_two);
+                w.u8(*tier);
+            }
+            PartitionPatternSpec::CoverSetPlusOneDup {
+                name,
+                required_ids,
+                tier,
+            } => {
+                w.u8(2);
+                if !strip_debug {
+                    w.str(name);
+                }
+                w.varu32(required_ids.len() as u32);
+                for &id in required_ids {
+                    w.u8(id);
+                }
+                w.u8(*tier);
+            }
+            PartitionPatternSpec::DisjointDomainCover {
+                name,
+                allowed_ids,
+                total_count,
+                min_coord_gap,
+                tier,
+            } => {
+                w.u8(3);
+                if !strip_debug {
+                    w.str(name);
+                }
+                w.varu32(allowed_ids.len() as u32);
+                for &id in allowed_ids {
+                    w.u8(id);
+                }
+                w.u8(*total_count);
+                w.u8(*min_coord_gap);
+                w.u8(*tier);
+            }
+        }
+    }
+
+    // 6. SetupSpec
+    let s = &spec.setup;
+    w.u8(s.shuffle_cluster_kappa);
+    w.varu32(s.deal_per_seat as u32);
+    w.varu32(s.aux0_cards as u32);
+    w.varu32(s.aux1_cards as u32);
+    w.varu32(s.source_tail_reserve as u32);
+
+    w.varu32(s.boxes.len() as u32);
+    for b in &s.boxes {
+        w.u8(b.slot);
+        w.u8(u8::from(b.per_seat) | (u8::from(b.ordered) << 1));
+        w.varu32(b.sites as u32);
+        write_box_vis(&mut w, b.vis_exist);
+        write_box_vis(&mut w, b.vis_identity);
+        w.varu32(b.edges.len() as u32);
+        for &(u, v) in &b.edges {
+            w.varu32(u as u32);
+            w.varu32(v as u32);
+        }
+        w.varu32(b.rays.len() as u32);
+        for &(u, v, dir) in &b.rays {
+            w.varu32(u as u32);
+            w.varu32(v as u32);
+            w.u8(dir);
+        }
+    }
+    w.varu32(s.init_regs.len() as u32);
+    for &(reg, val) in &s.init_regs {
+        w.u8(reg);
+        w.vars32(val);
+    }
+    w.varu32(s.init_seat_vars.len() as u32);
+    for iv in &s.init_seat_vars {
+        write_seat_target(&mut w, iv.target);
+        w.u8(iv.reg);
+        w.vars32(iv.val);
+        write_box_vis(&mut w, iv.vis);
+    }
+    w.varu32(s.carry_global_vars.len() as u32);
+    for &r in &s.carry_global_vars {
+        w.u8(r);
+    }
+    w.varu32(s.carry_seat_vars.len() as u32);
+    for &r in &s.carry_seat_vars {
+        w.u8(r);
+    }
+    match s.marker_wild {
+        MarkerWildSpec::None => w.u8(0),
+        MarkerWildSpec::RevealSourceTopMatchRank {
+            cyclic_next,
+            min_rank,
+            max_rank,
+        } => {
+            w.u8(1);
+            w.bool(cyclic_next);
+            w.vars16(min_rank);
+            w.vars16(max_rank);
+        }
+    }
+    match s.initial_actor {
+        InitialActorPolicy::Random => w.u8(0),
+        InitialActorPolicy::FixedSeat(seat) => {
+            w.u8(1);
+            w.u8(seat);
+        }
+        InitialActorPolicy::HolderOfCard(cid) => {
+            w.u8(2);
+            w.u8(cid);
+        }
+    }
+    w.varu32(s.prior_order.len() as u32);
+    for &seat in &s.prior_order {
+        w.u8(seat);
+    }
+
+    // 7. Basic-block CFG (block labels omitted when stripped; all jump targets encoded as 1-byte indices)
+    w.u8(spec.blocks.len() as u8);
+    if !strip_debug {
+        for blk in &spec.blocks {
+            w.str(&blk.id);
+        }
+    }
+    for blk in &spec.blocks {
+        match &blk.kind {
+            BlockKind::GuardJump {
+                cond,
+                set_pivot_on_true,
+                then_block,
+                else_block,
+            } => {
+                w.u8(0);
+                write_guard_cond(&mut w, *cond);
+                write_opt_seat_ref(&mut w, *set_pivot_on_true);
+                w.u8(resolve_target_v2(&label_map, then_block)?);
+                w.u8(resolve_target_v2(&label_map, else_block)?);
+            }
+            BlockKind::KeeperOp { op, next_block } => {
+                w.u8(1);
+                write_keeper_op(&mut w, *op);
+                w.u8(resolve_target_v2(&label_map, next_block)?);
+            }
+            BlockKind::RandomOp { op, next_block } => {
+                w.u8(2);
+                write_random_op(&mut w, *op);
+                w.u8(resolve_target_v2(&label_map, next_block)?);
+            }
+            BlockKind::PlayerSelect {
+                mode,
+                from_box,
+                to_box,
+                selector,
+                vis,
+                set_group_reg_from_last,
+                set_pivot_to,
+                record_to_seat_mask_var,
+                next_block,
+            } => {
+                w.u8(3);
+                match *mode {
+                    PlayerScheduleMode::Single(sr) => {
+                        w.u8(0);
+                        write_seat_ref(&mut w, sr);
+                    }
+                    PlayerScheduleMode::SimultaneousAll => w.u8(1),
+                }
+                write_box_addr(&mut w, *from_box);
+                write_box_addr(&mut w, *to_box);
+                write_item_selector(&mut w, *selector);
+                write_box_vis(&mut w, *vis);
+                w.opt_u8(*set_group_reg_from_last);
+                write_opt_seat_ref(&mut w, *set_pivot_to);
+                w.opt_u8(*record_to_seat_mask_var);
+                w.u8(resolve_target_v2(&label_map, next_block)?);
+            }
+            BlockKind::CallSub {
+                target_block,
+                return_block,
+                restore_actor,
+            } => {
+                w.u8(4);
+                w.u8(resolve_target_v2(&label_map, target_block)?);
+                w.u8(resolve_target_v2(&label_map, return_block)?);
+                w.bool(*restore_actor);
+            }
+            BlockKind::RetSub { fallback_block } => {
+                w.u8(5);
+                w.u8(resolve_target_v2(&label_map, fallback_block)?);
+            }
+            BlockKind::PlayerYield {
+                schedule,
+                domain,
+                next_block,
+            } => {
+                w.u8(6);
+                match schedule {
+                    YieldSchedule::Single(sr) => {
+                        w.u8(0);
+                        write_seat_ref(&mut w, *sr);
+                    }
+                    YieldSchedule::SimultaneousAll => w.u8(1),
+                    YieldSchedule::PriorityInterrupt {
+                        origin_seat,
+                        on_all_pass_block,
+                        push_return_block,
+                    } => {
+                        w.u8(2);
+                        write_seat_ref(&mut w, *origin_seat);
+                        w.u8(resolve_target_v2(&label_map, on_all_pass_block)?);
+                        match push_return_block {
+                            None => w.u8(0),
+                            Some(pr) => {
+                                w.u8(1);
+                                w.u8(resolve_target_v2(&label_map, pr)?);
+                            }
+                        }
+                    }
+                }
+                match domain {
+                    YieldDomain::IntRange {
+                        min_val,
+                        max_val,
+                        step_unit,
+                        allow_pass,
+                        out_var,
+                    } => {
+                        w.u8(0);
+                        write_var_operand(&mut w, *min_val);
+                        write_var_operand(&mut w, *max_val);
+                        w.vars32(*step_unit);
+                        w.bool(*allow_pass);
+                        write_var_dest(&mut w, *out_var);
+                    }
+                    YieldDomain::DiscreteOptions {
+                        options,
+                        allow_pass,
+                        instant_max_if_card_count,
+                        out_var,
+                        out_tier_var,
+                    } => {
+                        w.u8(1);
+                        w.varu32(options.len() as u32);
+                        for opt in options {
+                            w.vars32(opt.param);
+                            w.u8(opt.tier_tag);
+                            w.vars64(opt.min_money);
+                            write_opt_var_operand(&mut w, opt.min_var_gt);
+                        }
+                        w.bool(*allow_pass);
+                        match instant_max_if_card_count {
+                            None => w.u8(0),
+                            Some((cid, cnt)) => {
+                                w.u8(1);
+                                w.u8(*cid);
+                                w.u8(*cnt);
+                            }
+                        }
+                        write_var_dest(&mut w, *out_var);
+                        write_opt_var_dest(&mut w, *out_tier_var);
+                    }
+                    YieldDomain::BoardSite {
+                        target_box,
+                        site_filter,
+                        move_from_box,
+                        move_from_site,
+                        displace_to_box,
+                        allow_pass,
+                        out_site_var,
+                        vis,
+                    } => {
+                        w.u8(2);
+                        write_box_addr(&mut w, *target_box);
+                        write_site_filter(&mut w, *site_filter);
+                        write_opt_box_addr(&mut w, *move_from_box);
+                        write_site_sel(&mut w, *move_from_site);
+                        write_opt_box_addr(&mut w, *displace_to_box);
+                        w.bool(*allow_pass);
+                        write_var_dest(&mut w, *out_site_var);
+                        write_box_vis(&mut w, *vis);
+                    }
+                    YieldDomain::VpuSubsetCompare {
+                        allow_pass,
+                        collect_staging_score,
+                    } => {
+                        w.u8(3);
+                        w.u8(u8::from(*allow_pass) | (u8::from(*collect_staging_score) << 1));
+                    }
+                    YieldDomain::VpuPartitionTurn { allow_quad_claim } => {
+                        w.u8(4);
+                        w.bool(*allow_quad_claim);
+                    }
+                    YieldDomain::VpuPartitionClaim {
+                        chain_groups_mask,
+                        chain_next_seat_only,
+                        allow_triplet_claim,
+                        allow_quad_claim,
+                    } => {
+                        w.u8(5);
+                        w.u16(*chain_groups_mask);
+                        let flags = u8::from(*chain_next_seat_only)
+                            | (u8::from(*allow_triplet_claim) << 1)
+                            | (u8::from(*allow_quad_claim) << 2);
+                        w.u8(flags);
+                    }
+                    YieldDomain::VpuGroupTrickPlay { dominant_group } => {
+                        w.u8(6);
+                        w.vars16(*dominant_group);
+                    }
+                    YieldDomain::BoxItemTarget {
+                        from_box,
+                        to_box,
+                        vis,
+                        allow_pass,
+                        dynamic_attr_filter,
+                        rules,
+                        out_card_var,
+                        out_target_var,
+                        out_subtarget_var,
+                    } => {
+                        w.u8(7);
+                        write_box_addr(&mut w, *from_box);
+                        write_box_addr(&mut w, *to_box);
+                        write_box_vis(&mut w, *vis);
+                        w.bool(*allow_pass);
+                        match dynamic_attr_filter {
+                            None => w.u8(0),
+                            Some((col, vo)) => {
+                                w.u8(1);
+                                w.u8(*col);
+                                write_var_operand(&mut w, *vo);
+                            }
+                        }
+                        w.varu32(rules.len() as u32);
+                        for rl in rules {
+                            write_item_target_rule(&mut w, rl);
+                        }
+                        write_var_dest(&mut w, *out_card_var);
+                        write_opt_var_dest(&mut w, *out_target_var);
+                        write_opt_var_dest(&mut w, *out_subtarget_var);
+                    }
+                }
+                w.u8(resolve_target_v2(&label_map, next_block)?);
+            }
+        }
+    }
+
+    Ok(w.buf)
+}
+
+fn decode_rule_spec_v2(payload: &[u8], strip_debug: bool) -> Result<RuleSpec, String> {
+    let mut r = BinReader::new(payload);
+
+    let title = if strip_debug { String::new() } else { r.str()? };
+    let num_seats = r.u8()?;
+    let max_steps_guard_u32 = r.varu32()?;
+    if max_steps_guard_u32 > (u16::MAX as u32) {
+        return Err("UGBC v2 Error: max_steps_guard overflow".into());
+    }
+    let max_steps_guard = max_steps_guard_u32 as u16;
+
+    // 2. Cards
+    let n_cards = r.vec_len(4, MAX_TYPES)?;
+    let mut cards = Vec::with_capacity(n_cards);
+    for _ in 0..n_cards {
+        let id = r.u8()?;
+        let label = if strip_debug { String::new() } else { r.str()? };
+        let group = r.vars16()?;
+        let rank = r.vars16()?;
+        let count = r.u8()?;
+        let cflags = r.u8()?;
+        let score = if (cflags & (1 << 0)) != 0 {
+            r.vars16()?
+        } else {
+            0
+        };
+        let attrs = if (cflags & (1 << 1)) != 0 {
+            [r.vars16()?, r.vars16()?, r.vars16()?, r.vars16()?]
+        } else {
+            [0; 4]
+        };
+        let coords = if (cflags & (1 << 2)) != 0 {
+            [r.i8()?, r.i8()?]
+        } else {
+            [-1, -1]
+        };
+        let back_group = if (cflags & (1 << 3)) != 0 { r.u8()? } else { 0 };
+        cards.push(CardDef {
+            id,
+            label,
+            group,
+            rank,
+            coords,
+            score,
+            attrs,
+            count,
+            back_group,
+        });
+    }
+
+    // 3. Partition mode & Money
+    let partition_mode = match r.u8()? {
+        0 => PartitionMode::Independent,
+        1 => PartitionMode::AlternatingPairs,
+        2 => PartitionMode::DynamicPivotVsRest,
+        x => return Err(format!("UGBC v2 Error: invalid PartitionMode tag {}", x)),
+    };
+    let initial_balance = r.vars64()?;
+    let ante = r.vars64()?;
+    let mflags = r.u8()?;
+    let max_payout = if (mflags & (1 << 3)) != 0 {
+        Some(r.vars64()?)
+    } else {
+        None
+    };
+    let mult_cap = r.vars32()?;
+    let money = MoneyRuleSpec {
+        initial_balance,
+        ante,
+        ante_to_pot: (mflags & 1) != 0,
+        allow_negative: (mflags & 2) != 0,
+        cap_win_by_own_money: (mflags & 4) != 0,
+        max_payout,
+        mult_cap,
+    };
+
+    // 4. Dynamic card remaps
+    let wild_selector = match r.u8()? {
+        0 => WildSelector::None,
+        1 => {
+            let n = r.vec_len(1, MAX_TYPES)?;
+            let mut ids = Vec::with_capacity(n);
+            for _ in 0..n {
+                ids.push(r.u8()?);
+            }
+            WildSelector::FixedIds(ids)
+        }
+        2 => WildSelector::MatchGroupAndRankReg {
+            group: r.vars16()?,
+            reg: r.u8()?,
+        },
+        3 => WildSelector::MatchRankReg { reg: r.u8()? },
+        x => return Err(format!("UGBC v2 Error: invalid WildSelector tag {}", x)),
+    };
+    let rank_remap = match r.u8()? {
+        0 => RankRemap::None,
+        1 => RankRemap::MatchRankReg {
+            reg: r.u8()?,
+            mapped_rank: r.vars16()?,
+        },
+        x => return Err(format!("UGBC v2 Error: invalid RankRemap tag {}", x)),
+    };
+    let group_remap = match r.u8()? {
+        0 => GroupRemap::None,
+        1 => {
+            let target_group = r.vars16()?;
+            let match_group_reg = r.opt_u8()?;
+            let match_rank_reg = r.opt_u8()?;
+            let n_fr = r.vec_len(1, MAX_TYPES)?;
+            let mut fixed_ranks = Vec::with_capacity(n_fr);
+            for _ in 0..n_fr {
+                fixed_ranks.push(r.vars16()?);
+            }
+            GroupRemap::MergeToTarget {
+                target_group,
+                match_group_reg,
+                match_rank_reg,
+                fixed_ranks,
+                group_rank_boost: r.vars16()?,
+                fixed_rank_base: r.vars16()?,
+                level_rank_base: r.vars16()?,
+            }
+        }
+        x => return Err(format!("UGBC v2 Error: invalid GroupRemap tag {}", x)),
+    };
+
+    // 5. Subset & Partition patterns
+    let n_sub = r.vec_len(4, 256)?;
+    let mut subset_patterns = Vec::with_capacity(n_sub);
+    for _ in 0..n_sub {
+        let id = r.u8()?;
+        let name = if strip_debug { String::new() } else { r.str()? };
+        let macro_bucket = r.u8()?;
+        let tier = r.u8()?;
+        let kind = match r.u8()? {
+            0 => {
+                let len_min = r.u8()?;
+                let len_max = r.u8()?;
+                let tuple_size = r.u8()?;
+                let step_delta = r.u8()?;
+                let max_rank = r.vars16()?;
+                let bflags = r.u8()?;
+                let attach = match r.u8()? {
+                    0 => AttachmentSpec::None,
+                    1 => AttachmentSpec::SinglePerStep,
+                    2 => AttachmentSpec::TwoSinglesTotal,
+                    3 => AttachmentSpec::PairPerStep,
+                    4 => AttachmentSpec::TwoPairsTotal,
+                    x => return Err(format!("UGBC v2 Error: invalid AttachmentSpec tag {}", x)),
+                };
+                SubsetPatternKind::AdjacencyChain {
+                    len_min,
+                    len_max,
+                    tuple_size,
+                    step_delta,
+                    use_coords: (bflags & 1) != 0,
+                    max_rank,
+                    same_group: (bflags & 2) != 0,
+                    allow_wild: (bflags & 4) != 0,
+                    pure_only: (bflags & 8) != 0,
+                    attach,
+                }
+            }
+            1 => SubsetPatternKind::UniformTupleScale {
+                min_len: r.u8()?,
+                max_len: r.u8()?,
+                max_rank: r.vars16()?,
+                tier_base: r.u8()?,
+                tier_step: r.u8()?,
+                allow_wild: r.bool()?,
+                wild_tier_offset: r.u8()?,
+            },
+            2 => {
+                let n_req = r.vec_len(2, MAX_TYPES)?;
+                let mut required = Vec::with_capacity(n_req);
+                for _ in 0..n_req {
+                    required.push((r.u8()?, r.u8()?));
+                }
+                SubsetPatternKind::ExactMultiset { required }
+            }
+            x => return Err(format!("UGBC v2 Error: invalid SubsetPatternKind tag {}", x)),
+        };
+        subset_patterns.push(SubsetPatternSpec {
+            id,
+            name,
+            macro_bucket,
+            tier,
+            kind,
+        });
+    }
+
+    let n_part = r.vec_len(2, 64)?;
+    let mut partition_patterns = Vec::with_capacity(n_part);
+    for _ in 0..n_part {
+        let tag = r.u8()?;
+        let name = if strip_debug { String::new() } else { r.str()? };
+        let pp = match tag {
+            0 => PartitionPatternSpec::ChainTuplePlusPair {
+                name,
+                chain_groups_mask: r.u16()?,
+                allow_triplets: r.bool()?,
+                tier: r.u8()?,
+            },
+            1 => PartitionPatternSpec::UniformPairs {
+                name,
+                pair_count: r.u8()?,
+                allow_quad_as_two: r.bool()?,
+                tier: r.u8()?,
+            },
+            2 => {
+                let n_ids = r.vec_len(1, MAX_TYPES)?;
+                let mut required_ids = Vec::with_capacity(n_ids);
+                for _ in 0..n_ids {
+                    required_ids.push(r.u8()?);
+                }
+                PartitionPatternSpec::CoverSetPlusOneDup {
+                    name,
+                    required_ids,
+                    tier: r.u8()?,
+                }
+            }
+            3 => {
+                let n_ids = r.vec_len(1, MAX_TYPES)?;
+                let mut allowed_ids = Vec::with_capacity(n_ids);
+                for _ in 0..n_ids {
+                    allowed_ids.push(r.u8()?);
+                }
+                PartitionPatternSpec::DisjointDomainCover {
+                    name,
+                    allowed_ids,
+                    total_count: r.u8()?,
+                    min_coord_gap: r.u8()?,
+                    tier: r.u8()?,
+                }
+            }
+            x => {
+                return Err(format!(
+                    "UGBC v2 Error: invalid PartitionPatternSpec tag {}",
+                    x
+                ))
+            }
+        };
+        partition_patterns.push(pp);
+    }
+
+    // 6. SetupSpec
+    let shuffle_cluster_kappa = r.u8()?;
+    let deal_per_seat = u16::try_from(r.varu32()?)
+        .map_err(|_| "UGBC v2 Error: deal_per_seat overflow".to_string())?;
+    let aux0_cards = u16::try_from(r.varu32()?)
+        .map_err(|_| "UGBC v2 Error: aux0_cards overflow".to_string())?;
+    let aux1_cards = u16::try_from(r.varu32()?)
+        .map_err(|_| "UGBC v2 Error: aux1_cards overflow".to_string())?;
+    let source_tail_reserve = u16::try_from(r.varu32()?)
+        .map_err(|_| "UGBC v2 Error: source_tail_reserve overflow".to_string())?;
+
+    let n_boxes = r.vec_len(5, MAX_ZONES * 2)?;
+    let mut boxes = Vec::with_capacity(n_boxes);
+    for _ in 0..n_boxes {
+        let slot = r.u8()?;
+        let bflags = r.u8()?;
+        let sites = u16::try_from(r.varu32()?)
+            .map_err(|_| "UGBC v2 Error: box.sites overflow".to_string())?;
+        let vis_exist = read_box_vis(&mut r)?;
+        let vis_identity = read_box_vis(&mut r)?;
+        let n_edges = r.vec_len(2, 4096)?;
+        let mut edges = Vec::with_capacity(n_edges);
+        for _ in 0..n_edges {
+            let u = u16::try_from(r.varu32()?)
+                .map_err(|_| "UGBC v2 Error: edge u overflow".to_string())?;
+            let v = u16::try_from(r.varu32()?)
+                .map_err(|_| "UGBC v2 Error: edge v overflow".to_string())?;
+            edges.push((u, v));
+        }
+        let n_rays = r.vec_len(3, 4096)?;
+        let mut rays = Vec::with_capacity(n_rays);
+        for _ in 0..n_rays {
+            let u = u16::try_from(r.varu32()?)
+                .map_err(|_| "UGBC v2 Error: ray u overflow".to_string())?;
+            let v = u16::try_from(r.varu32()?)
+                .map_err(|_| "UGBC v2 Error: ray v overflow".to_string())?;
+            let dir = r.u8()?;
+            rays.push((u, v, dir));
+        }
+        boxes.push(BoxDecl {
+            slot,
+            per_seat: (bflags & 1) != 0,
+            sites,
+            ordered: (bflags & 2) != 0,
+            vis_exist,
+            vis_identity,
+            edges,
+            rays,
+        });
+    }
+
+    let n_ir = r.vec_len(2, MAX_REGS * 4)?;
+    let mut init_regs = Vec::with_capacity(n_ir);
+    for _ in 0..n_ir {
+        init_regs.push((r.u8()?, r.vars32()?));
+    }
+    let n_isv = r.vec_len(4, MAX_SEATS * MAX_SEAT_REGS * 2)?;
+    let mut init_seat_vars = Vec::with_capacity(n_isv);
+    for _ in 0..n_isv {
+        init_seat_vars.push(InitSeatVarSpec {
+            target: read_seat_target(&mut r)?,
+            reg: r.u8()?,
+            val: r.vars32()?,
+            vis: read_box_vis(&mut r)?,
+        });
+    }
+    let n_cg = r.vec_len(1, MAX_REGS)?;
+    let mut carry_global_vars = Vec::with_capacity(n_cg);
+    for _ in 0..n_cg {
+        carry_global_vars.push(r.u8()?);
+    }
+    let n_cs = r.vec_len(1, MAX_SEAT_REGS)?;
+    let mut carry_seat_vars = Vec::with_capacity(n_cs);
+    for _ in 0..n_cs {
+        carry_seat_vars.push(r.u8()?);
+    }
+    let marker_wild = match r.u8()? {
+        0 => MarkerWildSpec::None,
+        1 => MarkerWildSpec::RevealSourceTopMatchRank {
+            cyclic_next: r.bool()?,
+            min_rank: r.vars16()?,
+            max_rank: r.vars16()?,
+        },
+        x => return Err(format!("UGBC v2 Error: invalid MarkerWildSpec tag {}", x)),
+    };
+    let initial_actor = match r.u8()? {
+        0 => InitialActorPolicy::Random,
+        1 => InitialActorPolicy::FixedSeat(r.u8()?),
+        2 => InitialActorPolicy::HolderOfCard(r.u8()?),
+        x => {
+            return Err(format!(
+                "UGBC v2 Error: invalid InitialActorPolicy tag {}",
+                x
+            ))
+        }
+    };
+    let n_po = r.vec_len(1, MAX_SEATS)?;
+    let mut prior_order = Vec::with_capacity(n_po);
+    for _ in 0..n_po {
+        prior_order.push(r.u8()?);
+    }
+    let setup = SetupSpec {
+        shuffle_cluster_kappa,
+        deal_per_seat,
+        aux0_cards,
+        aux1_cards,
+        source_tail_reserve,
+        boxes,
+        init_regs,
+        init_seat_vars,
+        carry_global_vars,
+        carry_seat_vars,
+        marker_wild,
+        initial_actor,
+        prior_order,
+    };
+
+    // 7. Basic-block CFG
+    let n_blocks = r.u8()? as usize;
+    if n_blocks == 0 || n_blocks > MAX_BLOCKS {
+        return Err(format!("UGBC v2 Error: invalid block count {}", n_blocks));
+    }
+    let mut block_ids = Vec::with_capacity(n_blocks);
+    for i in 0..n_blocks {
+        if strip_debug {
+            block_ids.push(format!("B{}", i));
+        } else {
+            block_ids.push(r.str()?);
+        }
+    }
+
+    let mut blocks = Vec::with_capacity(n_blocks);
+    for i in 0..n_blocks {
+        let kind = match r.u8()? {
+            0 => BlockKind::GuardJump {
+                cond: read_guard_cond(&mut r)?,
+                set_pivot_on_true: read_opt_seat_ref(&mut r)?,
+                then_block: decode_target_v2(&block_ids, r.u8()?)?,
+                else_block: decode_target_v2(&block_ids, r.u8()?)?,
+            },
+            1 => BlockKind::KeeperOp {
+                op: read_keeper_op(&mut r)?,
+                next_block: decode_target_v2(&block_ids, r.u8()?)?,
+            },
+            2 => BlockKind::RandomOp {
+                op: read_random_op(&mut r)?,
+                next_block: decode_target_v2(&block_ids, r.u8()?)?,
+            },
+            3 => {
+                let mode = match r.u8()? {
+                    0 => PlayerScheduleMode::Single(read_seat_ref(&mut r)?),
+                    1 => PlayerScheduleMode::SimultaneousAll,
+                    x => {
+                        return Err(format!(
+                            "UGBC v2 Error: invalid PlayerScheduleMode tag {}",
+                            x
+                        ))
+                    }
+                };
+                BlockKind::PlayerSelect {
+                    mode,
+                    from_box: read_box_addr(&mut r)?,
+                    to_box: read_box_addr(&mut r)?,
+                    selector: read_item_selector(&mut r)?,
+                    vis: read_box_vis(&mut r)?,
+                    set_group_reg_from_last: r.opt_u8()?,
+                    set_pivot_to: read_opt_seat_ref(&mut r)?,
+                    record_to_seat_mask_var: r.opt_u8()?,
+                    next_block: decode_target_v2(&block_ids, r.u8()?)?,
+                }
+            }
+            4 => BlockKind::CallSub {
+                target_block: decode_target_v2(&block_ids, r.u8()?)?,
+                return_block: decode_target_v2(&block_ids, r.u8()?)?,
+                restore_actor: r.bool()?,
+            },
+            5 => BlockKind::RetSub {
+                fallback_block: decode_target_v2(&block_ids, r.u8()?)?,
+            },
+            6 => {
+                let schedule = match r.u8()? {
+                    0 => YieldSchedule::Single(read_seat_ref(&mut r)?),
+                    1 => YieldSchedule::SimultaneousAll,
+                    2 => {
+                        let origin_seat = read_seat_ref(&mut r)?;
+                        let on_all_pass_block = decode_target_v2(&block_ids, r.u8()?)?;
+                        let push_return_block = match r.u8()? {
+                            0 => None,
+                            1 => Some(decode_target_v2(&block_ids, r.u8()?)?),
+                            x => {
+                                return Err(format!(
+                                    "UGBC v2 Error: invalid push_return_block tag {}",
+                                    x
+                                ))
+                            }
+                        };
+                        YieldSchedule::PriorityInterrupt {
+                            origin_seat,
+                            on_all_pass_block,
+                            push_return_block,
+                        }
+                    }
+                    x => return Err(format!("UGBC v2 Error: invalid YieldSchedule tag {}", x)),
+                };
+                let domain = match r.u8()? {
+                    0 => YieldDomain::IntRange {
+                        min_val: read_var_operand(&mut r)?,
+                        max_val: read_var_operand(&mut r)?,
+                        step_unit: r.vars32()?,
+                        allow_pass: r.bool()?,
+                        out_var: read_var_dest(&mut r)?,
+                    },
+                    1 => {
+                        let n_opts = r.vec_len(4, 255)?;
+                        let mut options = Vec::with_capacity(n_opts);
+                        for _ in 0..n_opts {
+                            options.push(DiscreteOptionSpec {
+                                param: r.vars32()?,
+                                tier_tag: r.u8()?,
+                                min_money: r.vars64()?,
+                                min_var_gt: read_opt_var_operand(&mut r)?,
+                            });
+                        }
+                        let allow_pass = r.bool()?;
+                        let instant_max_if_card_count = match r.u8()? {
+                            0 => None,
+                            1 => Some((r.u8()?, r.u8()?)),
+                            x => {
+                                return Err(format!(
+                                    "UGBC v2 Error: invalid instant_max tag {}",
+                                    x
+                                ))
+                            }
+                        };
+                        YieldDomain::DiscreteOptions {
+                            options,
+                            allow_pass,
+                            instant_max_if_card_count,
+                            out_var: read_var_dest(&mut r)?,
+                            out_tier_var: read_opt_var_dest(&mut r)?,
+                        }
+                    }
+                    2 => YieldDomain::BoardSite {
+                        target_box: read_box_addr(&mut r)?,
+                        site_filter: read_site_filter(&mut r)?,
+                        move_from_box: read_opt_box_addr(&mut r)?,
+                        move_from_site: read_site_sel(&mut r)?,
+                        displace_to_box: read_opt_box_addr(&mut r)?,
+                        allow_pass: r.bool()?,
+                        out_site_var: read_var_dest(&mut r)?,
+                        vis: read_box_vis(&mut r)?,
+                    },
+                    3 => {
+                        let flags = r.u8()?;
+                        YieldDomain::VpuSubsetCompare {
+                            allow_pass: (flags & 1) != 0,
+                            collect_staging_score: (flags & 2) != 0,
+                        }
+                    }
+                    4 => YieldDomain::VpuPartitionTurn {
+                        allow_quad_claim: r.bool()?,
+                    },
+                    5 => {
+                        let chain_groups_mask = r.u16()?;
+                        let flags = r.u8()?;
+                        YieldDomain::VpuPartitionClaim {
+                            chain_groups_mask,
+                            chain_next_seat_only: (flags & 1) != 0,
+                            allow_triplet_claim: (flags & 2) != 0,
+                            allow_quad_claim: (flags & 4) != 0,
+                        }
+                    }
+                    6 => YieldDomain::VpuGroupTrickPlay {
+                        dominant_group: r.vars16()?,
+                    },
+                    7 => {
+                        let from_box = read_box_addr(&mut r)?;
+                        let to_box = read_box_addr(&mut r)?;
+                        let vis = read_box_vis(&mut r)?;
+                        let allow_pass = r.bool()?;
+                        let dynamic_attr_filter = match r.u8()? {
+                            0 => None,
+                            1 => Some((r.u8()?, read_var_operand(&mut r)?)),
+                            x => {
+                                return Err(format!(
+                                    "UGBC v2 Error: invalid dynamic_attr_filter tag {}",
+                                    x
+                                ))
+                            }
+                        };
+                        let n_rules = r.vec_len(2, 64)?;
+                        let mut rules = Vec::with_capacity(n_rules);
+                        for _ in 0..n_rules {
+                            rules.push(read_item_target_rule(&mut r)?);
+                        }
+                        YieldDomain::BoxItemTarget {
+                            from_box,
+                            to_box,
+                            vis,
+                            allow_pass,
+                            dynamic_attr_filter,
+                            rules,
+                            out_card_var: read_var_dest(&mut r)?,
+                            out_target_var: read_opt_var_dest(&mut r)?,
+                            out_subtarget_var: read_opt_var_dest(&mut r)?,
+                        }
+                    }
+                    x => return Err(format!("UGBC v2 Error: invalid YieldDomain tag {}", x)),
+                };
+                BlockKind::PlayerYield {
+                    schedule,
+                    domain,
+                    next_block: decode_target_v2(&block_ids, r.u8()?)?,
+                }
+            }
+            x => return Err(format!("UGBC v2 Error: invalid BlockKind tag {}", x)),
+        };
+        blocks.push(BlockSpec {
+            id: block_ids[i].clone(),
+            kind,
+        });
+    }
+
+    if r.pos != payload.len() {
+        return Err(format!(
+            "UGBC v2 Error: trailing payload bytes ({} unread of {})",
+            payload.len() - r.pos,
+            payload.len()
+        ));
+    }
+
+    Ok(RuleSpec {
+        title,
+        num_seats,
+        max_steps_guard,
+        cards,
+        partition_mode,
+        money,
+        wild_selector,
+        rank_remap,
+        group_remap,
+        subset_patterns,
+        partition_patterns,
+        setup,
+        blocks,
+    })
 }
 
 fn write_vm_action(w: &mut BinWriter, a: &VmAction) {

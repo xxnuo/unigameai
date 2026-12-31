@@ -312,7 +312,7 @@ fn emit_tactical_fillers(
         }
     }
     let cands = &mut cand_buf[..nc];
-    cands.sort_unstable_by_key(|&t| (rule.spec.cards[t as usize].score > 0, st.eff_rank[t as usize]));
+    cands.sort_unstable_by_key(|&t| (rule.cards_rom[t as usize].score > 0, st.eff_rank[t as usize]));
     let mut a_trash = base;
     let mut rem = need;
     for &t in cands.iter() {
@@ -327,7 +327,7 @@ fn emit_tactical_fillers(
         out.push(a_trash);
     }
 
-    cands.sort_unstable_by_key(|&t| (-rule.spec.cards[t as usize].score, st.eff_rank[t as usize]));
+    cands.sort_unstable_by_key(|&t| (-rule.cards_rom[t as usize].score, st.eff_rank[t as usize]));
     let mut a_pts = base;
     let mut rem2 = need;
     for &t in cands.iter() {
@@ -365,7 +365,7 @@ pub fn apply_vpu_group_trick_play(
         } else if g != play_grp {
             all_same_group = false;
         }
-        st.staging_score_acc += (rule.spec.cards[tid as usize].score as i32) * (cnt as i32);
+        st.staging_score_acc += (rule.cards_rom[tid as usize].score as i32) * (cnt as i32);
         move_cards_by_type_public(st, src, ZONE_PUBLIC, tid, cnt, pub_all);
         if let Some(ev) = ev_cards.as_deref_mut() {
             ev.push((tid, cnt));

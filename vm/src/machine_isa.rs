@@ -617,7 +617,7 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
                 write_var_dest(rule, st, gdst, grp, None, None);
             }
             if let Some(sdst) = out_score_var {
-                let sc = hit.map_or(0, |t| rule.spec.cards[t as usize].score as i32);
+                let sc = hit.map_or(0, |t| rule.cards_rom[t as usize].score as i32);
                 write_var_dest(rule, st, sdst, sc, None, None);
             }
         }
@@ -998,7 +998,7 @@ fn seat_has_partition_claim(
         return true;
     }
     if (!chain_next_seat_only || is_next) && chain_groups_mask != 0 {
-        let cdef = &rule.spec.cards[card as usize];
+        let cdef = &rule.cards_rom[card as usize];
         if cdef.group >= 0
             && (cdef.group as u16) < 16
             && (chain_groups_mask & (1u16 << cdef.group)) != 0
@@ -1419,7 +1419,7 @@ pub fn legal_actions_player_yield(
                 let tid = pm.trailing_zeros() as u8;
                 let mut a = VmAction::empty(ActionOp::TransferCards, actor);
                 a.macro_bucket = 1;
-                a.declared_key = rule.spec.cards[tid as usize].rank;
+                a.declared_key = rule.cards_rom[tid as usize].rank;
                 a.push_card(tid, 1);
                 out.push(a);
                 pm &= pm - 1;
@@ -1461,7 +1461,7 @@ pub fn legal_actions_player_yield(
             }
             let is_next = actor == next_unfinished_seat_public(st, st.interrupt_source_seat);
             if (!chain_next_seat_only || is_next) && chain_groups_mask != 0 {
-                let cdef = &rule.spec.cards[card as usize];
+                let cdef = &rule.cards_rom[card as usize];
                 if cdef.group >= 0
                     && (cdef.group as u16) < 16
                     && (chain_groups_mask & (1u16 << cdef.group)) != 0
@@ -1938,9 +1938,9 @@ fn apply_yield_domain(
                     occupied: true,
                     owner_seat: actor,
                     tier: 0,
-                    primary_key: rule.spec.cards[tid as usize].rank,
+                    primary_key: rule.cards_rom[tid as usize].rank,
                     shape_sig: 1,
-                    lead_group: rule.spec.cards[tid as usize].group,
+                    lead_group: rule.cards_rom[tid as usize].group,
                     card_count: 1,
                     single_type_id: tid,
                 };

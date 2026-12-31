@@ -348,6 +348,154 @@ impl VmState {
         }
     }
 
+    /// Copies active state from `self` into an already-initialized `dst`, touching only
+    /// `0..self.num_cards` of `instances` / `inst_feasible` and only non-empty `zone_counts` rows.
+    /// Exhaustively destructures `Self` so adding any field to `VmState` is checked at compile time.
+    /// (Empirically 1.27x-1.64x faster than by-value `*self` + stack-return in `resample_hidden_into`,
+    /// while remaining 100% safe Rust with zero uninitialized memory UB.)
+    #[inline]
+    pub fn copy_active_into(&self, dst: &mut Self) {
+        let Self {
+            num_cards,
+            source_cursor,
+            source_end,
+            instances,
+            inst_feasible,
+            zone_counts,
+            zone_presence,
+            zone_totals,
+            eff_rank,
+            eff_group,
+            wild_mask,
+            locked_mask,
+            reveal_emit_mask,
+            marker_type_id,
+            mem_slots,
+            money,
+            regs,
+            reg_vis,
+            seat_regs,
+            seat_reg_vis,
+            seat_masks,
+            box_vis_identity,
+            num_seats,
+            active_mask,
+            finished_mask,
+            eliminated_mask,
+            finish_order,
+            finish_count,
+            partition_group,
+            partition_known_mask,
+            pivot_seat,
+            emit_counts,
+            captured_scores,
+            staging_score_acc,
+            block_pc,
+            pending_mode,
+            current_seat,
+            step_dir,
+            consecutive_passes,
+            ring_probe_tried,
+            redeal_count,
+            last_action_op,
+            last_action_actor,
+            last_action_tier,
+            last_action_param,
+            barrier_pending_mask,
+            interrupt_source_seat,
+            interrupt_card_type,
+            interrupt_pending_mask,
+            interrupt_best_prio,
+            interrupt_best_action,
+            trick_plays_taken,
+            trick_leader,
+            trick_lead_group,
+            trick_tuple_size,
+            trick_chain_len,
+            trick_card_count,
+            trick_best_seat,
+            trick_best_is_dom,
+            trick_best_key,
+            frame_depth,
+            frame_stack,
+            step_count,
+            winning_group,
+            rng_state,
+        } = self;
+        let nc = (*num_cards as usize).min(MAX_CARDS);
+        dst.num_cards = *num_cards;
+        dst.source_cursor = *source_cursor;
+        dst.source_end = *source_end;
+        dst.instances[..nc].copy_from_slice(&instances[..nc]);
+        dst.inst_feasible[..nc].copy_from_slice(&inst_feasible[..nc]);
+        for z in 0..MAX_ZONES {
+            if zone_totals[z] != 0 {
+                dst.zone_counts[z] = zone_counts[z];
+            } else if dst.zone_totals[z] != 0 {
+                dst.zone_counts[z] = [0; MAX_TYPES];
+            }
+        }
+        dst.zone_presence = *zone_presence;
+        dst.zone_totals = *zone_totals;
+        dst.eff_rank = *eff_rank;
+        dst.eff_group = *eff_group;
+        dst.wild_mask = *wild_mask;
+        dst.locked_mask = *locked_mask;
+        dst.reveal_emit_mask = *reveal_emit_mask;
+        dst.marker_type_id = *marker_type_id;
+        dst.mem_slots = *mem_slots;
+        dst.money = *money;
+        dst.regs = *regs;
+        dst.reg_vis = *reg_vis;
+        dst.seat_regs = *seat_regs;
+        dst.seat_reg_vis = *seat_reg_vis;
+        dst.seat_masks = *seat_masks;
+        dst.box_vis_identity = *box_vis_identity;
+        dst.num_seats = *num_seats;
+        dst.active_mask = *active_mask;
+        dst.finished_mask = *finished_mask;
+        dst.eliminated_mask = *eliminated_mask;
+        dst.finish_order = *finish_order;
+        dst.finish_count = *finish_count;
+        dst.partition_group = *partition_group;
+        dst.partition_known_mask = *partition_known_mask;
+        dst.pivot_seat = *pivot_seat;
+        dst.emit_counts = *emit_counts;
+        dst.captured_scores = *captured_scores;
+        dst.staging_score_acc = *staging_score_acc;
+        dst.block_pc = *block_pc;
+        dst.pending_mode = *pending_mode;
+        dst.current_seat = *current_seat;
+        dst.step_dir = *step_dir;
+        dst.consecutive_passes = *consecutive_passes;
+        dst.ring_probe_tried = *ring_probe_tried;
+        dst.redeal_count = *redeal_count;
+        dst.last_action_op = *last_action_op;
+        dst.last_action_actor = *last_action_actor;
+        dst.last_action_tier = *last_action_tier;
+        dst.last_action_param = *last_action_param;
+        dst.barrier_pending_mask = *barrier_pending_mask;
+        dst.interrupt_source_seat = *interrupt_source_seat;
+        dst.interrupt_card_type = *interrupt_card_type;
+        dst.interrupt_pending_mask = *interrupt_pending_mask;
+        dst.interrupt_best_prio = *interrupt_best_prio;
+        dst.interrupt_best_action = *interrupt_best_action;
+        dst.trick_plays_taken = *trick_plays_taken;
+        dst.trick_leader = *trick_leader;
+        dst.trick_lead_group = *trick_lead_group;
+        dst.trick_tuple_size = *trick_tuple_size;
+        dst.trick_chain_len = *trick_chain_len;
+        dst.trick_card_count = *trick_card_count;
+        dst.trick_best_seat = *trick_best_seat;
+        dst.trick_best_is_dom = *trick_best_is_dom;
+        dst.trick_best_key = *trick_best_key;
+        dst.frame_depth = *frame_depth;
+        dst.frame_stack = *frame_stack;
+        dst.step_count = *step_count;
+        dst.winning_group = *winning_group;
+        dst.rng_state = *rng_state;
+    }
+
     /// Advances `self.rng_state` (SplitMix64) and derives an independent `FastRng` stream for a Nature transition.
     #[inline(always)]
     pub fn fork_rng(&mut self) -> crate::simd_ops::FastRng {

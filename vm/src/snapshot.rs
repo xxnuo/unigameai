@@ -383,20 +383,19 @@ fn sample_inclusive_i32(rng: &mut FastRng, lo: i32, hi: i32) -> i32 {
     }
 }
 
-/// Zero-cheat FOSG / Belief-SG determinization:
+/// Zero-cheat FOSG / Belief-SG determinization (in-place on a copied `VmState`):
 /// 1. Resamples all unobserved `CardInst`s with exact bipartite matching (MRV + Kuhn augmenting paths),
 ///    automatically falling back to `back_domain_masks` if an external snapshot carries conflicting
 ///    `inst_feasible` deductions, and strictly enforcing multiset particle conservation.
 /// 2. Permutes unobserved `partition_group[s]` (conserving secret role counts).
 /// 3. Re-rolls / recomputes / resets unobserved `seat_regs` and `regs` (zero hidden-register leakage).
 /// 4. Forks an independent `rng_state` for future `RandomOp` Nature transitions.
-pub fn resample_hidden_for_observer(
+fn resample_hidden_in_place(
     rule: &CompiledRule,
-    st: &VmState,
+    cloned: &mut VmState,
     observer_seat: u8,
     rng: &mut FastRng,
-) -> VmState {
-    let mut cloned = *st;
+) {
     let n_seats = cloned.num_seats as usize;
     let obs_clamped = if n_seats > 0 {
         observer_seat.min((n_seats - 1) as u8)
@@ -414,7 +413,7 @@ pub fn resample_hidden_for_observer(
         if (cloned.instances[idx].known_mask & obs_bit) == 0 {
             let z = cloned.instances[idx].zone_id;
             let t = cloned.instances[idx].type_id;
-            sub_histogram(&mut cloned, z, t, 1);
+            sub_histogram(cloned, z, t, 1);
             unknown_indices[u_len] = idx as u16;
             unknown_types[u_len] = t;
             u_len += 1;
@@ -471,7 +470,7 @@ pub fn resample_hidden_for_observer(
         cloned.instances[inst_idx].type_id = tid;
         debug_assert!((cloned.inst_feasible[inst_idx] & (1u128 << tid)) != 0);
         let z = cloned.instances[inst_idx].zone_id;
-        add_histogram(&mut cloned, z, tid, 1);
+        add_histogram(cloned, z, tid, 1);
     }
 
     // 2. Hidden Seat Partitions / Secret Roles (`partition_known_mask[s] & obs_bit == 0`)
@@ -557,7 +556,7 @@ pub fn resample_hidden_for_observer(
         }
     }
     if need_refresh_dyn {
-        crate::machine::refresh_dynamic_attrs(rule, &mut cloned);
+        crate::machine::refresh_dynamic_attrs(rule, cloned);
     }
 
     // 4. Independent Future Nature PRNG Stream + Mandatory Conservation Assertion
@@ -566,6 +565,30 @@ pub fn resample_hidden_for_observer(
         cloned.verify_conservation(&rule.expected_type_counts),
         "resample_hidden_for_observer violated particle conservation"
     );
+}
+
+/// Zero-cheat FOSG / Belief-SG determinization into a pre-allocated destination `VmState`
+/// using active-prefix copy (`copy_active_into`) to avoid copying inactive `instances`/`inst_feasible` tails.
+pub fn resample_hidden_into(
+    rule: &CompiledRule,
+    st: &VmState,
+    observer_seat: u8,
+    rng: &mut FastRng,
+    dst: &mut VmState,
+) {
+    st.copy_active_into(dst);
+    resample_hidden_in_place(rule, dst, observer_seat, rng);
+}
+
+/// Zero-cheat FOSG / Belief-SG determinization returning a newly constructed `VmState`.
+pub fn resample_hidden_for_observer(
+    rule: &CompiledRule,
+    st: &VmState,
+    observer_seat: u8,
+    rng: &mut FastRng,
+) -> VmState {
+    let mut cloned = *st;
+    resample_hidden_in_place(rule, &mut cloned, observer_seat, rng);
     cloned
 }
 
@@ -581,16 +604,15 @@ pub fn fork_determinized_worlds(
 ) -> Vec<VmState> {
     let mut rng = FastRng::from_seed(seed ^ 0xA5A5_5A5A_F0F0_0F0F);
     let obs_clamped = observer_seat.filter(|&s| s < root.num_seats);
-    let mut out = Vec::with_capacity(num_worlds);
-    for k in 0..num_worlds {
-        let mut st_k = match obs_clamped {
-            Some(s) => resample_hidden_for_observer(rule, root, s, &mut rng),
-            None => *root,
-        };
+    let mut out = vec![VmState::zeroed(); num_worlds];
+    for (k, st_k) in out.iter_mut().enumerate() {
+        match obs_clamped {
+            Some(s) => resample_hidden_into(rule, root, s, &mut rng, st_k),
+            None => root.copy_active_into(st_k),
+        }
         st_k.rng_state ^= rng
             .next_u64()
             .wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        out.push(st_k);
     }
     out
 }

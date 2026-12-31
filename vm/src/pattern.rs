@@ -1015,12 +1015,12 @@ pub fn best_partition_tier(
                 let gap = *min_coord_gap as i16;
                 if gap > 1 {
                     'gap_chk: for a in 0..p_len {
-                        let ca = &rule.spec.cards[present_ids[a]];
+                        let ca = &rule.cards_rom[present_ids[a]];
                         if ca.group < 0 || ca.coords[0] < 0 {
                             continue;
                         }
                         for &pb in &present_ids[(a + 1)..p_len] {
-                            let cb = &rule.spec.cards[pb];
+                            let cb = &rule.cards_rom[pb];
                             if cb.group == ca.group && cb.coords[0] >= 0 {
                                 let diff = (ca.coords[0] as i16 - cb.coords[0] as i16).abs();
                                 if diff < gap {
@@ -1047,7 +1047,7 @@ pub fn best_partition_tier(
                     if u >= rule.num_types || nonwild[u] > 0 {
                         continue;
                     }
-                    let cand = &rule.spec.cards[u];
+                    let cand = &rule.cards_rom[u];
                     let mut compat = true;
                     for &prev in &chosen[..c_len] {
                         if prev == u {
@@ -1055,7 +1055,7 @@ pub fn best_partition_tier(
                             break;
                         }
                         if gap > 1 && cand.group >= 0 && cand.coords[0] >= 0 {
-                            let cp = &rule.spec.cards[prev];
+                            let cp = &rule.cards_rom[prev];
                             if cp.group == cand.group && cp.coords[0] >= 0 {
                                 if (cand.coords[0] as i16 - cp.coords[0] as i16).abs() < gap {
                                     compat = false;
@@ -1200,7 +1200,7 @@ fn can_partition_tuples(
         }
     }
 
-    let card_i = &rule.spec.cards[i];
+    let card_i = &rule.cards_rom[i];
     if card_i.group >= 0
         && (card_i.group as u16) < 16
         && (chain_groups_mask & (1u16 << card_i.group)) != 0

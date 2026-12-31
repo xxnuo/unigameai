@@ -3785,4 +3785,289 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_phase3b_ugbc_v2_binary_roundtrip_v1_compat_and_active_clone() {
+        use crate::bytecode::{
+            decode_ugbc_bytes, encode_ugbc_bytes, encode_ugbc_bytes_v1, UGBC_VERSION,
+            UGBC_VERSION_V1,
+        };
+        use crate::snapshot::{compute_infoset_key, resample_hidden_for_observer, resample_hidden_into};
+        use crate::state::VmState;
+
+        // Always-on check (runs even under `--no-default-features` without ts-frontend)
+        let synth_spec = RuleSpec {
+            title: "phase3b_min".into(),
+            num_seats: 2,
+            max_steps_guard: 32,
+            cards: (0..4u8)
+                .map(|i| CardDef {
+                    id: i,
+                    label: format!("C{}", i),
+                    group: (i % 2) as i16,
+                    rank: i as i16,
+                    coords: [i as i8, -1],
+                    score: (i as i16) * 5,
+                    attrs: [i as i16, 0, 1, -1],
+                    count: 2,
+                    back_group: i % 2,
+                })
+                .collect(),
+            partition_mode: PartitionMode::Independent,
+            money: crate::money::MoneyRuleSpec::default(),
+            wild_selector: WildSelector::None,
+            rank_remap: RankRemap::None,
+            group_remap: GroupRemap::None,
+            subset_patterns: vec![],
+            partition_patterns: vec![],
+            setup: SetupSpec {
+                shuffle_cluster_kappa: 0,
+                deal_per_seat: 2,
+                aux0_cards: 0,
+                aux1_cards: 0,
+                source_tail_reserve: 0,
+                boxes: vec![],
+                init_regs: vec![(0, 7)],
+                init_seat_vars: vec![],
+                carry_global_vars: vec![0],
+                carry_seat_vars: vec![],
+                marker_wild: MarkerWildSpec::None,
+                initial_actor: InitialActorPolicy::FixedSeat(0),
+                prior_order: vec![],
+            },
+            blocks: vec![
+                BlockSpec {
+                    id: "b0".into(),
+                    kind: BlockKind::PlayerYield {
+                        schedule: YieldSchedule::Single(SeatRef::Fixed(0)),
+                        domain: YieldDomain::IntRange {
+                            min_val: VarOperand::Const(0),
+                            max_val: VarOperand::Const(3),
+                            step_unit: 1,
+                            allow_pass: true,
+                            out_var: VarDest::GlobalVar(0),
+                        },
+                        next_block: "end".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "end".into(),
+                    kind: BlockKind::KeeperOp {
+                        op: KeeperMicroOp::SetTerminal {
+                            winning_group_var: None,
+                        },
+                        next_block: "HALT".into(),
+                    },
+                },
+            ],
+        };
+        let synth_rule = CompiledRule::compile(synth_spec).unwrap();
+        let sv1 = encode_ugbc_bytes_v1(&synth_rule, true).unwrap();
+        let sv2 = encode_ugbc_bytes(&synth_rule, true).unwrap();
+        assert_eq!(u16::from_le_bytes([sv1[4], sv1[5]]), UGBC_VERSION_V1);
+        assert_eq!(u16::from_le_bytes([sv2[4], sv2[5]]), UGBC_VERSION);
+        assert!(sv2.len() < sv1.len());
+        let d1 = decode_ugbc_bytes(&sv1).unwrap();
+        let d2 = decode_ugbc_bytes(&sv2).unwrap();
+        assert_eq!(d1.canonical_ir_tokens, synth_rule.canonical_ir_tokens);
+        assert_eq!(d2.canonical_ir_tokens, synth_rule.canonical_ir_tokens);
+        let st_s = new_episode(&d2, 42);
+        let mut st_dst = VmState::zeroed();
+        let mut r1 = FastRng::from_seed(123);
+        let mut r2 = FastRng::from_seed(123);
+        let out1 = resample_hidden_for_observer(&d2, &st_s, 0, &mut r1);
+        resample_hidden_into(&d2, &st_s, 0, &mut r2, &mut st_dst);
+        assert_eq!(
+            compute_infoset_key(&d2, &out1, 0),
+            compute_infoset_key(&d2, &st_dst, 0)
+        );
+        assert_eq!(out1.zone_counts, st_dst.zone_counts);
+
+        #[cfg(feature = "ts-frontend")]
+        {
+            use crate::bytecode::strip_spec_debug_strings;
+            use crate::ffi::BatchEnv;
+            use crate::machine::step_fast;
+            use crate::server::discover_external_games;
+            use crate::snapshot::fork_determinized_worlds;
+            use crate::ts_frontend::locate_workspace_root;
+            use std::sync::Arc;
+            use std::time::Instant;
+
+            let ws = locate_workspace_root(None);
+            let all_games = discover_external_games(&ws).unwrap();
+            assert_eq!(all_games.len(), 14);
+
+            let mut total_v1_stripped = 0usize;
+            let mut total_v2_stripped = 0usize;
+            let mut total_v1_debug = 0usize;
+            let mut total_v2_debug = 0usize;
+            let mut total_v1_decode_ns = 0u128;
+            let mut total_v2_decode_ns = 0u128;
+
+            println!("=== PHASE 3B: UGBC v1 (JSON) vs v2 (Pure Binary) across 14 games ===");
+            for (key, _src, rule) in &all_games {
+                // Both stripped and unstripped v2 round-trip must be 100% structurally identical
+                for strip in [true, false] {
+                    let b_v1 = encode_ugbc_bytes_v1(rule, strip).unwrap();
+                    let b_v2 = encode_ugbc_bytes(rule, strip).unwrap();
+                    assert_eq!(u16::from_le_bytes([b_v1[4], b_v1[5]]), UGBC_VERSION_V1);
+                    assert_eq!(u16::from_le_bytes([b_v2[4], b_v2[5]]), UGBC_VERSION);
+
+                    let dec_v1 = decode_ugbc_bytes(&b_v1).unwrap();
+                    let dec_v2 = decode_ugbc_bytes(&b_v2).unwrap();
+                    assert_eq!(dec_v1.canonical_ir_tokens, rule.canonical_ir_tokens);
+                    assert_eq!(dec_v2.canonical_ir_tokens, rule.canonical_ir_tokens);
+                    assert_eq!(dec_v1.checksum64, rule.checksum64);
+                    assert_eq!(dec_v2.checksum64, rule.checksum64);
+
+                    // Exact field-by-field structural equality of RuleSpec
+                    let expected_spec = if strip {
+                        strip_spec_debug_strings(&rule.spec)
+                    } else {
+                        rule.spec.clone()
+                    };
+                    let exp_json = serde_json::to_value(&expected_spec).unwrap();
+                    let v1_json = serde_json::to_value(&dec_v1.spec).unwrap();
+                    let v2_json = serde_json::to_value(&dec_v2.spec).unwrap();
+                    assert_eq!(
+                        v2_json, exp_json,
+                        "[{}] UGBC v2 (strip={}) spec diverged from original",
+                        key, strip
+                    );
+                    assert_eq!(
+                        v1_json, exp_json,
+                        "[{}] UGBC v1 (strip={}) spec diverged from original",
+                        key, strip
+                    );
+
+                    // Tamper & trailing-byte corruption checks on v2
+                    let mut tampered = b_v2.clone();
+                    let last = tampered.len() - 1;
+                    tampered[last] ^= 0x01;
+                    assert!(decode_ugbc_bytes(&tampered).is_err());
+
+                    if strip {
+                        total_v1_stripped += b_v1.len();
+                        total_v2_stripped += b_v2.len();
+
+                        // Benchmark decode latency (50 iterations per game)
+                        let iters = 50u32;
+                        let t1 = Instant::now();
+                        for _ in 0..iters {
+                            let r = decode_ugbc_bytes(&b_v1).unwrap();
+                            std::hint::black_box(r.checksum64);
+                        }
+                        let d1_ns = t1.elapsed().as_nanos() / (iters as u128);
+
+                        let t2 = Instant::now();
+                        for _ in 0..iters {
+                            let r = decode_ugbc_bytes(&b_v2).unwrap();
+                            std::hint::black_box(r.checksum64);
+                        }
+                        let d2_ns = t2.elapsed().as_nanos() / (iters as u128);
+
+                        total_v1_decode_ns += d1_ns;
+                        total_v2_decode_ns += d2_ns;
+                        println!(
+                            "  {:24} | v1={:6}B -> v2={:5}B ({:5.1}% smaller) | decode v1={:6.1}us -> v2={:6.1}us ({:.2}x)",
+                            key,
+                            b_v1.len(),
+                            b_v2.len(),
+                            (1.0 - (b_v2.len() as f64) / (b_v1.len() as f64)) * 100.0,
+                            (d1_ns as f64) / 1000.0,
+                            (d2_ns as f64) / 1000.0,
+                            (d1_ns as f64) / (d2_ns.max(1) as f64),
+                        );
+                    } else {
+                        total_v1_debug += b_v1.len();
+                        total_v2_debug += b_v2.len();
+                    }
+                }
+            }
+            println!(
+                "  TOTAL (stripped)         | v1={:6}B -> v2={:5}B ({:5.1}% smaller) | sum_decode v1={:6.1}us -> v2={:6.1}us ({:.2}x)",
+                total_v1_stripped,
+                total_v2_stripped,
+                (1.0 - (total_v2_stripped as f64) / (total_v1_stripped as f64)) * 100.0,
+                (total_v1_decode_ns as f64) / 1000.0,
+                (total_v2_decode_ns as f64) / 1000.0,
+                (total_v1_decode_ns as f64) / (total_v2_decode_ns.max(1) as f64),
+            );
+            println!(
+                "  TOTAL (with debug)       | v1={:6}B -> v2={:5}B ({:5.1}% smaller)",
+                total_v1_debug,
+                total_v2_debug,
+                (1.0 - (total_v2_debug as f64) / (total_v1_debug as f64)) * 100.0,
+            );
+            assert!(
+                total_v2_stripped * 3 < total_v1_stripped,
+                "expected UGBC v2 stripped total ({}) to be < 1/3 of v1 JSON ({})",
+                total_v2_stripped,
+                total_v1_stripped
+            );
+
+            // Verify `copy_active_into` + `resample_hidden_into` exact bit-equivalence across card counts
+            let bench_keys = ["texas_holdem_nlh_52", "doudizhu_54", "mahjong_136", "gouji_216"];
+            for &bkey in &bench_keys {
+                let Some((_, _, rule)) = all_games.iter().find(|(k, _, _)| k == bkey) else {
+                    panic!("expected benchmark rule '{}' to exist", bkey);
+                };
+                let mut st = new_episode(rule, 20261231);
+                let mut acts = Vec::with_capacity(128);
+                let mut rng = FastRng::from_seed(42);
+                for _ in 0..4 {
+                    if st.is_terminal() {
+                        break;
+                    }
+                    legal_actions(rule, &st, &mut acts);
+                    if acts.is_empty() {
+                        break;
+                    }
+                    let a = acts[rng.next_bounded(acts.len())];
+                    let _ = step_fast(rule, &mut st, a, None);
+                }
+                let obs = st.current_seat;
+                // Seed destination with stale non-zero state from a different episode to prove
+                // `copy_active_into` clears stale non-empty `zone_counts` rows cleanly.
+                let mut dst = new_episode(rule, 999999);
+                st.copy_active_into(&mut dst);
+                assert_eq!(compute_infoset_key(rule, &dst, obs), compute_infoset_key(rule, &st, obs));
+                assert!(dst.verify_conservation(&rule.expected_type_counts));
+                assert_eq!(dst.zone_counts, st.zone_counts);
+
+                // Exact RNG-synchronized parity between `resample_hidden_for_observer` and `resample_hidden_into`
+                let mut r_a = FastRng::from_seed(9999);
+                let mut r_b = FastRng::from_seed(9999);
+                let out_a = resample_hidden_for_observer(rule, &st, obs, &mut r_a);
+                let mut out_b = new_episode(rule, 111111);
+                resample_hidden_into(rule, &st, obs, &mut r_b, &mut out_b);
+                assert_eq!(
+                    out_a.instances[..(out_a.num_cards as usize)],
+                    out_b.instances[..(out_b.num_cards as usize)]
+                );
+                assert_eq!(
+                    out_a.inst_feasible[..(out_a.num_cards as usize)],
+                    out_b.inst_feasible[..(out_b.num_cards as usize)]
+                );
+                assert_eq!(out_a.zone_counts, out_b.zone_counts);
+                assert_eq!(out_a.rng_state, out_b.rng_state);
+
+                // Verify `fork_determinized_worlds` preserves observer InfoSetKey & conservation
+                let worlds = fork_determinized_worlds(rule, &st, Some(obs), 16, 12345);
+                let base_ik = compute_infoset_key(rule, &st, obs);
+                for w in &worlds {
+                    assert_eq!(compute_infoset_key(rule, w, obs), base_ik);
+                    assert!(w.verify_conservation(&rule.expected_type_counts));
+                }
+
+                // Verify `BatchEnv::clone_determinize` works seamlessly with v2-decoded rule
+                let v2_bytes = encode_ugbc_bytes(rule, true).unwrap();
+                let v2_rule = Arc::new(decode_ugbc_bytes(&v2_bytes).unwrap());
+                let benv = BatchEnv::new(v2_rule, 1, 1024, 128, 777, false);
+                let forked = benv.clone_determinize(0, 8, obs as i8, 2000);
+                assert_eq!(forked.batch_size(), 8);
+            }
+        }
+    }
 }
