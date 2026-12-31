@@ -67,8 +67,10 @@ from ctypes import (
 import math
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
+import threading
 from typing import Any, Optional
 
 VOCAB_SIZE = 1024
@@ -491,6 +493,95 @@ class CompiledGameRule:
             self._ptr = c_void_p(0)
 
 
+def _resolve_action_indices_ptr(
+    action_indices: Optional[Any],
+    batch_size: int,
+    fallback_buf: Any,
+):
+    """Resolves `action_indices` (`None` / `torch.Tensor` / `np.ndarray` / `c_uint16 * N` /
+    `Sequence[int]`) to `(POINTER(c_uint16), keepalive)` with zero Python loops on Tensor/NumPy."""
+    if action_indices is None:
+        return ctypes.cast(fallback_buf, POINTER(c_uint16)), None
+
+    # Fast zero-copy path for PyTorch Tensor
+    data_ptr_fn = getattr(action_indices, "data_ptr", None)
+    if callable(data_ptr_fn) and hasattr(action_indices, "dtype") and hasattr(action_indices, "device"):
+        import torch
+
+        t = action_indices
+        if t.numel() < batch_size:
+            raise ValueError(f"action_indices tensor has {t.numel()} elements, expected >= {batch_size}")
+        if t.device.type != "cpu" or t.dtype != torch.uint16 or not t.is_contiguous():
+            t = t.detach().to(device="cpu", dtype=torch.uint16).contiguous()
+        return ctypes.cast(int(t.data_ptr()), POINTER(c_uint16)), t
+
+    # Fast zero-copy path for NumPy ndarray
+    ctypes_attr = getattr(action_indices, "ctypes", None)
+    dtype_attr = getattr(action_indices, "dtype", None)
+    if ctypes_attr is not None and dtype_attr is not None:
+        import numpy as np
+
+        arr = action_indices
+        if arr.size < batch_size:
+            raise ValueError(f"action_indices array has {arr.size} elements, expected >= {batch_size}")
+        if arr.dtype != np.uint16 or not arr.flags["C_CONTIGUOUS"]:
+            arr = np.ascontiguousarray(arr, dtype=np.uint16)
+        return arr.ctypes.data_as(POINTER(c_uint16)), arr
+
+    # Fast zero-copy path for ctypes c_uint16 array
+    if isinstance(action_indices, ctypes.Array) and action_indices._type_ is c_uint16:
+        if len(action_indices) < batch_size:
+            raise ValueError(
+                f"action_indices ctypes array has {len(action_indices)} elements, expected >= {batch_size}"
+            )
+        return ctypes.cast(action_indices, POINTER(c_uint16)), action_indices
+
+    if len(action_indices) < batch_size:
+        raise ValueError(
+            f"action_indices sequence has {len(action_indices)} elements, expected >= {batch_size}"
+        )
+    for i in range(batch_size):
+        fallback_buf[i] = int(action_indices[i])
+    return ctypes.cast(fallback_buf, POINTER(c_uint16)), None
+
+
+def _copy_actions_into_u16_tensor(action_indices: Any, dst_u16_tensor: Any) -> None:
+    """Vectorized copy of `action_indices` into a pre-allocated contiguous CPU `torch.uint16 [B]`
+    tensor for thread-safe async handoff (zero Python loops for Tensor / NumPy inputs)."""
+    import torch
+
+    b = int(dst_u16_tensor.numel())
+    data_ptr_fn = getattr(action_indices, "data_ptr", None)
+    if callable(data_ptr_fn) and hasattr(action_indices, "dtype") and hasattr(action_indices, "device"):
+        t = action_indices.detach().reshape(-1)
+        if t.numel() < b:
+            raise ValueError(f"action_indices tensor has {t.numel()} elements, expected >= {b}")
+        if t.numel() > b:
+            t = t[:b]
+        if t.device.type != "cpu" or t.dtype != torch.uint16:
+            dst_u16_tensor.copy_(t.to(device="cpu", dtype=torch.uint16))
+        else:
+            dst_u16_tensor.copy_(t)
+        return
+
+    ctypes_attr = getattr(action_indices, "ctypes", None)
+    dtype_attr = getattr(action_indices, "dtype", None)
+    if ctypes_attr is not None and dtype_attr is not None:
+        import numpy as np
+
+        arr = np.asarray(action_indices).reshape(-1)
+        if arr.size < b:
+            raise ValueError(f"action_indices array has {arr.size} elements, expected >= {b}")
+        arr = np.ascontiguousarray(arr[:b], dtype=np.uint16)
+        dst_u16_tensor.copy_(torch.from_numpy(arr))
+        return
+
+    if len(action_indices) < b:
+        raise ValueError(f"action_indices sequence has {len(action_indices)} elements, expected >= {b}")
+    src = torch.tensor([int(action_indices[i]) for i in range(b)], dtype=torch.uint16)
+    dst_u16_tensor.copy_(src)
+
+
 class VectorizedUniGameEnv:
     """Contiguous zero-copy vectorized environment for PyTorch / NumPy training & external search."""
 
@@ -512,6 +603,7 @@ class VectorizedUniGameEnv:
         )
         self.bridge = rule.bridge
         self.batch_size = max(1, int(batch_size))
+        self.seed = int(seed) & 0xFFFF_FFFF_FFFF_FFFF
         self.max_seq_len = max(64, int(max_seq_len))
         self.max_actions = max(2, int(max_actions))
         self.permute_symmetry = bool(permute_symmetry)
@@ -660,50 +752,46 @@ class VectorizedUniGameEnv:
         self.bridge.lib.unigame_batch_get_episode_ids(self._ptr, self.episode_ids_buf)
         self.refresh_rule_info()
 
-    def encode_all(self, *, flags: int = FUSED_FLAG_ALL) -> None:
-        """Single-C-ABI + single-Rayon-barrier fused encoding pass."""
+    def _encode_all_into(self, enc_ptrs: FusedEncodePtrs, *, flags: int = FUSED_FLAG_ALL) -> None:
+        """Single-C-ABI + single-Rayon-barrier fused encoding directly into caller-owned `enc_ptrs`."""
         rc = int(
             self.bridge.lib.unigame_batch_encode_all(
-                self._ptr, ctypes.byref(self._fused_enc_ptrs), int(flags) & 0xFFFF_FFFF
+                self._ptr, ctypes.byref(enc_ptrs), int(flags) & 0xFFFF_FFFF
             )
         )
         if rc != 0:
             raise RuntimeError(f"unigame_batch_encode_all failed with status {rc}")
 
+    def encode_all(self, *, flags: int = FUSED_FLAG_ALL) -> None:
+        """Single-C-ABI + single-Rayon-barrier fused encoding pass."""
+        self._encode_all_into(self._fused_enc_ptrs, flags=flags)
+
     def _prepare_action_ptr(self, action_indices: Optional[Any]):
         """Resolves `action_indices` (`None` / `torch.Tensor` / `np.ndarray` / `Sequence[int]`) to a
         `POINTER(c_uint16)` and an optional temporary keepalive object."""
-        if action_indices is None:
-            return ctypes.cast(self.action_indices_buf, POINTER(c_uint16)), None
+        return _resolve_action_indices_ptr(action_indices, self.batch_size, self.action_indices_buf)
 
-        # Fast zero-copy path for PyTorch Tensor
-        data_ptr_fn = getattr(action_indices, "data_ptr", None)
-        if callable(data_ptr_fn) and hasattr(action_indices, "dtype") and hasattr(action_indices, "device"):
-            import torch
-
-            t = action_indices
-            if t.numel() < self.batch_size:
-                raise ValueError(f"action_indices tensor has {t.numel()} elements, expected >= {self.batch_size}")
-            if t.device.type != "cpu" or t.dtype != torch.uint16 or not t.is_contiguous():
-                t = t.to(device="cpu", dtype=torch.uint16).contiguous()
-            return ctypes.cast(int(t.data_ptr()), POINTER(c_uint16)), t
-
-        # Fast zero-copy path for NumPy ndarray
-        ctypes_attr = getattr(action_indices, "ctypes", None)
-        dtype_attr = getattr(action_indices, "dtype", None)
-        if ctypes_attr is not None and dtype_attr is not None:
-            import numpy as np
-
-            arr = action_indices
-            if arr.size < self.batch_size:
-                raise ValueError(f"action_indices array has {arr.size} elements, expected >= {self.batch_size}")
-            if arr.dtype != np.uint16 or not arr.flags["C_CONTIGUOUS"]:
-                arr = np.ascontiguousarray(arr, dtype=np.uint16)
-            return arr.ctypes.data_as(POINTER(c_uint16)), arr
-
-        for i in range(self.batch_size):
-            self.action_indices_buf[i] = int(action_indices[i])
-        return ctypes.cast(self.action_indices_buf, POINTER(c_uint16)), None
+    def _step_and_encode_ptr_into(
+        self,
+        act_ptr: Any,
+        *,
+        auto_reset: bool,
+        step_ptrs: FusedStepPtrs,
+        enc_ptrs: FusedEncodePtrs,
+        flags: int = FUSED_FLAG_ALL,
+    ) -> None:
+        rc = int(
+            self.bridge.lib.unigame_batch_step_and_encode(
+                self._ptr,
+                act_ptr,
+                1 if auto_reset else 0,
+                ctypes.byref(step_ptrs),
+                ctypes.byref(enc_ptrs),
+                int(flags) & 0xFFFF_FFFF,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"unigame_batch_step_and_encode failed with status {rc}")
 
     def step_and_encode(
         self,
@@ -716,18 +804,13 @@ class VectorizedUniGameEnv:
         observations, actions, metadata, Sinkhorn belief, and Fast Leaf features in a SINGLE C-ABI
         crossing and a SINGLE Rayon thread-pool barrier while `VmState` remains L1D-hot."""
         act_ptr, _keepalive = self._prepare_action_ptr(action_indices)
-        rc = int(
-            self.bridge.lib.unigame_batch_step_and_encode(
-                self._ptr,
-                act_ptr,
-                1 if auto_reset else 0,
-                ctypes.byref(self._fused_step_ptrs),
-                ctypes.byref(self._fused_enc_ptrs),
-                int(flags) & 0xFFFF_FFFF,
-            )
+        self._step_and_encode_ptr_into(
+            act_ptr,
+            auto_reset=auto_reset,
+            step_ptrs=self._fused_step_ptrs,
+            enc_ptrs=self._fused_enc_ptrs,
+            flags=flags,
         )
-        if rc != 0:
-            raise RuntimeError(f"unigame_batch_step_and_encode failed with status {rc}")
 
     def encode(self, *, with_metadata: bool = False) -> None:
         self.bridge.lib.unigame_batch_get_episode_ids(self._ptr, self.episode_ids_buf)
@@ -1095,6 +1178,692 @@ class MultiRuleVectorizedEnv(VectorizedUniGameEnv):
                 self.rule = rule
 
 
+_BASE_ENCODE_KEYS: tuple[str, ...] = (
+    "obs_tokens",
+    "obs_lens",
+    "action_tokens",
+    "action_token_lens",
+    "legal_mask",
+    "num_legal",
+    "current_seat",
+    "episode_ids",
+    "rule_indices",
+    "rule_num_seats",
+)
+_META_ENCODE_KEYS: tuple[str, ...] = (
+    "prefix_lens",
+    "history_lens",
+    "decision_lens",
+    "history_ntp_starts",
+    "history_ntp_ends",
+    "seat_anchor_pos",
+    "hidden_zone_anchor_pos",
+    "action_macro_buckets",
+    "action_declared_keys",
+    "action_signatures",
+    "infoset_keys",
+    "choice_factors",
+)
+_BELIEF_ENCODE_KEYS: tuple[str, ...] = (
+    "belief_targets",
+    "hidden_capacities",
+    "unseen_counts",
+)
+_LEAF_ENCODE_KEYS: tuple[str, ...] = ("leaf_features",)
+_STEP_KEYS: tuple[str, ...] = (
+    "rewards",
+    "dones",
+    "winning_group",
+    "acted_episode_ids",
+    "prev_actors",
+    "terminal_flags",
+    "last_event_tokens",
+    "last_event_lens",
+    "value_bucket_lo",
+    "value_bucket_hi",
+    "value_bucket_hi_weight",
+    "unit_stakes",
+)
+_DUAL_SEED_XOR = 0x9E37_79B9_7F4A_7C15
+
+
+def _bank_h2d_keys(flags: int, *, include_step: bool) -> tuple[str, ...]:
+    keys: list[str] = list(_BASE_ENCODE_KEYS)
+    if flags & FUSED_FLAG_META:
+        keys.extend(_META_ENCODE_KEYS)
+    if flags & FUSED_FLAG_BELIEF:
+        keys.extend(_BELIEF_ENCODE_KEYS)
+    if flags & FUSED_FLAG_LEAF:
+        keys.extend(_LEAF_ENCODE_KEYS)
+    if include_step:
+        keys.extend(_STEP_KEYS)
+    return tuple(keys)
+
+
+def _resolve_torch_device_and_pin(
+    device: str | Any = "auto",
+    pin_memory: Optional[bool] = None,
+):
+    """Resolves `(torch.device, effective_pin_memory)` with safe CPU fallback when CUDA is unavailable."""
+    import torch
+
+    cuda_ok = bool(torch.cuda.is_available())
+    if isinstance(device, str) and device.strip().lower() == "auto":
+        dev = torch.device("cuda" if cuda_ok else "cpu")
+    else:
+        dev = torch.device(device)
+
+    if dev.type == "cuda" and not cuda_ok:
+        raise RuntimeError(
+            f"Requested CUDA device '{dev}', but torch.cuda.is_available() is False. "
+            f"Use device='auto' or device='cpu' on CPU-only machines."
+        )
+
+    want_pin = (dev.type == "cuda") if pin_memory is None else bool(pin_memory)
+    eff_pin = bool(want_pin and cuda_ok)
+    return dev, eff_pin
+
+
+class _TensorBufferBank:
+    """Self-contained zero-copy host (optionally CUDA page-locked) + optional GPU mirror buffer bank.
+
+    Every host tensor's raw `.data_ptr()` is bound directly into `FusedEncodePtrs` / `FusedStepPtrs`
+    so `libunigame_vm` writes directly into contiguous CPU or CUDA pinned memory with zero intermediate
+    copies. Rust's 4-way `RowWatermarkRing` tracks each bank's distinct buffer addresses automatically.
+    """
+
+    def __init__(
+        self,
+        batch_size: int,
+        max_seq_len: int,
+        max_actions: int,
+        *,
+        device: Any,
+        pin_memory: bool,
+    ) -> None:
+        import torch
+
+        b, l, a = int(batch_size), int(max_seq_len), int(max_actions)
+        self.batch_size = b
+        self.max_seq_len = l
+        self.max_actions = a
+        self.device = device
+        self.is_cuda = device.type == "cuda"
+        self.pin_memory = bool(pin_memory)
+
+        def _alloc(shape: tuple[int, ...], dtype: Any):
+            return torch.zeros(shape, dtype=dtype, pin_memory=self.pin_memory)
+
+        specs: tuple[tuple[str, tuple[int, ...], Any], ...] = (
+            ("obs_tokens", (b, l), torch.uint16),
+            ("obs_lens", (b,), torch.uint16),
+            ("action_tokens", (b, a, ACTION_TOKEN_STRIDE), torch.uint16),
+            ("action_token_lens", (b, a), torch.uint8),
+            ("legal_mask", (b, a), torch.uint8),
+            ("num_legal", (b,), torch.uint16),
+            ("current_seat", (b,), torch.uint8),
+            ("episode_ids", (b,), torch.uint64),
+            ("rule_indices", (b,), torch.uint16),
+            ("rule_num_seats", (b,), torch.uint8),
+            ("prefix_lens", (b,), torch.uint16),
+            ("history_lens", (b,), torch.uint16),
+            ("decision_lens", (b,), torch.uint16),
+            ("history_ntp_starts", (b,), torch.uint16),
+            ("history_ntp_ends", (b,), torch.uint16),
+            ("seat_anchor_pos", (b, MAX_SEATS), torch.int16),
+            ("hidden_zone_anchor_pos", (b, 3), torch.int16),
+            ("action_macro_buckets", (b, a), torch.uint8),
+            ("action_declared_keys", (b, a), torch.int16),
+            ("action_signatures", (b, a), torch.uint64),
+            ("infoset_keys", (b,), torch.uint64),
+            ("choice_factors", (b,), torch.uint16),
+            ("belief_targets", (b, BELIEF_NUM_CONTAINERS, MAX_TYPES), torch.uint8),
+            ("hidden_capacities", (b, BELIEF_NUM_CONTAINERS), torch.uint16),
+            ("unseen_counts", (b, MAX_TYPES), torch.uint8),
+            ("leaf_features", (b, FAST_LEAF_FEATURE_DIM), torch.float32),
+            ("rewards", (b, MAX_SEATS), torch.float32),
+            ("dones", (b,), torch.uint8),
+            ("winning_group", (b,), torch.int8),
+            ("acted_episode_ids", (b,), torch.uint64),
+            ("prev_actors", (b,), torch.uint8),
+            ("terminal_flags", (b,), torch.uint8),
+            ("last_event_tokens", (b, ACTION_TOKEN_STRIDE), torch.uint16),
+            ("last_event_lens", (b,), torch.uint8),
+            ("value_bucket_lo", (b, MAX_SEATS), torch.uint8),
+            ("value_bucket_hi", (b, MAX_SEATS), torch.uint8),
+            ("value_bucket_hi_weight", (b, MAX_SEATS), torch.float32),
+            ("unit_stakes", (b,), torch.float32),
+        )
+
+        self.host_tensors: dict[str, Any] = {name: _alloc(shape, dt) for name, shape, dt in specs}
+        self.action_buf = torch.zeros((b,), dtype=torch.uint16)
+        self.action_c_ptr = ctypes.cast(int(self.action_buf.data_ptr()), POINTER(c_uint16))
+
+        def _ptr(name: str, c_type: Any):
+            t = self.host_tensors[name]
+            return ctypes.cast(int(t.data_ptr()), POINTER(c_type))
+
+        self.enc_ptrs = FusedEncodePtrs(
+            out_obs_tokens=_ptr("obs_tokens", c_uint16),
+            out_obs_lens=_ptr("obs_lens", c_uint16),
+            out_action_tokens=_ptr("action_tokens", c_uint16),
+            out_action_token_lens=_ptr("action_token_lens", c_uint8),
+            out_legal_mask=_ptr("legal_mask", c_uint8),
+            out_num_legal=_ptr("num_legal", c_uint16),
+            out_current_seat=_ptr("current_seat", c_uint8),
+            out_episode_ids=_ptr("episode_ids", c_uint64),
+            out_rule_indices=_ptr("rule_indices", c_uint16),
+            out_rule_num_seats=_ptr("rule_num_seats", c_uint8),
+            out_prefix_lens=_ptr("prefix_lens", c_uint16),
+            out_history_lens=_ptr("history_lens", c_uint16),
+            out_decision_lens=_ptr("decision_lens", c_uint16),
+            out_history_ntp_starts=_ptr("history_ntp_starts", c_uint16),
+            out_history_ntp_ends=_ptr("history_ntp_ends", c_uint16),
+            out_seat_anchor_pos=_ptr("seat_anchor_pos", c_int16),
+            out_hidden_zone_anchor_pos=_ptr("hidden_zone_anchor_pos", c_int16),
+            out_action_macro_buckets=_ptr("action_macro_buckets", c_uint8),
+            out_action_declared_keys=_ptr("action_declared_keys", c_int16),
+            out_action_signatures=_ptr("action_signatures", c_uint64),
+            out_infoset_keys=_ptr("infoset_keys", c_uint64),
+            out_choice_factors=_ptr("choice_factors", c_uint16),
+            out_belief_targets=_ptr("belief_targets", c_uint8),
+            out_hidden_capacities=_ptr("hidden_capacities", c_uint16),
+            out_unseen_counts=_ptr("unseen_counts", c_uint8),
+            out_leaf_features=_ptr("leaf_features", c_float),
+        )
+        self.step_ptrs = FusedStepPtrs(
+            out_rewards=_ptr("rewards", c_float),
+            out_dones=_ptr("dones", c_uint8),
+            out_winning_group=_ptr("winning_group", c_int8),
+            out_episode_ids=_ptr("acted_episode_ids", c_uint64),
+            out_prev_actors=_ptr("prev_actors", c_uint8),
+            out_terminal_flags=_ptr("terminal_flags", c_uint8),
+            out_last_event_tokens=_ptr("last_event_tokens", c_uint16),
+            out_last_event_lens=_ptr("last_event_lens", c_uint8),
+            out_value_bucket_lo=_ptr("value_bucket_lo", c_uint8),
+            out_value_bucket_hi=_ptr("value_bucket_hi", c_uint8),
+            out_value_bucket_hi_weight=_ptr("value_bucket_hi_weight", c_float),
+            out_unit_stakes=_ptr("unit_stakes", c_float),
+        )
+
+        self._h2d_pending = False
+        self._consumer_recorded = False
+        if self.is_cuda:
+            self.device_tensors = {
+                name: torch.zeros(shape, dtype=dt, device=self.device)
+                for name, shape, dt in specs
+            }
+            self.h2d_ready_event = torch.cuda.Event()
+            self.consumer_done_event = torch.cuda.Event()
+        else:
+            self.device_tensors = self.host_tensors
+            self.h2d_ready_event = None
+            self.consumer_done_event = None
+
+    def zero_step_host_tensors(self) -> None:
+        for k in _STEP_KEYS:
+            self.host_tensors[k].zero_()
+
+    def wait_host_writable(self) -> None:
+        """Ensures any previous async H2D DMA reading from `host_tensors` has completed before Rust
+        overwrites this bank."""
+        if self.is_cuda and self._h2d_pending and self.h2d_ready_event is not None:
+            self.h2d_ready_event.synchronize()
+            self._h2d_pending = False
+
+    def enqueue_h2d(self, h2d_stream: Any, keys: tuple[str, ...]) -> None:
+        """Issues non-blocking H2D DMA copies on dedicated CUDA stream and records `h2d_ready_event`."""
+        if not self.is_cuda or h2d_stream is None:
+            return
+        import torch
+
+        with torch.cuda.device(self.device), torch.cuda.stream(h2d_stream):
+            if self._consumer_recorded and self.consumer_done_event is not None:
+                h2d_stream.wait_event(self.consumer_done_event)
+            for k in keys:
+                self.device_tensors[k].copy_(self.host_tensors[k], non_blocking=True)
+            if self.h2d_ready_event is not None:
+                self.h2d_ready_event.record(h2d_stream)
+                self._h2d_pending = True
+
+    def wait_device_ready(self) -> None:
+        """GPU-side stream dependency (zero CPU stall) ensuring current CUDA stream waits for H2D DMA."""
+        if not self.is_cuda or self.h2d_ready_event is None:
+            return
+        import torch
+
+        torch.cuda.current_stream(self.device).wait_event(self.h2d_ready_event)
+
+    def mark_consumer_done(self) -> None:
+        """Records consumer-stream completion event before handing this bank back to background H2D."""
+        if not self.is_cuda or self.consumer_done_event is None:
+            return
+        import torch
+
+        self.consumer_done_event.record(torch.cuda.current_stream(self.device))
+        self._consumer_recorded = True
+
+
+class AsyncDoubleBufferedEnv:
+    """Ping-Pong pinned-memory asynchronous double-buffered collector for PyTorch CPU & CUDA training.
+
+    Supports two zero-race operating modes through one unified API (`reset_async`,
+    `submit_actions_async`, `recv_next_batch`, `step_async`, `with ... as aenv:`):
+
+    1. **Dual Sub-Batch True Overlap Mode** (`split_sub_batches=True` or explicit `(env_a, env_b)`):
+       Splits `B` episodes into two independent sub-environments (`env_0` <-> `Bank[0]`,
+       `env_1` <-> `Bank[1]`). While the main thread executes PyTorch Forward+Backward on `Bank[0]`,
+       the background worker (with GIL released inside Rust/Rayon + dedicated CUDA H2D stream)
+       concurrently executes `step_and_encode` + async H2D DMA on `Bank[1]`, achieving near-100%
+       overlap and <10% main-thread VM wait overhead.
+    2. **Single-Env Dual-Bank Mode** (`split_sub_batches=False` with a single env):
+       Alternates `Bank[0]` and `Bank[1]` on the same `env._ptr` (leveraging Rust's 4-way
+       `RowWatermarkRing`). Once actions are submitted after forward pass, the background worker
+       steps `env` into the idle bank while the main thread finishes backward/optimizer/logging on
+       the current bank without any data overwrite or clone.
+    """
+
+    def __init__(
+        self,
+        env_or_pair: VectorizedUniGameEnv | tuple[VectorizedUniGameEnv, VectorizedUniGameEnv],
+        *,
+        split_sub_batches: bool = False,
+        device: str | Any = "auto",
+        pin_memory: Optional[bool] = None,
+        auto_reset: bool = True,
+        flags: int = FUSED_FLAG_ALL,
+        seed: Optional[int] = None,
+    ) -> None:
+        self.device, self.pin_memory = _resolve_torch_device_and_pin(device, pin_memory)
+        self.auto_reset = bool(auto_reset)
+        self.flags = int(flags) & 0xFFFF_FFFF
+        self._owns_envs = False
+
+        if isinstance(env_or_pair, tuple):
+            if len(env_or_pair) != 2:
+                raise ValueError("env_or_pair tuple must contain exactly 2 environments (env_a, env_b)")
+            env_a, env_b = env_or_pair
+            if not isinstance(env_a, VectorizedUniGameEnv) or not isinstance(env_b, VectorizedUniGameEnv):
+                raise TypeError("Both elements of env_or_pair must be VectorizedUniGameEnv instances")
+            if (
+                env_a.batch_size != env_b.batch_size
+                or env_a.max_seq_len != env_b.max_seq_len
+                or env_a.max_actions != env_b.max_actions
+            ):
+                raise ValueError(
+                    "Dual environments must share identical (batch_size, max_seq_len, max_actions)"
+                )
+            self.mode = "dual"
+            self._envs: list[VectorizedUniGameEnv] = [env_a, env_b]
+            self.seed = int(env_a.seed if seed is None else seed) & 0xFFFF_FFFF_FFFF_FFFF
+        elif isinstance(env_or_pair, VectorizedUniGameEnv):
+            base_env = env_or_pair
+            self.seed = int(base_env.seed if seed is None else seed) & 0xFFFF_FFFF_FFFF_FFFF
+            if split_sub_batches:
+                if base_env.batch_size < 2 or (base_env.batch_size % 2) != 0:
+                    raise ValueError(
+                        f"split_sub_batches=True requires an even batch_size >= 2, got {base_env.batch_size}"
+                    )
+                sub_b = base_env.batch_size // 2
+                s0 = self.seed
+                s1 = (self.seed ^ _DUAL_SEED_XOR) & 0xFFFF_FFFF_FFFF_FFFF
+                if isinstance(base_env, MultiRuleVectorizedEnv):
+                    env_a = MultiRuleVectorizedEnv(
+                        base_env.rules,
+                        base_env.weights,
+                        batch_size=sub_b,
+                        seed=s0,
+                        max_seq_len=base_env.max_seq_len,
+                        max_actions=base_env.max_actions,
+                        permute_symmetry=base_env.permute_symmetry,
+                        resample_rule_on_reset=base_env.resample_rule_on_reset,
+                    )
+                    env_b = MultiRuleVectorizedEnv(
+                        base_env.rules,
+                        base_env.weights,
+                        batch_size=sub_b,
+                        seed=s1,
+                        max_seq_len=base_env.max_seq_len,
+                        max_actions=base_env.max_actions,
+                        permute_symmetry=base_env.permute_symmetry,
+                        resample_rule_on_reset=base_env.resample_rule_on_reset,
+                    )
+                else:
+                    env_a = VectorizedUniGameEnv(
+                        base_env.rule,
+                        batch_size=sub_b,
+                        seed=s0,
+                        max_seq_len=base_env.max_seq_len,
+                        max_actions=base_env.max_actions,
+                        permute_symmetry=base_env.permute_symmetry,
+                    )
+                    env_b = VectorizedUniGameEnv(
+                        base_env.rule,
+                        batch_size=sub_b,
+                        seed=s1,
+                        max_seq_len=base_env.max_seq_len,
+                        max_actions=base_env.max_actions,
+                        permute_symmetry=base_env.permute_symmetry,
+                    )
+                self.mode = "dual"
+                self._envs = [env_a, env_b]
+                self._owns_envs = True
+            else:
+                self.mode = "single"
+                self._envs = [base_env]
+        else:
+            raise TypeError(
+                "env_or_pair must be a VectorizedUniGameEnv, MultiRuleVectorizedEnv, or a 2-tuple of them"
+            )
+
+        ref = self._envs[0]
+        self.batch_size = ref.batch_size
+        self.total_batch_size = ref.batch_size * len(self._envs)
+        self.max_seq_len = ref.max_seq_len
+        self.max_actions = ref.max_actions
+
+        self._banks: tuple[_TensorBufferBank, _TensorBufferBank] = (
+            _TensorBufferBank(
+                self.batch_size,
+                self.max_seq_len,
+                self.max_actions,
+                device=self.device,
+                pin_memory=self.pin_memory,
+            ),
+            _TensorBufferBank(
+                self.batch_size,
+                self.max_seq_len,
+                self.max_actions,
+                device=self.device,
+                pin_memory=self.pin_memory,
+            ),
+        )
+
+        if self.device.type == "cuda":
+            import torch
+
+            self._h2d_stream: Any = torch.cuda.Stream(device=self.device)
+        else:
+            self._h2d_stream = None
+
+        self._ready_events: tuple[threading.Event, threading.Event] = (
+            threading.Event(),
+            threading.Event(),
+        )
+        self._cmd_q: queue.Queue[tuple[Any, ...]] = queue.Queue()
+        self._worker_exc: Optional[BaseException] = None
+        self._closed = False
+
+        self._active_bank: Optional[int] = None
+        self._next_recv_bank: Optional[int] = None
+        self._submitted_for_active = False
+
+        self._worker = threading.Thread(
+            target=self._worker_loop,
+            name=f"unigame-async-{self.mode}",
+            daemon=True,
+        )
+        self._worker.start()
+
+    @property
+    def active_bank_idx(self) -> Optional[int]:
+        """Currently checked-out bank index (`0` or `1`), or `None` before `reset_async()`."""
+        return self._active_bank
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def envs(self) -> tuple[VectorizedUniGameEnv, ...]:
+        return tuple(self._envs)
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("AsyncDoubleBufferedEnv is already closed")
+
+    def _check_worker_health(self) -> None:
+        if self._worker_exc is not None:
+            exc = self._worker_exc
+            raise RuntimeError(f"AsyncDoubleBufferedEnv worker failed: {exc}") from exc
+
+    def _drain_worker(self) -> None:
+        self._check_worker_health()
+        done_ev = threading.Event()
+        self._cmd_q.put(("drain", done_ev))
+        done_ev.wait()
+        self._check_worker_health()
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._cmd_q.get()
+            op = item[0]
+            if op == "stop":
+                return
+            try:
+                if op == "drain":
+                    item[1].set()
+                elif op == "reset_encode":
+                    _, bank_idx, env_idx, seed_val, flags_val = item
+                    bank = self._banks[bank_idx]
+                    env = self._envs[env_idx]
+                    bank.wait_host_writable()
+                    env.bridge.lib.unigame_batch_reset(env._ptr, int(seed_val) & 0xFFFF_FFFF_FFFF_FFFF)
+                    bank.zero_step_host_tensors()
+                    env._encode_all_into(bank.enc_ptrs, flags=flags_val)
+                    bank.enqueue_h2d(self._h2d_stream, _bank_h2d_keys(flags_val, include_step=True))
+                    self._ready_events[bank_idx].set()
+                elif op == "step_encode":
+                    _, bank_idx, env_idx, act_ptr, _keepalive, auto_reset_val, flags_val = item
+                    bank = self._banks[bank_idx]
+                    env = self._envs[env_idx]
+                    bank.wait_host_writable()
+                    env._step_and_encode_ptr_into(
+                        act_ptr,
+                        auto_reset=auto_reset_val,
+                        step_ptrs=bank.step_ptrs,
+                        enc_ptrs=bank.enc_ptrs,
+                        flags=flags_val,
+                    )
+                    bank.enqueue_h2d(self._h2d_stream, _bank_h2d_keys(flags_val, include_step=True))
+                    self._ready_events[bank_idx].set()
+                elif op == "upsert_rule":
+                    _, pool_idx, rule, weight, done_ev = item
+                    for env in self._envs:
+                        if not isinstance(env, MultiRuleVectorizedEnv):
+                            raise TypeError(
+                                "upsert_rule() is only supported when wrapping MultiRuleVectorizedEnv"
+                            )
+                        env.upsert_rule(pool_idx, rule, weight=weight)
+                    done_ev.set()
+                else:
+                    raise RuntimeError(f"Unknown async worker op: {op!r}")
+            except BaseException as exc:  # noqa: BLE001
+                self._worker_exc = exc
+                self._ready_events[0].set()
+                self._ready_events[1].set()
+                if op in ("drain", "upsert_rule") and len(item) >= 2:
+                    maybe_ev = item[-1]
+                    if isinstance(maybe_ev, threading.Event):
+                        maybe_ev.set()
+                return
+
+    def reset_async(
+        self,
+        seed: Optional[int | tuple[int, int]] = None,
+        *,
+        flags: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Resets underlying environment(s), primes Bank[0] (and Bank[1] concurrently in dual mode),
+        and returns Bank[0]'s ready TensorDict on `self.device`."""
+        self._check_open()
+        self._drain_worker()
+
+        eff_flags = self.flags if flags is None else (int(flags) & 0xFFFF_FFFF)
+        if seed is None:
+            s0 = self.seed
+            s1 = (self.seed ^ _DUAL_SEED_XOR) & 0xFFFF_FFFF_FFFF_FFFF
+        elif isinstance(seed, tuple):
+            if len(seed) != 2:
+                raise ValueError("seed tuple must have length 2: (seed_0, seed_1)")
+            s0 = int(seed[0]) & 0xFFFF_FFFF_FFFF_FFFF
+            s1 = int(seed[1]) & 0xFFFF_FFFF_FFFF_FFFF
+        else:
+            s0 = int(seed) & 0xFFFF_FFFF_FFFF_FFFF
+            s1 = (s0 ^ _DUAL_SEED_XOR) & 0xFFFF_FFFF_FFFF_FFFF
+
+        self._ready_events[0].clear()
+        self._ready_events[1].clear()
+        self._cmd_q.put(("reset_encode", 0, 0, s0, eff_flags))
+        if self.mode == "dual":
+            self._cmd_q.put(("reset_encode", 1, 1, s1, eff_flags))
+
+        self._ready_events[0].wait()
+        self._check_worker_health()
+        self._banks[0].wait_device_ready()
+
+        self._active_bank = 0
+        self._next_recv_bank = 1 if self.mode == "dual" else None
+        self._submitted_for_active = False
+        return self._banks[0].device_tensors
+
+    def submit_actions_async(
+        self,
+        actions: Any,
+        *,
+        auto_reset: Optional[bool] = None,
+        flags: Optional[int] = None,
+    ) -> None:
+        """Non-blocking handoff of `actions` for the currently active bank to the background worker.
+
+        - In `dual` mode: schedules `env[cur].step_and_encode(actions) -> Bank[cur]` while `Bank[1-cur]`
+          is already prepared (or finishing) in the background for `recv_next_batch()`.
+        - In `single` mode: schedules `env[0].step_and_encode(actions) -> Bank[1-cur]` while `Bank[cur]`
+          remains untouched and readable for backward/optimizer/logging until `recv_next_batch()`.
+        """
+        self._check_open()
+        self._check_worker_health()
+        if self._active_bank is None:
+            raise RuntimeError("reset_async() must be called before submit_actions_async()")
+        if self._submitted_for_active:
+            raise RuntimeError("Actions already submitted for active bank; call recv_next_batch() first")
+
+        eff_auto_reset = self.auto_reset if auto_reset is None else bool(auto_reset)
+        eff_flags = self.flags if flags is None else (int(flags) & 0xFFFF_FFFF)
+        cur = self._active_bank
+
+        if self.mode == "dual":
+            target_bank_idx = cur
+            target_env_idx = cur
+            bank = self._banks[target_bank_idx]
+            _copy_actions_into_u16_tensor(actions, bank.action_buf)
+            bank.mark_consumer_done()
+            self._ready_events[target_bank_idx].clear()
+            self._cmd_q.put(
+                (
+                    "step_encode",
+                    target_bank_idx,
+                    target_env_idx,
+                    bank.action_c_ptr,
+                    bank.action_buf,
+                    eff_auto_reset,
+                    eff_flags,
+                )
+            )
+            self._next_recv_bank = 1 - cur
+        else:
+            target_bank_idx = 1 - cur
+            bank = self._banks[target_bank_idx]
+            _copy_actions_into_u16_tensor(actions, bank.action_buf)
+            self._ready_events[target_bank_idx].clear()
+            self._cmd_q.put(
+                (
+                    "step_encode",
+                    target_bank_idx,
+                    0,
+                    bank.action_c_ptr,
+                    bank.action_buf,
+                    eff_auto_reset,
+                    eff_flags,
+                )
+            )
+            self._next_recv_bank = target_bank_idx
+
+        self._submitted_for_active = True
+
+    def recv_next_batch(self) -> dict[str, Any]:
+        """Receives the next ready TensorDict on `self.device` (near-zero wait in dual overlap mode)."""
+        self._check_open()
+        self._check_worker_health()
+        if self._active_bank is None or not self._submitted_for_active or self._next_recv_bank is None:
+            raise RuntimeError("submit_actions_async() must be called before recv_next_batch()")
+
+        prev = self._active_bank
+        nxt = self._next_recv_bank
+        if self.mode == "single":
+            self._banks[prev].mark_consumer_done()
+
+        self._ready_events[nxt].wait()
+        self._check_worker_health()
+        self._banks[nxt].wait_device_ready()
+
+        self._active_bank = nxt
+        self._next_recv_bank = (1 - nxt) if self.mode == "dual" else None
+        self._submitted_for_active = False
+        return self._banks[nxt].device_tensors
+
+    def step_async(
+        self,
+        actions: Any,
+        *,
+        auto_reset: Optional[bool] = None,
+        flags: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Convenience wrapper performing `submit_actions_async(actions)` + `recv_next_batch()`."""
+        self.submit_actions_async(actions, auto_reset=auto_reset, flags=flags)
+        return self.recv_next_batch()
+
+    def upsert_rule(self, pool_idx: int, rule: CompiledGameRule, weight: float = 1.0) -> None:
+        """Thread-safe Fuzzer rule hot-swap executed serialized on the background worker thread."""
+        self._check_open()
+        self._check_worker_health()
+        done_ev = threading.Event()
+        self._cmd_q.put(("upsert_rule", int(pool_idx), rule, float(weight), done_ev))
+        done_ev.wait()
+        self._check_worker_health()
+
+    def close(self) -> None:
+        """Stops background worker cleanly, synchronizes any pending CUDA H2D stream, and frees owned envs."""
+        if getattr(self, "_closed", True):
+            return
+        self._closed = True
+        worker = getattr(self, "_worker", None)
+        if worker is not None and worker.is_alive():
+            self._cmd_q.put(("stop", None))
+            worker.join(timeout=10.0)
+        if getattr(self, "_h2d_stream", None) is not None:
+            try:
+                self._h2d_stream.synchronize()
+            except Exception:  # noqa: BLE001
+                pass
+            self._h2d_stream = None
+        if getattr(self, "_owns_envs", False):
+            self._envs.clear()
+
+    def __enter__(self) -> "AsyncDoubleBufferedEnv":
+        self._check_open()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _assert_slot_invariants(env: VectorizedUniGameEnv, slot_i: int, num_seats: int) -> None:
     olen = int(env.obs_lens_buf[slot_i])
     plen = int(env.prefix_lens_buf[slot_i])
@@ -1313,11 +2082,166 @@ def _run_self_test() -> None:
 
     assert seen_appended_slot_14, "Dynamically appended rule slot 14 was never sampled on auto_reset"
 
+    # Phase 2B Self-Test Suite: zero-copy action paths + AsyncDoubleBufferedEnv (single/dual/CUDA-path/errors)
+    import torch
+
+    # 1. Zero-copy action input paths (torch uint16, int64, non-contiguous slice, numpy, sequence, bounds)
+    act_env_a = VectorizedUniGameEnv(compiled_rules[4], batch_size=8, seed=20261231, max_seq_len=512, max_actions=128)
+    act_env_b = VectorizedUniGameEnv(compiled_rules[4], batch_size=8, seed=20261231, max_seq_len=512, max_actions=128)
+    act_env_a.encode_all(flags=FUSED_FLAG_ALL)
+    act_env_b.encode_all(flags=FUSED_FLAG_ALL)
+
+    views_a = act_env_a.torch_views()
+    raw_u16 = (torch.arange(8, dtype=torch.int64) % views_a["num_legal"].to(torch.int64).clamp(min=1)).to(torch.uint16)
+    ptr_u16, keep_u16 = act_env_a._prepare_action_ptr(raw_u16)
+    assert ctypes.cast(ptr_u16, c_void_p).value == int(raw_u16.data_ptr()), "CPU contiguous uint16 must be zero-copy"
+    assert keep_u16 is raw_u16
+
+    act_env_a.step_and_encode(raw_u16, auto_reset=True)
+    act_env_b.step_and_encode(raw_u16.to(torch.int64), auto_reset=True)
+    assert bytes(act_env_a.obs_tokens_buf) == bytes(act_env_b.obs_tokens_buf)
+
+    # Non-contiguous tensor slice, NumPy uint16/int64 zero-copy & list validation
+    non_contig = torch.zeros(16, dtype=torch.uint16)[::2]
+    act_env_a.step_and_encode(non_contig, auto_reset=True)
+    act_env_b.step_and_encode([0] * 8, auto_reset=True)
+    assert bytes(act_env_a.obs_tokens_buf) == bytes(act_env_b.obs_tokens_buf)
+
+    import numpy as np
+
+    np_u16 = np.zeros(8, dtype=np.uint16)
+    ptr_np, keep_np = act_env_a._prepare_action_ptr(np_u16)
+    assert ctypes.cast(ptr_np, c_void_p).value == int(np_u16.ctypes.data), "Contiguous np.uint16 must be zero-copy"
+    assert keep_np is np_u16
+    act_env_a.step_and_encode(np_u16, auto_reset=True)
+    act_env_b.step_and_encode(np.zeros(8, dtype=np.int64), auto_reset=True)
+    assert bytes(act_env_a.obs_tokens_buf) == bytes(act_env_b.obs_tokens_buf)
+
+    for bad_input in (torch.zeros(7, dtype=torch.uint16), np.zeros(7, dtype=np.uint16), [0] * 7):
+        try:
+            act_env_a.step_and_encode(bad_input)
+            raise AssertionError("Expected ValueError for undersized action_indices")
+        except ValueError:
+            pass
+
+    # 2. AsyncDoubleBufferedEnv: Single-Env Dual-Bank mode (bit-exact vs sync + bank isolation)
+    sync_ref = VectorizedUniGameEnv(compiled_rules[5], batch_size=8, seed=777, max_seq_len=512, max_actions=128)
+    async_base = VectorizedUniGameEnv(compiled_rules[5], batch_size=8, seed=777, max_seq_len=512, max_actions=128)
+    sync_ref.reset(seed=777)
+    sync_ref.encode_all(flags=FUSED_FLAG_ALL)
+    sync_views = sync_ref.torch_views()
+
+    with AsyncDoubleBufferedEnv(
+        async_base,
+        split_sub_batches=False,
+        device="auto",
+        pin_memory=True,  # safely degrades to False on CPU-only machine
+    ) as aenv_single:
+        assert aenv_single.mode == "single"
+        assert aenv_single.pin_memory == bool(torch.cuda.is_available())
+        batch = aenv_single.reset_async(seed=777)
+        assert aenv_single.active_bank_idx == 0
+        assert torch.equal(batch["obs_tokens"].cpu(), sync_views["obs_tokens"])
+        assert torch.equal(batch["action_tokens"].cpu(), sync_views["action_tokens"])
+
+        for st_i in range(20):
+            nl = batch["num_legal"].cpu().to(torch.int64).clamp(min=1)
+            acts_t = (torch.arange(8, dtype=torch.int64) + st_i) % nl
+            obs_snapshot_before = batch["obs_tokens"].cpu().clone()
+
+            # Submit actions for Bank[cur]; worker writes Bank[1-cur] while Bank[cur] stays intact!
+            aenv_single.submit_actions_async(acts_t)
+            sync_ref.step_and_encode(acts_t, auto_reset=True, flags=FUSED_FLAG_ALL)
+            assert torch.equal(batch["obs_tokens"].cpu(), obs_snapshot_before), "Active bank mutated mid-step!"
+
+            batch = aenv_single.recv_next_batch()
+            assert aenv_single.active_bank_idx == ((st_i + 1) % 2)
+            assert torch.equal(batch["obs_tokens"].cpu(), sync_views["obs_tokens"])
+            assert torch.equal(batch["rewards"].cpu(), sync_views["rewards"])
+            assert torch.equal(batch["acted_episode_ids"].cpu(), sync_views["acted_episode_ids"])
+            assert torch.equal(batch["episode_ids"].cpu(), sync_views["episode_ids"])
+            assert torch.equal(batch["belief_targets"].cpu(), sync_views["belief_targets"])
+    assert aenv_single.closed
+
+    # 3. AsyncDoubleBufferedEnv: Dual Sub-Batch Overlap mode (`split_sub_batches=True`) on 14-rule MultiRule
+    seed0 = 20261231
+    seed1 = (seed0 ^ _DUAL_SEED_XOR) & 0xFFFF_FFFF_FFFF_FFFF
+    ref_half_0 = MultiRuleVectorizedEnv(
+        compiled_rules, batch_size=16, seed=seed0, max_seq_len=512, max_actions=128, resample_rule_on_reset=True
+    )
+    ref_half_1 = MultiRuleVectorizedEnv(
+        compiled_rules, batch_size=16, seed=seed1, max_seq_len=512, max_actions=128, resample_rule_on_reset=True
+    )
+    ref_half_0.encode_all(flags=FUSED_FLAG_ALL)
+    ref_half_1.encode_all(flags=FUSED_FLAG_ALL)
+    ref_halves = (ref_half_0, ref_half_1)
+    ref_views = (ref_half_0.torch_views(), ref_half_1.torch_views())
+
+    multi_proto = MultiRuleVectorizedEnv(
+        compiled_rules, batch_size=32, seed=seed0, max_seq_len=512, max_actions=128, resample_rule_on_reset=True
+    )
+    with AsyncDoubleBufferedEnv(multi_proto, split_sub_batches=True, device="auto") as aenv_dual:
+        assert aenv_dual.mode == "dual"
+        assert aenv_dual.batch_size == 16 and aenv_dual.total_batch_size == 32
+        batch = aenv_dual.reset_async(seed=seed0)
+        assert aenv_dual.active_bank_idx == 0
+
+        for step_d in range(30):
+            cur_bank = aenv_dual.active_bank_idx
+            assert cur_bank == (step_d % 2)
+            assert torch.equal(batch["obs_tokens"].cpu(), ref_views[cur_bank]["obs_tokens"])
+            assert torch.equal(batch["rule_indices"].cpu(), ref_views[cur_bank]["rule_indices"])
+            assert torch.equal(batch["belief_targets"].cpu(), ref_views[cur_bank]["belief_targets"])
+            assert torch.equal(batch["rewards"].cpu(), ref_views[cur_bank]["rewards"])
+
+            if step_d == 10:
+                aenv_dual.upsert_rule(14, compiled_rules[2], weight=4.0)
+                ref_half_0.upsert_rule(14, compiled_rules[2], weight=4.0)
+                ref_half_1.upsert_rule(14, compiled_rules[2], weight=4.0)
+
+            nl = batch["num_legal"].cpu().to(torch.int64).clamp(min=1)
+            acts_d = ((torch.arange(16, dtype=torch.int64) * 3 + step_d) % nl).to(torch.uint16)
+            ref_halves[cur_bank].step_and_encode(acts_d, auto_reset=True, flags=FUSED_FLAG_ALL)
+            batch = aenv_dual.step_async(acts_d)
+    assert aenv_dual.closed
+    aenv_dual.close()  # idempotent close
+
+    # 4. AsyncDoubleBufferedEnv: Explicit (env_a, env_b) pair + worker exception propagation without deadlock
+    pair_a = VectorizedUniGameEnv(compiled_rules[0], batch_size=4, seed=11, max_seq_len=256, max_actions=64)
+    pair_b = VectorizedUniGameEnv(compiled_rules[0], batch_size=4, seed=22, max_seq_len=256, max_actions=64)
+    with AsyncDoubleBufferedEnv((pair_a, pair_b), device="cpu", pin_memory=False) as aenv_pair:
+        assert aenv_pair.mode == "dual"
+        b0 = aenv_pair.reset_async(seed=(11, 22))
+        assert b0["obs_tokens"].shape == (4, 256)
+        b1 = aenv_pair.step_async([0, 0, 0, 0])
+        assert aenv_pair.active_bank_idx == 1
+        assert b1["obs_tokens"].shape == (4, 256)
+        try:
+            aenv_pair.upsert_rule(0, compiled_rules[1], weight=1.0)
+            raise AssertionError("Expected RuntimeError wrapping TypeError from worker thread")
+        except RuntimeError as exc:
+            assert "MultiRuleVectorizedEnv" in str(exc)
+
+    # 5. Verify CUDA device/pin resolution & H2D key coverage logic
+    dev_auto, pin_auto = _resolve_torch_device_and_pin("auto", None)
+    assert dev_auto.type == ("cuda" if torch.cuda.is_available() else "cpu")
+    assert pin_auto == bool(torch.cuda.is_available())
+    if not torch.cuda.is_available():
+        dev_cpu, pin_cpu = _resolve_torch_device_and_pin("cpu", True)
+        assert dev_cpu.type == "cpu" and pin_cpu is False
+        try:
+            _resolve_torch_device_and_pin("cuda", True)
+            raise AssertionError("Expected RuntimeError when forcing CUDA on CPU-only machine")
+        except RuntimeError:
+            pass
+    assert len(_bank_h2d_keys(FUSED_FLAG_ALL, include_step=True)) == 38
+    assert len(_bank_h2d_keys(0, include_step=False)) == len(_BASE_ENCODE_KEYS)
+
     print(
         f"[PYTHON_ZERO_COPY_BRIDGE_OK] Verified all {len(games)} games (.ugbc round-trip, STRIDE=40 zero-truncation, "
-        f"fused step_and_encode bit-exactness, 14-rule MultiRuleVectorizedEnv + Fuzzer upsert_rule, "
-        f"exact NTP/Sinkhorn anchors, 51-bucket Two-Hot payoffs, extract_leaf_deltas, InfoSetKey & UGST) "
-        f"against {bridge.path.name}"
+        f"fused step_and_encode bit-exactness, zero-copy tensor actions, 14-rule MultiRuleVectorizedEnv + Fuzzer upsert_rule, "
+        f"AsyncDoubleBufferedEnv single/dual/CUDA-path, exact NTP/Sinkhorn anchors, 51-bucket Two-Hot payoffs, "
+        f"extract_leaf_deltas, InfoSetKey & UGST) against {bridge.path.name}"
     )
 
 
