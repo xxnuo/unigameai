@@ -936,7 +936,12 @@ def audit_multi_rule_fused_14(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="UniGame-VM real training-ground benchmark & integrity audit")
-    parser.add_argument("--out", type=str, required=True, help="Path to write JSON benchmark report")
+    parser.add_argument(
+        "--out",
+        type=str,
+        default="",
+        help="Optional path to write JSON benchmark report (omitted -> print summary only)",
+    )
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--max-seq-len", type=int, default=1024)
     parser.add_argument("--max-actions", type=int, default=256)
@@ -1044,11 +1049,13 @@ def main() -> None:
         "multi_rule_data_integrity_audit": multi_rule_integrity,
     }
 
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    print(f"[BENCH_TRAINING_GROUND] Wrote Phase 2 report to {out_path}")
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"[BENCH_TRAINING_GROUND] Wrote v1.4.0 report to {out_path}")
+    else:
+        print("[BENCH_TRAINING_GROUND] Summary (stdout only; pass --out <path> to save JSON)")
     for k in TYPICAL_RULES:
         vf = single_rule_fused[k]
         vl = single_rule_vm[k]

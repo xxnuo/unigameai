@@ -1714,6 +1714,8 @@ class AsyncDoubleBufferedEnv:
         and returns Bank[0]'s ready TensorDict on `self.device`."""
         self._check_open()
         self._drain_worker()
+        if self._active_bank is not None:
+            self._banks[self._active_bank].mark_consumer_done()
 
         eff_flags = self.flags if flags is None else (int(flags) & 0xFFFF_FFFF)
         if seed is None:

@@ -967,10 +967,11 @@ def main() -> None:
                 )
                 batch = aenv.step_async(acts_pre)
 
+        hot_swap_step = max(1, min(100, args.steps // 2))
         t_start = time.perf_counter()
         for step in range(args.steps):
-            # Mid-run live Fuzzer hot-swap at step 100
-            if step == 100:
+            # Mid-run live Fuzzer hot-swap (step 100 for default 200 steps; adaptive for smaller --steps)
+            if step == hot_swap_step:
                 aenv.upsert_rule(15, fuzz_rule_c, weight=3.0)
                 hot_swapped = True
 
@@ -1303,7 +1304,7 @@ def main() -> None:
         "e2e_train_samples_per_sec": total_env_steps / max(elapsed_s, 1e-9),
         "num_rules_pool": 16,
         "unique_rule_slots_trained": len(rules_seen_total),
-        "hot_swap_step": 100,
+        "hot_swap_step": hot_swap_step,
         "post_swap_slot15_hits": post_swap_slot15_hits,
         "total_terminals": total_terminals,
         "total_backfilled_transitions": total_backfilled_transitions,
@@ -1341,7 +1342,7 @@ def main() -> None:
     print(
         f"[UNICARDLM_SMOKE_TRAIN_OK] {args.steps} AdamW steps ({total_env_steps} env-steps, "
         f"{report['e2e_train_samples_per_sec']:.1f} samples/s on {device}, {elapsed_s:.2f}s) | "
-        f"14+2 rules (seen={len(rules_seen_total)}, hot-swap@100 hits={post_swap_slot15_hits}) | "
+        f"14+2 rules (seen={len(rules_seen_total)}, hot-swap@{hot_swap_step} hits={post_swap_slot15_hits}) | "
         f"total_loss: {first40_total:.4f} -> {last40_total:.4f} (-{report['loss_summary']['total_drop_pct']:.1f}%) | "
         f"sup_loss: {first40_sup:.4f} -> {last40_sup:.4f} (-{report['loss_summary']['supervised_drop_pct']:.1f}%) | "
         f"sinkhorn_err(row={max_sinkhorn_row_err:.2e}, col={max_sinkhorn_col_err:.2e}) | "
