@@ -262,6 +262,9 @@ class UniGameLib:
         lib.unigame_rule_checksum64.argtypes = [c_void_p]
         lib.unigame_rule_checksum64.restype = c_uint64
 
+        lib.unigame_rule_verify_fuzz_safe.argtypes = [c_void_p, c_uint32, c_size_t]
+        lib.unigame_rule_verify_fuzz_safe.restype = c_int32
+
         lib.unigame_rule_probe.argtypes = [c_void_p, POINTER(c_float)]
         lib.unigame_rule_probe.restype = None
 
@@ -485,6 +488,19 @@ class CompiledGameRule:
         )
         assert written == needed
         return bytes(out)
+
+    def verify_fuzz_safe(self, probe_episodes: int = 8, max_actions_cap: int = 4096) -> bool:
+        """Verifies static bytecode safety and runs `probe_episodes` micro-sandbox admission rollouts
+        enforcing `legal_actions <= max_actions_cap`, zero non-yielding infinite loops, particle
+        conservation, and zero-sum `MoneyLedger` accounting."""
+        if int(probe_episodes) <= 0 or int(max_actions_cap) <= 0:
+            return False
+        rc = int(
+            self.bridge.lib.unigame_rule_verify_fuzz_safe(
+                self._ptr, int(probe_episodes), int(max_actions_cap)
+            )
+        )
+        return rc == 0
 
     def __del__(self) -> None:
         ptr = getattr(self, "_ptr", None)
@@ -935,6 +951,19 @@ class VectorizedUniGameEnv:
         written = int(self.bridge.lib.unigame_batch_save_slot(self._ptr, int(slot_idx), out, needed))
         assert written == needed
         return bytes(out)
+
+    def verify_fuzz_safe(self, probe_episodes: int = 8, max_actions_cap: int = 4096) -> bool:
+        """Verifies static bytecode safety and runs `probe_episodes` micro-sandbox admission rollouts
+        enforcing `legal_actions <= max_actions_cap`, zero non-yielding infinite loops, particle
+        conservation, and zero-sum `MoneyLedger` accounting."""
+        if int(probe_episodes) <= 0 or int(max_actions_cap) <= 0:
+            return False
+        rc = int(
+            self.bridge.lib.unigame_rule_verify_fuzz_safe(
+                self._ptr, int(probe_episodes), int(max_actions_cap)
+            )
+        )
+        return rc == 0
 
     def load_slot(self, slot_idx: int, snapshot_bytes: bytes | bytearray) -> None:
         """Restores `slot_idx` from a `UGST` binary snapshot."""
@@ -1936,15 +1965,21 @@ def _run_self_test() -> None:
 
     games = sorted((vm_dir / "games").glob("*.ts"))
     assert len(games) == 14, f"Expected 14 games, found {len(games)}"
+    assert int(bridge.lib.unigame_rule_verify_fuzz_safe(c_void_p(0), 8, 4096)) == -1
     compiled_rules: list[CompiledGameRule] = []
 
     for gpath in games:
         rule_ts = CompiledGameRule(gpath, bridge=bridge)
+        assert rule_ts.verify_fuzz_safe(probe_episodes=8, max_actions_cap=4096), (
+            f"Canonical game {gpath.name} failed verify_fuzz_safe"
+        )
         ugbc_blob = rule_ts.to_ugbc(strip_debug=True)
         assert ugbc_blob[:4] == b"UGBC", "Missing UGBC magic header"
         # Reload exclusively from stripped zero-string `.ugbc` binary image!
         rule = CompiledGameRule(ugbc_blob, virtual_name=f"{gpath.stem}.ugbc", bridge=bridge)
         assert rule.checksum64 == rule_ts.checksum64 and rule.checksum64 != 0
+        assert rule.verify_fuzz_safe(probe_episodes=8, max_actions_cap=4096)
+        assert not rule.verify_fuzz_safe(probe_episodes=0, max_actions_cap=4096)
         assert rule.num_seats == rule_ts.num_seats and rule.total_cards == rule_ts.total_cards
         compiled_rules.append(rule)
 
@@ -2236,6 +2271,31 @@ def _run_self_test() -> None:
             pass
     assert len(_bank_h2d_keys(FUSED_FLAG_ALL, include_step=True)) == 38
     assert len(_bank_h2d_keys(0, include_step=False)) == len(_BASE_ENCODE_KEYS)
+
+    # 6. Phase 3A Fuzzer admission gate & shared-history 64-particle `clone_determinize` self-tests
+    #    - `doudizhu_54` opening hand has > 40 legal moves -> must be rejected if `max_actions_cap=4`!
+    ddz_rule = next(r for g, r in zip(games, compiled_rules) if g.stem == "doudizhu_54")
+    assert not ddz_rule.verify_fuzz_safe(probe_episodes=4, max_actions_cap=4), (
+        "verify_fuzz_safe must reject rule exceeding max_actions_cap"
+    )
+    det_base = VectorizedUniGameEnv(ddz_rule, batch_size=2, seed=20261231, max_seq_len=1024, max_actions=128)
+    det_base.encode_all(flags=FUSED_FLAG_ALL)
+    for _ in range(6):
+        pick0 = min(1, max(0, int(det_base.num_legal_buf[0]) - 1))
+        det_base.step_and_encode([pick0, 0], auto_reset=True, flags=FUSED_FLAG_ALL)
+    obs_actor = int(det_base.current_seat_buf[0])
+    root_ik64 = int(det_base.infoset_keys_buf[0])
+    det64 = det_base.clone_determinize(0, 64, observer_seat=obs_actor, seed=998877)
+    det64.encode_all(flags=FUSED_FLAG_ALL)
+    base_hist_len = int(det_base.history_lens_buf[0])
+    assert base_hist_len > 1
+    for p_i in range(64):
+        assert int(det64.infoset_keys_buf[p_i]) == root_ik64
+        assert int(det64.history_lens_buf[p_i]) == base_hist_len
+        _assert_slot_invariants(det64, p_i, ddz_rule.num_seats)
+    det64.step_and_encode([0] * 64, auto_reset=True, flags=FUSED_FLAG_ALL)
+    for p_i in range(64):
+        _assert_slot_invariants(det64, p_i, ddz_rule.num_seats)
 
     print(
         f"[PYTHON_ZERO_COPY_BRIDGE_OK] Verified all {len(games)} games (.ugbc round-trip, STRIDE=40 zero-truncation, "

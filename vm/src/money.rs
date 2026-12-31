@@ -343,12 +343,15 @@ impl MoneyLedger {
     }
 
     /// Verifies exact zero-sum accounting conservation (`sum(net_delta[0..N]) + pot + rake_collected == 0`)
-    /// and non-negative solvency when `allow_negative == false`.
+    /// using overflow-proof 128-bit accumulation and non-negative solvency when `allow_negative == false`.
     #[inline]
     pub fn verify_accounting_conservation(&self, allow_negative: bool) -> bool {
+        if self.pot < 0 || self.rake_collected < 0 {
+            return false;
+        }
         let n = (self.num_seats as usize).min(MAX_SEATS);
-        let sum_delta: i64 = self.net_delta[..n].iter().sum();
-        let zero_sum_ok = sum_delta + self.pot + self.rake_collected == 0;
+        let sum_delta: i128 = self.net_delta[..n].iter().map(|&d| d as i128).sum();
+        let zero_sum_ok = sum_delta + (self.pot as i128) + (self.rake_collected as i128) == 0;
         let solvency_ok = allow_negative || self.balance[..n].iter().all(|&b| b >= 0);
         zero_sum_ok && solvency_ok
     }

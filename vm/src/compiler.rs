@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::ir::*;
 use crate::state::{zone_global_box, zone_seat_box, ZONE_SOURCE};
 
+pub const BLOCK_TRAP_NON_YIELDING: u8 = 254;
 pub const BLOCK_HALT: u8 = u8::MAX;
 
 /// Compact 20-byte `Copy` static card ROM row (zero `String` heap pointers on hot execution loops).
@@ -190,6 +191,14 @@ pub struct CompiledRule {
     pub dyn_attr_regs_mask: u16,
     pub roll_seat_reg_bounds: [Option<(i32, i32)>; crate::state::MAX_SEAT_REGS],
     pub roll_global_reg_bounds: [Option<(i32, i32)>; MAX_REGS],
+    pub roll_seat_reg_ranges: [Vec<(i32, i32)>; crate::state::MAX_SEAT_REGS],
+    pub roll_global_reg_ranges: [Vec<(i32, i32)>; MAX_REGS],
+    pub init_global_regs: [i32; MAX_REGS],
+    pub init_seat_regs: [[i32; crate::state::MAX_SEAT_REGS]; MAX_SEATS],
+    pub find_holder_global_card: [Option<u8>; MAX_REGS],
+    pub seat_mask_public: bool,
+    pub has_hidden_action_params: bool,
+    pub checksum64: u64,
     pub canonical_ir_tokens: Vec<u16>,
     pub rule_probe: [f32; 16],
 }
@@ -334,39 +343,127 @@ impl CompiledRule {
             }
         }
 
+        let mut init_global_regs = [0i32; MAX_REGS];
+        for &(r, v) in &spec.setup.init_regs {
+            if (r as usize) < MAX_REGS {
+                init_global_regs[r as usize] = v;
+            }
+        }
+        let mut init_seat_regs = [[0i32; crate::state::MAX_SEAT_REGS]; MAX_SEATS];
+        for iv in &spec.setup.init_seat_vars {
+            if (iv.reg as usize) >= crate::state::MAX_SEAT_REGS {
+                continue;
+            }
+            match iv.target {
+                SeatTarget::AllSeats => {
+                    for s in 0..(spec.num_seats as usize).min(MAX_SEATS) {
+                        init_seat_regs[s][iv.reg as usize] = iv.val;
+                    }
+                }
+                SeatTarget::OneSeat(SeatRef::Fixed(fs)) => {
+                    if (fs as usize) < (spec.num_seats as usize).min(MAX_SEATS) {
+                        init_seat_regs[fs as usize][iv.reg as usize] = iv.val;
+                    }
+                }
+                SeatTarget::OtherThan(SeatRef::Fixed(fs)) => {
+                    for s in 0..(spec.num_seats as usize).min(MAX_SEATS) {
+                        if s != (fs as usize) {
+                            init_seat_regs[s][iv.reg as usize] = iv.val;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let mut roll_seat_reg_bounds: [Option<(i32, i32)>; crate::state::MAX_SEAT_REGS] =
             [None; crate::state::MAX_SEAT_REGS];
         let mut roll_global_reg_bounds: [Option<(i32, i32)>; MAX_REGS] = [None; MAX_REGS];
+        let mut roll_seat_reg_ranges: [Vec<(i32, i32)>; crate::state::MAX_SEAT_REGS] =
+            std::array::from_fn(|_| Vec::new());
+        let mut roll_global_reg_ranges: [Vec<(i32, i32)>; MAX_REGS] =
+            std::array::from_fn(|_| Vec::new());
+        let mut find_holder_global_card: [Option<u8>; MAX_REGS] = [None; MAX_REGS];
+        let mut seat_mask_public = true;
+        let mut has_hidden_action_params = false;
+
         for blk in &spec.blocks {
-            if let BlockKind::RandomOp {
-                op:
-                    RandomMicroOp::RollVar {
-                        seat,
-                        reg,
-                        min_val,
-                        max_val,
-                        ..
-                    },
-                ..
-            } = blk.kind
-            {
-                let lo = min_val.min(max_val);
-                let hi = min_val.max(max_val);
-                if seat.is_some() {
-                    if (reg as usize) < crate::state::MAX_SEAT_REGS {
-                        roll_seat_reg_bounds[reg as usize] =
-                            Some(match roll_seat_reg_bounds[reg as usize] {
+            match &blk.kind {
+                BlockKind::RandomOp {
+                    op:
+                        RandomMicroOp::RollVar {
+                            seat,
+                            reg,
+                            min_val,
+                            max_val,
+                            ..
+                        },
+                    ..
+                } => {
+                    let lo = (*min_val).min(*max_val);
+                    let hi = (*min_val).max(*max_val);
+                    if seat.is_some() {
+                        if (*reg as usize) < crate::state::MAX_SEAT_REGS {
+                            let r_idx = *reg as usize;
+                            roll_seat_reg_bounds[r_idx] =
+                                Some(match roll_seat_reg_bounds[r_idx] {
+                                    Some((a, b)) => (a.min(lo), b.max(hi)),
+                                    None => (lo, hi),
+                                });
+                            if !roll_seat_reg_ranges[r_idx].contains(&(lo, hi)) {
+                                roll_seat_reg_ranges[r_idx].push((lo, hi));
+                            }
+                        }
+                    } else if (*reg as usize) < MAX_REGS {
+                        let r_idx = *reg as usize;
+                        roll_global_reg_bounds[r_idx] =
+                            Some(match roll_global_reg_bounds[r_idx] {
                                 Some((a, b)) => (a.min(lo), b.max(hi)),
                                 None => (lo, hi),
                             });
+                        if !roll_global_reg_ranges[r_idx].contains(&(lo, hi)) {
+                            roll_global_reg_ranges[r_idx].push((lo, hi));
+                        }
                     }
-                } else if (reg as usize) < MAX_REGS {
-                    roll_global_reg_bounds[reg as usize] =
-                        Some(match roll_global_reg_bounds[reg as usize] {
-                            Some((a, b)) => (a.min(lo), b.max(hi)),
-                            None => (lo, hi),
-                        });
                 }
+                BlockKind::KeeperOp {
+                    op:
+                        KeeperMicroOp::FindCardHolder {
+                            card_id,
+                            out_var: VarDest::GlobalVar(r),
+                        },
+                    ..
+                } => {
+                    if (*r as usize) < MAX_REGS {
+                        find_holder_global_card[*r as usize] = Some(*card_id);
+                    }
+                }
+                BlockKind::PlayerSelect {
+                    mode,
+                    vis,
+                    record_to_seat_mask_var,
+                    ..
+                } => {
+                    if record_to_seat_mask_var.is_some()
+                        && (!matches!(vis, BoxVisSpec::PublicAll)
+                            || matches!(mode, PlayerScheduleMode::SimultaneousAll))
+                    {
+                        seat_mask_public = false;
+                    }
+                }
+                BlockKind::PlayerYield {
+                    schedule, domain, ..
+                } => {
+                    if matches!(schedule, YieldSchedule::SimultaneousAll) {
+                        has_hidden_action_params = true;
+                    }
+                    if let YieldDomain::BoardSite { vis, .. } = domain {
+                        if !matches!(vis, BoxVisSpec::PublicAll) {
+                            has_hidden_action_params = true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -616,12 +713,21 @@ impl CompiledRule {
             dyn_attr_regs_mask,
             roll_seat_reg_bounds,
             roll_global_reg_bounds,
+            roll_seat_reg_ranges,
+            roll_global_reg_ranges,
+            init_global_regs,
+            init_seat_regs,
+            find_holder_global_card,
+            seat_mask_public,
+            has_hidden_action_params,
+            checksum64: 0,
             canonical_ir_tokens: Vec::new(),
             rule_probe,
         };
         let id_perm = crate::tokenizer::SymmetryPermuter::identity(&compiled);
         compiled.canonical_ir_tokens = crate::tokenizer::encode_static_prefix(&compiled, &id_perm);
-        crate::bytecode::verify_bytecode_static(&compiled)?;
+        let ver_rep = crate::bytecode::verify_bytecode_static(&compiled)?;
+        compiled.checksum64 = ver_rep.checksum64;
         Ok(compiled)
     }
 
@@ -1370,9 +1476,7 @@ impl CompiledRule {
             .to_ugbc_bytes(true)
             .map(|b| b.len())
             .unwrap_or(0);
-        let checksum = crate::bytecode::verify_bytecode_static(self)
-            .map(|v| format!("0x{:016x}", v.checksum64))
-            .unwrap_or_else(|_| "0x0".into());
+        let checksum = format!("0x{:016x}", self.checksum64);
 
         RuleCompileReport {
             title: self.spec.title.clone(),

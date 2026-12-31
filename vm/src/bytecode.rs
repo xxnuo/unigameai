@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compiler::{
     CompiledBlockKind, CompiledRule, CompiledSchedule, CompiledYieldDomain, BLOCK_HALT,
+    BLOCK_TRAP_NON_YIELDING,
 };
 use crate::ir::{
     BlockKind, BoxAddr, GuardCond, KeeperMicroOp, RandomMicroOp, RuleSpec, SeatRef, SiteFilter,
@@ -382,6 +383,46 @@ pub fn verify_bytecode_static(rule: &CompiledRule) -> Result<BytecodeVerifyRepor
             "Verifier Error: total_cards {} > MAX_CARDS {}",
             rule.total_cards, MAX_CARDS
         ));
+    }
+    if rule.spec.max_steps_guard == 0 {
+        return Err("Verifier Error: max_steps_guard must be >= 1".into());
+    }
+
+    // Validate `MoneyRuleSpec` solvency & anti-overflow bounds
+    const MAX_SAFE_MONEY_BOUND: i64 = 1_000_000_000_000;
+    const MAX_SAFE_MULT_CAP: i32 = 1_000_000;
+    let mspec = &rule.spec.money;
+    if !(0..=MAX_SAFE_MONEY_BOUND).contains(&mspec.ante) {
+        return Err(format!(
+            "Verifier Error: money.ante {} out of safe non-negative range 0..={}",
+            mspec.ante, MAX_SAFE_MONEY_BOUND
+        ));
+    }
+    if !(-MAX_SAFE_MONEY_BOUND..=MAX_SAFE_MONEY_BOUND).contains(&mspec.initial_balance) {
+        return Err(format!(
+            "Verifier Error: money.initial_balance {} out of safe range",
+            mspec.initial_balance
+        ));
+    }
+    if !mspec.allow_negative && mspec.initial_balance < mspec.ante {
+        return Err(format!(
+            "Verifier Error: money.initial_balance ({}) < money.ante ({}) with allow_negative=false",
+            mspec.initial_balance, mspec.ante
+        ));
+    }
+    if !(1..=MAX_SAFE_MULT_CAP).contains(&mspec.mult_cap) {
+        return Err(format!(
+            "Verifier Error: money.mult_cap {} out of safe range 1..={}",
+            mspec.mult_cap, MAX_SAFE_MULT_CAP
+        ));
+    }
+    if let Some(mp) = mspec.max_payout {
+        if !(0..=MAX_SAFE_MONEY_BOUND).contains(&mp) {
+            return Err(format!(
+                "Verifier Error: money.max_payout {} out of safe non-negative range",
+                mp
+            ));
+        }
     }
 
     // Verify box declarations & site graph topology bounds
@@ -824,7 +865,261 @@ pub fn verify_bytecode_static(rule: &CompiledRule) -> Result<BytecodeVerifyRepor
         }
     }
 
-    // Static Non-Yielding Trap Verifier:
+    // 1. Direct self-loop check on non-yielding `KeeperOp` / `RandomOp`
+    for (pc, cb) in rule.bytecode.iter().enumerate() {
+        if matches!(
+            cb.kind,
+            CompiledBlockKind::KeeperOp(_) | CompiledBlockKind::RandomOp(_)
+        ) && (cb.e0 as usize) == pc
+        {
+            return Err(format!(
+                "Verifier Error @PC {}: direct self-loop (non-yielding infinite loop) on KeeperOp/RandomOp",
+                pc
+            ));
+        }
+    }
+
+    // 2. Strict DAG check on pure `GuardJump` subgraph:
+    //    `GuardJump` neither mutates cards nor modifies arithmetic registers, so any cycle
+    //    composed exclusively of `GuardJump` blocks traps infinitely whenever its guards hold
+    //    (even if an alternate branch points to `BLOCK_HALT`).
+    {
+        let mut color = vec![0u8; n_blks]; // 0 = unvisited, 1 = on stack, 2 = verified acyclic
+        fn dfs_guard_dag(
+            pc: usize,
+            bc: &[crate::compiler::CompiledBlock],
+            color: &mut [u8],
+        ) -> Result<(), String> {
+            color[pc] = 1;
+            let cb = &bc[pc];
+            for next in [cb.e0, cb.e1] {
+                if next == BLOCK_HALT {
+                    continue;
+                }
+                let nxt = next as usize;
+                if matches!(bc[nxt].kind, CompiledBlockKind::GuardJump { .. }) {
+                    if color[nxt] == 1 {
+                        return Err(format!(
+                            "Verifier Error @PC {}: cycle (infinite loop) detected in pure GuardJump subgraph (edge -> PC {})",
+                            pc, nxt
+                        ));
+                    }
+                    if color[nxt] == 0 {
+                        dfs_guard_dag(nxt, bc, color)?;
+                    }
+                }
+            }
+            color[pc] = 2;
+            Ok(())
+        }
+
+        for pc in 0..n_blks {
+            if color[pc] == 0 && matches!(rule.bytecode[pc].kind, CompiledBlockKind::GuardJump { .. })
+            {
+                dfs_guard_dag(pc, &rule.bytecode, &mut color)?;
+            }
+        }
+    }
+
+    // 3. Context-sensitive `CallSub` & `PriorityInterrupt` static call-stack verifier:
+    //    - Rejects direct recursion (`A -> A`), mutual recursion (`A -> B -> A`), and unbalanced
+    //      looping `CallSub` chains;
+    //    - Statically proves max reachable call-stack depth `<= MAX_CALL_FRAMES (8)`.
+    {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct StaticFrame {
+            call_site: u8,
+            callee: u8,
+            return_pc: u8,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct StackState {
+            pc: u8,
+            depth: u8,
+            frames: [StaticFrame; MAX_CALL_FRAMES],
+        }
+
+        const EMPTY_FRAME: StaticFrame = StaticFrame {
+            call_site: BLOCK_HALT,
+            callee: BLOCK_HALT,
+            return_pc: BLOCK_HALT,
+        };
+        const MAX_STATIC_CALL_STATES: usize = 32_768;
+
+        let mut visited: std::collections::HashSet<StackState> =
+            std::collections::HashSet::with_capacity(256);
+        let mut worklist: Vec<StackState> = Vec::with_capacity(128);
+        let mut block_seen = vec![false; n_blks];
+
+        let push_root = |start_pc: u8,
+                         visited: &mut std::collections::HashSet<StackState>,
+                         worklist: &mut Vec<StackState>| {
+            let st = StackState {
+                pc: start_pc,
+                depth: 0,
+                frames: [EMPTY_FRAME; MAX_CALL_FRAMES],
+            };
+            if visited.insert(st) {
+                worklist.push(st);
+            }
+        };
+
+        push_root(0, &mut visited, &mut worklist);
+
+        loop {
+            while let Some(cur) = worklist.pop() {
+                if cur.pc == BLOCK_HALT {
+                    continue;
+                }
+                let pc = cur.pc as usize;
+                block_seen[pc] = true;
+                let cb = &rule.bytecode[pc];
+
+                let enqueue_plain =
+                    |target: u8,
+                     cur_st: &StackState,
+                     visited: &mut std::collections::HashSet<StackState>,
+                     worklist: &mut Vec<StackState>|
+                     -> Result<(), String> {
+                        if target == BLOCK_HALT {
+                            return Ok(());
+                        }
+                        let mut nxt = *cur_st;
+                        nxt.pc = target;
+                        if visited.insert(nxt) {
+                            if visited.len() > MAX_STATIC_CALL_STATES {
+                                return Err(
+                                    "Verifier Error: static call-graph state explosion exceeds safety bound"
+                                        .into(),
+                                );
+                            }
+                            worklist.push(nxt);
+                        }
+                        Ok(())
+                    };
+
+                let enqueue_call =
+                    |call_site: u8,
+                     callee: u8,
+                     ret_pc: u8,
+                     cur_st: &StackState,
+                     visited: &mut std::collections::HashSet<StackState>,
+                     worklist: &mut Vec<StackState>|
+                     -> Result<(), String> {
+                        let d = cur_st.depth as usize;
+                        for active in &cur_st.frames[..d] {
+                            if active.call_site == call_site || active.callee == callee {
+                                return Err(format!(
+                                    "Verifier Error @PC {}: recursive CallSub cycle detected targeting PC {}",
+                                    call_site, callee
+                                ));
+                            }
+                        }
+                        if callee == call_site {
+                            return Err(format!(
+                                "Verifier Error @PC {}: direct recursive CallSub to self",
+                                call_site
+                            ));
+                        }
+                        if d >= MAX_CALL_FRAMES {
+                            return Err(format!(
+                                "Verifier Error @PC {}: static call stack depth exceeds MAX_CALL_FRAMES ({})",
+                                call_site, MAX_CALL_FRAMES
+                            ));
+                        }
+                        if callee == BLOCK_HALT {
+                            return Ok(());
+                        }
+                        let mut nxt = *cur_st;
+                        nxt.pc = callee;
+                        nxt.frames[d] = StaticFrame {
+                            call_site,
+                            callee,
+                            return_pc: ret_pc,
+                        };
+                        nxt.depth += 1;
+                        if visited.insert(nxt) {
+                            if visited.len() > MAX_STATIC_CALL_STATES {
+                                return Err(
+                                    "Verifier Error: static call-graph state explosion exceeds safety bound"
+                                        .into(),
+                                );
+                            }
+                            worklist.push(nxt);
+                        }
+                        Ok(())
+                    };
+
+                match cb.kind {
+                    CompiledBlockKind::GuardJump { .. } => {
+                        enqueue_plain(cb.e0, &cur, &mut visited, &mut worklist)?;
+                        enqueue_plain(cb.e1, &cur, &mut visited, &mut worklist)?;
+                    }
+                    CompiledBlockKind::KeeperOp(KeeperMicroOp::SetTerminal { .. }) => {}
+                    CompiledBlockKind::KeeperOp(_)
+                    | CompiledBlockKind::RandomOp(_)
+                    | CompiledBlockKind::PlayerSelect { .. } => {
+                        enqueue_plain(cb.e0, &cur, &mut visited, &mut worklist)?;
+                    }
+                    CompiledBlockKind::PlayerYield { schedule, .. } => match schedule {
+                        CompiledSchedule::Single(_) | CompiledSchedule::SimultaneousAll => {
+                            enqueue_plain(cb.e0, &cur, &mut visited, &mut worklist)?;
+                        }
+                        CompiledSchedule::PriorityInterrupt { push_return_pc, .. } => {
+                            // All-pass branch does not push a return frame
+                            enqueue_plain(cb.e1, &cur, &mut visited, &mut worklist)?;
+                            // Winning claim branch pushes `push_return_pc` when non-HALT
+                            if push_return_pc != BLOCK_HALT {
+                                enqueue_call(
+                                    cur.pc,
+                                    cb.e0,
+                                    push_return_pc,
+                                    &cur,
+                                    &mut visited,
+                                    &mut worklist,
+                                )?;
+                            } else {
+                                enqueue_plain(cb.e0, &cur, &mut visited, &mut worklist)?;
+                            }
+                        }
+                    },
+                    CompiledBlockKind::CallSub { .. } => {
+                        enqueue_call(cur.pc, cb.e0, cb.e1, &cur, &mut visited, &mut worklist)?;
+                    }
+                    CompiledBlockKind::RetSub => {
+                        let d = cur.depth as usize;
+                        if d > 0 {
+                            let ret_pc = cur.frames[d - 1].return_pc;
+                            if ret_pc != BLOCK_HALT {
+                                let mut nxt = cur;
+                                nxt.depth -= 1;
+                                nxt.frames[d - 1] = EMPTY_FRAME;
+                                nxt.pc = ret_pc;
+                                if visited.insert(nxt) {
+                                    worklist.push(nxt);
+                                }
+                            }
+                        } else {
+                            enqueue_plain(cb.e0, &cur, &mut visited, &mut worklist)?;
+                        }
+                    }
+                }
+            }
+
+            // Also verify any unreachable sub-components containing `CallSub` so dead-code
+            // mutual-recursion cycles cannot hide inside unreferenced blocks.
+            if let Some(unseen_pc) = (0..n_blks).find(|&i| {
+                !block_seen[i] && matches!(rule.bytecode[i].kind, CompiledBlockKind::CallSub { .. })
+            }) {
+                push_root(unseen_pc as u8, &mut visited, &mut worklist);
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 4. Static Non-Yielding Trap Verifier:
     // Every reachable non-yielding component MUST have at least one exit path reaching a yielding
     // instruction (`PlayerYield`, `PlayerSelect`), `SetTerminal`, `RedealEpisode`, or `BLOCK_HALT`!
     // (For example, an unconditional `KeeperOp` / `CallSub` loop with no `GuardJump` exit to a yield/halt
@@ -1552,4 +1847,96 @@ pub fn run_differential_audit(
         conservation_all_ok: true,
         zero_sum_all_ok: true,
     })
+}
+
+/// Dynamic + static Rule Fuzzer safety admission gate (`verify_fuzzer_rule_admission`):
+/// 1. Runs full `verify_bytecode_static` (`GuardJump` DAG, `CallSub` recursion & `<= 8` stack proof,
+///    register/box/graph bounds, and `MoneyRuleSpec` solvency/overflow checks);
+/// 2. Executes `probe_episodes` (e.g. `8`) micro-sandbox rollouts under deterministic seeds, rejecting:
+///    - Combinatorial action-branching explosion (`legal_actions.len() > max_actions_cap`, e.g. `> 4096`),
+///    - Deadlocked non-terminal states with `0` legal actions,
+///    - Runtime non-yielding infinite-loop traps (`st.block_pc == BLOCK_TRAP_NON_YIELDING`),
+///    - Any step or terminal violation of multiset particle conservation or `MoneyLedger` zero-sum solvency.
+pub fn verify_fuzzer_rule_admission(
+    rule: &CompiledRule,
+    probe_episodes: u32,
+    max_actions_cap: usize,
+) -> Result<(), String> {
+    if probe_episodes == 0 {
+        return Err("Fuzzer admission rejected: probe_episodes must be >= 1".into());
+    }
+    if max_actions_cap == 0 {
+        return Err("Fuzzer admission rejected: max_actions_cap must be >= 1".into());
+    }
+    verify_bytecode_static(rule)?;
+
+    let mut acts = Vec::with_capacity(max_actions_cap.min(512));
+    for ep in 0..probe_episodes {
+        let seed = 0xF022_5AFE_2026_1231u64
+            .wrapping_add((ep as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut st = new_episode(rule, seed);
+        if st.block_pc == BLOCK_TRAP_NON_YIELDING {
+            return Err(format!(
+                "Fuzzer admission rejected (ep {}): non-yielding infinite loop trapped during setup",
+                ep
+            ));
+        }
+        if !st.verify_conservation(&rule.expected_type_counts) {
+            return Err(format!(
+                "Fuzzer admission rejected (ep {}): initial state violated card conservation",
+                ep
+            ));
+        }
+        if !st.money.verify_accounting_conservation(rule.spec.money.allow_negative) {
+            return Err(format!(
+                "Fuzzer admission rejected (ep {}): initial state violated zero-sum money ledger",
+                ep
+            ));
+        }
+
+        let mut rng = FastRng::from_seed(seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+        while !st.is_terminal() {
+            if st.step_count >= rule.spec.max_steps_guard {
+                break;
+            }
+            legal_actions(rule, &st, &mut acts);
+            if acts.len() > max_actions_cap {
+                return Err(format!(
+                    "Fuzzer admission rejected (ep {}, step {}, PC {}): legal_actions count {} > max_actions_cap {}",
+                    ep,
+                    st.step_count,
+                    st.block_pc,
+                    acts.len(),
+                    max_actions_cap
+                ));
+            }
+            if acts.is_empty() {
+                return Err(format!(
+                    "Fuzzer admission rejected (ep {}, step {}, PC {}): non-terminal deadlock with 0 legal actions",
+                    ep, st.step_count, st.block_pc
+                ));
+            }
+            let chosen = acts[rng.next_bounded(acts.len())];
+            let _ = step_fast(rule, &mut st, chosen, None);
+            if st.block_pc == BLOCK_TRAP_NON_YIELDING {
+                return Err(format!(
+                    "Fuzzer admission rejected (ep {}, step {}): non-yielding infinite loop trapped in step_fast",
+                    ep, st.step_count
+                ));
+            }
+            if !st.verify_conservation(&rule.expected_type_counts) {
+                return Err(format!(
+                    "Fuzzer admission rejected (ep {}, step {}): card conservation violated",
+                    ep, st.step_count
+                ));
+            }
+            if !st.money.verify_accounting_conservation(rule.spec.money.allow_negative) {
+                return Err(format!(
+                    "Fuzzer admission rejected (ep {}, step {}): MoneyLedger zero-sum/solvency violated",
+                    ep, st.step_count
+                ));
+            }
+        }
+    }
+    Ok(())
 }

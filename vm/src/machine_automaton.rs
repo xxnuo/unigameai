@@ -447,6 +447,11 @@ pub fn exec_random_op(rule: &CompiledRule, st: &mut VmState, op: &RandomMicroOp)
                                     st.instances[idx].site_id = ord as u16;
                                     st.instances[idx].known_mask = 0;
                                     st.inst_feasible[idx] = rule.back_domain_masks[bgrp];
+                                    debug_assert!(
+                                        (st.inst_feasible[idx]
+                                            & (1u128 << st.instances[idx].type_id))
+                                            != 0
+                                    );
                                 }
                             }
                         }

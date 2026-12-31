@@ -292,14 +292,15 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
 }
 
 fn try_augment_slot(
-    feas_masks: &[u128],
+    unknown_indices: &[u16],
+    inst_feas_lookup: &[u128; MAX_CARDS],
     types: &mut [u8],
     cur_slot: usize,
     filled_len: usize,
     total_len: usize,
     visited: &mut [bool; MAX_CARDS],
 ) -> bool {
-    let my_feas = feas_masks[cur_slot];
+    let my_feas = inst_feas_lookup[unknown_indices[cur_slot] as usize];
     for rem_pos in filled_len..total_len {
         if (my_feas & (1u128 << types[rem_pos])) != 0 {
             types.swap(cur_slot, rem_pos);
@@ -312,7 +313,15 @@ fn try_augment_slot(
         }
         if (my_feas & (1u128 << types[prev_slot])) != 0 {
             visited[prev_slot] = true;
-            if try_augment_slot(feas_masks, types, prev_slot, filled_len, total_len, visited) {
+            if try_augment_slot(
+                unknown_indices,
+                inst_feas_lookup,
+                types,
+                prev_slot,
+                filled_len,
+                total_len,
+                visited,
+            ) {
                 types.swap(cur_slot, prev_slot);
                 return true;
             }
@@ -321,10 +330,65 @@ fn try_augment_slot(
     false
 }
 
+fn solve_bipartite_hidden_assignment(
+    unknown_indices: &mut [u16],
+    unknown_types: &mut [u8],
+    inst_feas_lookup: &[u128; MAX_CARDS],
+) -> bool {
+    let u_len = unknown_indices.len();
+    unknown_indices.sort_unstable_by_key(|&idx| inst_feas_lookup[idx as usize].count_ones());
+    for slot_pos in 0..u_len {
+        let feas = inst_feas_lookup[unknown_indices[slot_pos] as usize];
+        let mut found = None;
+        for cand_pos in slot_pos..u_len {
+            if (feas & (1u128 << unknown_types[cand_pos])) != 0 {
+                found = Some(cand_pos);
+                break;
+            }
+        }
+        if let Some(cp) = found {
+            unknown_types.swap(slot_pos, cp);
+        } else {
+            let mut visited = [false; MAX_CARDS];
+            visited[slot_pos] = true;
+            if !try_augment_slot(
+                unknown_indices,
+                inst_feas_lookup,
+                unknown_types,
+                slot_pos,
+                slot_pos,
+                u_len,
+                &mut visited,
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn sample_inclusive_i32(rng: &mut FastRng, lo: i32, hi: i32) -> i32 {
+    let a = lo.min(hi) as i64;
+    let b = lo.max(hi) as i64;
+    let span = (b - a) as u64;
+    if span == 0 {
+        return a as i32;
+    }
+    if span < (usize::MAX as u64) {
+        (a + (rng.next_bounded((span + 1) as usize) as i64)) as i32
+    } else {
+        let off = rng.next_u64() % span.saturating_add(1);
+        (a + (off as i64)) as i32
+    }
+}
+
 /// Zero-cheat FOSG / Belief-SG determinization:
-/// 1. Resamples all unobserved `CardInst`s with exact bipartite matching (MRV + Kuhn augmenting paths).
+/// 1. Resamples all unobserved `CardInst`s with exact bipartite matching (MRV + Kuhn augmenting paths),
+///    automatically falling back to `back_domain_masks` if an external snapshot carries conflicting
+///    `inst_feasible` deductions, and strictly enforcing multiset particle conservation.
 /// 2. Permutes unobserved `partition_group[s]` (conserving secret role counts).
-/// 3. Re-rolls / permutes unobserved `seat_regs` and `regs`.
+/// 3. Re-rolls / recomputes / resets unobserved `seat_regs` and `regs` (zero hidden-register leakage).
 /// 4. Forks an independent `rng_state` for future `RandomOp` Nature transitions.
 pub fn resample_hidden_for_observer(
     rule: &CompiledRule,
@@ -333,7 +397,13 @@ pub fn resample_hidden_for_observer(
     rng: &mut FastRng,
 ) -> VmState {
     let mut cloned = *st;
-    let obs_bit = 1u16 << observer_seat;
+    let n_seats = cloned.num_seats as usize;
+    let obs_clamped = if n_seats > 0 {
+        observer_seat.min((n_seats - 1) as u8)
+    } else {
+        0
+    };
+    let obs_bit = 1u16 << obs_clamped;
 
     // 1. Hidden Card Instances (`known_mask & obs_bit == 0`)
     let mut unknown_indices = [0u16; MAX_CARDS];
@@ -353,48 +423,58 @@ pub fn resample_hidden_for_observer(
     for i in (1..u_len).rev() {
         unknown_types.swap(i, rng.next_bounded(i + 1));
     }
-    unknown_indices[..u_len]
-        .sort_unstable_by_key(|&idx| cloned.inst_feasible[idx as usize].count_ones());
 
-    let mut feas_masks = [0u128; MAX_CARDS];
-    for i in 0..u_len {
-        feas_masks[i] = cloned.inst_feasible[unknown_indices[i] as usize];
-    }
-
-    for slot_pos in 0..u_len {
-        let feas = feas_masks[slot_pos];
-        let mut found = None;
-        for cand_pos in slot_pos..u_len {
-            if (feas & (1u128 << unknown_types[cand_pos])) != 0 {
-                found = Some(cand_pos);
-                break;
+    if u_len > 0 {
+        let matched = solve_bipartite_hidden_assignment(
+            &mut unknown_indices[..u_len],
+            &mut unknown_types[..u_len],
+            &cloned.inst_feasible,
+        );
+        if !matched {
+            // Fallback 1: relax conflicting external snapshot deductions back to `back_domain_masks`
+            for &idx_u16 in &unknown_indices[..u_len] {
+                let idx = idx_u16 as usize;
+                let bgrp = (cloned.instances[idx].back_group as usize).min(15);
+                let bmask = rule.back_domain_masks[bgrp];
+                cloned.inst_feasible[idx] = if bmask != 0 {
+                    bmask
+                } else {
+                    rule.all_types_mask
+                };
+            }
+            for i in (1..u_len).rev() {
+                unknown_types.swap(i, rng.next_bounded(i + 1));
+            }
+            let matched_back = solve_bipartite_hidden_assignment(
+                &mut unknown_indices[..u_len],
+                &mut unknown_types[..u_len],
+                &cloned.inst_feasible,
+            );
+            if !matched_back {
+                // Fallback 2: malformed external `back_group` metadata -> relax to `all_types_mask`
+                for &idx_u16 in &unknown_indices[..u_len] {
+                    cloned.inst_feasible[idx_u16 as usize] = rule.all_types_mask;
+                }
+                let ok_all = solve_bipartite_hidden_assignment(
+                    &mut unknown_indices[..u_len],
+                    &mut unknown_types[..u_len],
+                    &cloned.inst_feasible,
+                );
+                assert!(ok_all, "all_types_mask bipartite assignment must succeed");
             }
         }
-        if let Some(cp) = found {
-            unknown_types.swap(slot_pos, cp);
-        } else {
-            let mut visited = [false; MAX_CARDS];
-            visited[slot_pos] = true;
-            let _ = try_augment_slot(
-                &feas_masks[..u_len],
-                &mut unknown_types[..u_len],
-                slot_pos,
-                slot_pos,
-                u_len,
-                &mut visited,
-            );
-        }
     }
+
     for slot_pos in 0..u_len {
         let inst_idx = unknown_indices[slot_pos] as usize;
         let tid = unknown_types[slot_pos];
         cloned.instances[inst_idx].type_id = tid;
+        debug_assert!((cloned.inst_feasible[inst_idx] & (1u128 << tid)) != 0);
         let z = cloned.instances[inst_idx].zone_id;
         add_histogram(&mut cloned, z, tid, 1);
     }
 
     // 2. Hidden Seat Partitions / Secret Roles (`partition_known_mask[s] & obs_bit == 0`)
-    let n_seats = cloned.num_seats as usize;
     let mut hid_p_seats = [0usize; MAX_SEATS];
     let mut hp_len = 0usize;
     for s in 0..n_seats {
@@ -421,11 +501,20 @@ pub fn resample_hidden_for_observer(
         if hs_len == 0 {
             continue;
         }
-        if let Some((lo, hi)) = rule.roll_seat_reg_bounds[r] {
-            let span = ((hi as i64 - lo as i64) + 1).max(1) as usize;
+        let ranges = &rule.roll_seat_reg_ranges[r];
+        if !ranges.is_empty() {
             for &s in &hid_s[..hs_len] {
-                cloned.seat_regs[s][r] = lo + (rng.next_bounded(span) as i32);
+                let &(lo, hi) = &ranges[rng.next_bounded(ranges.len())];
+                cloned.seat_regs[s][r] = sample_inclusive_i32(rng, lo, hi);
             }
+        } else if let Some((lo, hi)) = rule.roll_seat_reg_bounds[r] {
+            for &s in &hid_s[..hs_len] {
+                cloned.seat_regs[s][r] = sample_inclusive_i32(rng, lo, hi);
+            }
+        } else if hs_len == 1 {
+            // A single hidden opponent seat cannot be masked by permutation; reset to initial default!
+            let s = hid_s[0];
+            cloned.seat_regs[s][r] = rule.init_seat_regs[s][r];
         } else {
             for i in (1..hs_len).rev() {
                 let j = rng.next_bounded(i + 1);
@@ -440,12 +529,30 @@ pub fn resample_hidden_for_observer(
     let mut need_refresh_dyn = false;
     for r in 0..MAX_REGS {
         if (cloned.reg_vis[r] & obs_bit) == 0 {
-            if let Some((lo, hi)) = rule.roll_global_reg_bounds[r] {
-                let span = ((hi as i64 - lo as i64) + 1).max(1) as usize;
-                cloned.regs[r] = lo + (rng.next_bounded(span) as i32);
-                if (rule.dyn_attr_regs_mask & (1u16 << r)) != 0 {
-                    need_refresh_dyn = true;
+            let prev_val = cloned.regs[r];
+            let ranges = &rule.roll_global_reg_ranges[r];
+            let new_val = if !ranges.is_empty() {
+                let &(lo, hi) = &ranges[rng.next_bounded(ranges.len())];
+                sample_inclusive_i32(rng, lo, hi)
+            } else if let Some((lo, hi)) = rule.roll_global_reg_bounds[r] {
+                sample_inclusive_i32(rng, lo, hi)
+            } else if let Some(cid) = rule.find_holder_global_card[r] {
+                let mut found = cloned.pivot_seat as i32;
+                if (cid as usize) < MAX_TYPES {
+                    for s in 0..cloned.num_seats {
+                        if cloned.zone_counts[zone_seat_private(s) as usize][cid as usize] > 0 {
+                            found = s as i32;
+                            break;
+                        }
+                    }
                 }
+                found
+            } else {
+                rule.init_global_regs[r]
+            };
+            cloned.regs[r] = new_val;
+            if new_val != prev_val && (rule.dyn_attr_regs_mask & (1u16 << r)) != 0 {
+                need_refresh_dyn = true;
             }
         }
     }
@@ -453,8 +560,12 @@ pub fn resample_hidden_for_observer(
         crate::machine::refresh_dynamic_attrs(rule, &mut cloned);
     }
 
-    // 4. Independent Future Nature PRNG Stream
+    // 4. Independent Future Nature PRNG Stream + Mandatory Conservation Assertion
     cloned.rng_state = rng.next_u64() ^ 0x9E37_79B9_7F4A_7C15;
+    assert!(
+        cloned.verify_conservation(&rule.expected_type_counts),
+        "resample_hidden_for_observer violated particle conservation"
+    );
     cloned
 }
 
@@ -710,60 +821,164 @@ fn fx_mix64(h: u64, word: u64) -> u64 {
     (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
-/// Pure deterministic 64-bit signature of a `VmAction` independent of candidate slice order.
+#[inline(always)]
+fn fx_mix128(h: u64, v: u128) -> u64 {
+    fx_mix64(fx_mix64(h, v as u64), (v >> 64) as u64)
+}
+
+/// Pure deterministic 64-bit signature of a `VmAction` independent of candidate slice order
+/// and canonicalized over `pairs[0..num_pairs]` multiset order (sorted ascending by `type_id`
+/// on a zero-heap stack buffer, including `macro_bucket`).
 #[inline]
 pub fn action_signature(a: &VmAction) -> u64 {
     let mut h = 0x9e37_79b9_7f4a_7c15u64;
-    let head = (a.op as u64)
-        | (((a.param as u16) as u64) << 8)
-        | (((a.target_seat as u8) as u64) << 24)
-        | ((a.declared_tier as u64) << 32)
-        | (((a.declared_key as u16) as u64) << 40)
-        | ((a.num_pairs as u64) << 56);
-    h = fx_mix64(h, head);
-    h = fx_mix64(h, a.declared_shape as u64);
-    for i in 0..(a.num_pairs as usize) {
-        let (t, c) = a.pairs[i];
+    let raw_n = (a.num_pairs as usize).min(a.pairs.len());
+    let mut sorted_pairs = [(0u8, 0u8); 14];
+    let mut merged_n = 0usize;
+    let mut total_c = a.total_cards;
+
+    if raw_n > 0 {
+        let mut valid_n = 0usize;
+        let mut sum_c = 0u8;
+        for i in 0..raw_n {
+            let (t, c) = a.pairs[i];
+            if c > 0 {
+                sorted_pairs[valid_n] = (t, c);
+                valid_n += 1;
+                sum_c = sum_c.saturating_add(c);
+            }
+        }
+        if valid_n > 1 {
+            sorted_pairs[..valid_n].sort_unstable_by_key(|&(t, _)| t);
+        }
+        for i in 0..valid_n {
+            let (t, c) = sorted_pairs[i];
+            if merged_n > 0 && sorted_pairs[merged_n - 1].0 == t {
+                sorted_pairs[merged_n - 1].1 = sorted_pairs[merged_n - 1].1.saturating_add(c);
+            } else {
+                sorted_pairs[merged_n] = (t, c);
+                merged_n += 1;
+            }
+        }
+        if total_c == 0 {
+            total_c = sum_c;
+        }
+    }
+
+    let head0 = (a.op as u64)
+        | ((a.macro_bucket as u64) << 8)
+        | (((a.target_seat as u8) as u64) << 16)
+        | ((a.declared_tier as u64) << 24)
+        | (((a.declared_key as u16) as u64) << 32)
+        | (((a.param as u16) as u64) << 48);
+    let head1 = (a.declared_shape as u64)
+        | ((merged_n as u64) << 32)
+        | ((total_c as u64) << 40);
+    h = fx_mix64(h, head0);
+    h = fx_mix64(h, head1);
+    for &(t, c) in &sorted_pairs[..merged_n] {
         h = fx_mix64(h, ((t as u64) << 8) | (c as u64));
     }
     h
 }
 
-/// Pure deterministic observer-projected 64-bit information-set hash for `actor` (strictly masks all hidden state).
+/// Pure deterministic observer-projected 64-bit information-set hash for `actor`.
+///
+/// Covers all transition- and payoff-relevant observer-visible state (`rule.checksum64`,
+/// full `frame_stack`, dynamic masks/attrs when visible, `finish_order`, `emit_counts`,
+/// full `MoneyLedger`, complete `mem_slots`, all 9 `trick_*` fields, barrier/interrupt masks,
+/// public `last_action_*`, seat-level `inst_feasible` deduction masks, and visible `seat_masks`)
+/// while strictly preventing any side-channel leakage of hidden cards, hidden registers, or
+/// unresolved `interrupt_best_prio / interrupt_best_action` claims, with zero 5 KB stack clearing.
 pub fn compute_infoset_key(rule: &CompiledRule, st: &VmState, actor: u8) -> u64 {
     let n = (st.num_seats as usize).min(MAX_SEATS);
-    let abit = 1u16 << actor;
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let meta = (st.block_pc as u64)
-        | ((actor as u64) << 8)
+    let actor_clamped = if n > 0 { actor.min((n - 1) as u8) } else { 0 };
+    let abit = 1u16 << actor_clamped;
+    let pub_all = st.public_mask_all();
+    let nt = rule.num_types.min(MAX_TYPES);
+
+    let mut h = fx_mix64(0xcbf2_9ce4_8422_2325u64, rule.checksum64);
+
+    // 1. Core automaton & turn-scheduler control words
+    let f_depth = (st.frame_depth as usize).min(MAX_CALL_FRAMES);
+    let fin_cnt = (st.finish_count as usize).min(n);
+    let meta0 = (st.block_pc as u64)
+        | ((actor_clamped as u64) << 8)
         | ((st.pending_mode as u64) << 16)
         | (((st.step_dir as u8) as u64) << 24)
         | ((st.pivot_seat as u64) << 32)
         | ((st.finished_mask as u64) << 40)
-        | ((st.frame_depth as u64) << 56);
-    h = fx_mix64(h, meta);
+        | ((f_depth as u64) << 56);
+    let meta1 = (st.active_mask as u64)
+        | ((st.eliminated_mask as u64) << 16)
+        | ((st.consecutive_passes as u64) << 32)
+        | ((st.redeal_count as u64) << 40)
+        | ((u64::from(st.ring_probe_tried)) << 48)
+        | ((fin_cnt as u64) << 50)
+        | (((st.winning_group as u8) as u64) << 56);
+    let meta2 = (st.source_cursor as u64)
+        | ((st.source_end as u64) << 16)
+        | (((st.marker_type_id as u16) as u64) << 32);
+    h = fx_mix64(h, meta0);
+    h = fx_mix64(h, meta1);
+    h = fx_mix64(h, meta2);
+
+    // 2. Active Call / Interrupt Return Stack (`frame_stack[0..frame_depth]`)
+    for d in 0..f_depth {
+        let f = &st.frame_stack[d];
+        let fw = (f.return_pc as u64)
+            | ((f.saved_actor as u64) << 8)
+            | ((u64::from(f.restore_actor)) << 16);
+        h = fx_mix64(h, fw);
+    }
+
+    // 3. Card masks & dynamic runtime attributes (gated against hidden `dyn_attr_regs_mask` leakage!)
+    h = fx_mix128(h, st.locked_mask);
+    h = fx_mix128(h, st.reveal_emit_mask);
+    let dyn_vis = (0..MAX_REGS).all(|r| {
+        (rule.dyn_attr_regs_mask & (1u16 << r)) == 0 || (st.reg_vis[r] & abit) != 0
+    });
+    if dyn_vis {
+        h = fx_mix64(h, 1);
+        h = fx_mix128(h, st.wild_mask);
+        for t in 0..nt {
+            let attr_w = ((st.eff_rank[t] as u16) as u64)
+                | (((st.eff_group[t] as u16) as u64) << 16);
+            h = fx_mix64(h, attr_w);
+        }
+    } else {
+        h = fx_mix64(h, 0);
+    }
+
+    // 4. Completion rank order & full MoneyLedger scalars
+    for i in 0..fin_cnt {
+        h = fx_mix64(h, st.finish_order[i] as u64);
+    }
+    h = fx_mix64(h, st.money.pot as u64);
+    h = fx_mix64(h, st.money.rake_collected as u64);
     h = fx_mix64(
         h,
-        (st.active_mask as u64)
-            | ((st.consecutive_passes as u64) << 16)
-            | ((st.money.global_mult as u64) << 32)
-            | ((st.eliminated_mask as u64) << 48),
+        ((st.money.global_mult as u32) as u64)
+            | (((st.staging_score_acc as u32) as u64) << 32),
     );
-    h = fx_mix64(h, st.money.pot as u64);
-    h = fx_mix64(h, st.staging_score_acc as u64);
 
+    // 5. Per-seat accounting, emit counts, visible partition groups, visible `seat_regs` & visible `seat_masks`
     for s in 0..n {
         h = fx_mix64(h, st.money.balance[s] as u64);
+        h = fx_mix64(h, st.money.net_delta[s] as u64);
+        h = fx_mix64(h, st.money.entry_cap[s] as u64);
         h = fx_mix64(
             h,
-            (st.money.seat_mult[s] as u64) | (((st.captured_scores[s] as u32) as u64) << 32),
+            ((st.money.seat_mult[s] as u32) as u64)
+                | (((st.captured_scores[s] as u32) as u64) << 32),
         );
         let vis_grp = if (st.partition_known_mask[s] & abit) != 0 {
             (st.partition_group[s] as u64) + 1
         } else {
             0
         };
-        h = fx_mix64(h, vis_grp);
+        h = fx_mix64(h, ((st.emit_counts[s] as u64) << 16) | vis_grp);
+
         for r in 0..MAX_SEAT_REGS {
             let rv = if (st.seat_reg_vis[s][r] & abit) != 0 {
                 (st.seat_regs[s][r] as i64 + 0x1_0000_0000) as u64
@@ -772,7 +987,15 @@ pub fn compute_infoset_key(rule: &CompiledRule, st: &VmState, actor: u8) -> u64 
             };
             h = fx_mix64(h, rv);
         }
+
+        if s == (actor_clamped as usize) || rule.seat_mask_public {
+            h = fx_mix128(h, st.seat_masks[s]);
+        } else {
+            h = fx_mix64(h, 0xDEAD_5EA7);
+        }
     }
+
+    // 6. Global scalar registers (`reg_vis`-gated)
     for r in 0..MAX_REGS {
         let gv = if (st.reg_vis[r] & abit) != 0 {
             (st.regs[r] as i64 + 0x1_0000_0000) as u64
@@ -781,40 +1004,149 @@ pub fn compute_infoset_key(rule: &CompiledRule, st: &VmState, actor: u8) -> u64 
         };
         h = fx_mix64(h, gv);
     }
+
+    // 7. Pattern memory slots (including `lead_group` and `single_type_id`, zero bitfield truncation)
     for ms in &st.mem_slots {
-        let mw = (u64::from(ms.occupied))
-            | ((ms.owner_seat as u64) << 4)
-            | ((ms.tier as u64) << 12)
-            | (((ms.primary_key as u16) as u64) << 20)
-            | ((ms.card_count as u64) << 36)
-            | ((ms.shape_sig as u64) << 44);
-        h = fx_mix64(h, mw);
+        if ms.occupied {
+            let mw0 = 1u64
+                | ((ms.owner_seat as u64) << 8)
+                | ((ms.tier as u64) << 16)
+                | (((ms.primary_key as u16) as u64) << 24)
+                | (((ms.lead_group as u16) as u64) << 40)
+                | ((ms.card_count as u64) << 56);
+            let mw1 = (ms.shape_sig as u64) | ((ms.single_type_id as u64) << 32);
+            h = fx_mix64(fx_mix64(h, mw0), mw1);
+        } else {
+            h = fx_mix64(h, 0);
+        }
     }
-    let mut known_by_zone_type = [[0u8; MAX_TYPES]; MAX_ZONES];
+
+    // 8. Trick-taking runtime state (all 9 public `trick_*` fields)
+    let tw0 = (st.trick_plays_taken as u64)
+        | ((st.trick_leader as u64) << 8)
+        | (((st.trick_lead_group as u16) as u64) << 16)
+        | ((st.trick_tuple_size as u64) << 32)
+        | ((st.trick_chain_len as u64) << 40)
+        | ((st.trick_card_count as u64) << 48)
+        | ((st.trick_best_seat as u64) << 56);
+    let tw1 = u64::from(st.trick_best_is_dom) | (((st.trick_best_key as u16) as u64) << 8);
+    h = fx_mix64(fx_mix64(h, tw0), tw1);
+
+    // 9. Barrier & PriorityInterrupt pending masks + strictly public `last_action_*`
+    //    (NEVER mix unresolved `interrupt_best_prio` or `interrupt_best_action`!)
+    let iw = (st.barrier_pending_mask as u64)
+        | ((st.interrupt_pending_mask as u64) << 16)
+        | ((st.interrupt_source_seat as u64) << 32)
+        | ((st.interrupt_card_type as u64) << 40);
+    h = fx_mix64(h, iw);
+
+    if matches!(st.pending_mode, PendingMode::Sequential | PendingMode::Terminal) {
+        if st.last_action_actor == actor_clamped || !rule.has_hidden_action_params {
+            let lw = (st.last_action_op as u64)
+                | ((st.last_action_actor as u64) << 8)
+                | ((st.last_action_tier as u64) << 16)
+                | (((st.last_action_param as u16) as u64) << 24);
+            h = fx_mix64(h, lw);
+        } else {
+            let lw = (st.last_action_op as u64)
+                | ((st.last_action_actor as u64) << 8)
+                | (0xACAC_0000_0000u64);
+            h = fx_mix64(h, lw);
+        }
+    } else {
+        h = fx_mix64(h, 0xDEAD_AC70);
+    }
+
+    // 10. Non-empty zone visible/hidden particle projection & per-seat public `inst_feasible`
+    //     deduction masks WITHOUT zeroing a `40 * 128 = 5,120 B` stack matrix!
+    let nc = (st.num_cards as usize).min(MAX_CARDS);
     let mut hidden_by_zone = [0u16; MAX_ZONES];
-    for idx in 0..(st.num_cards as usize) {
+    let mut vis_zone_mask = 0u64;
+    let mut seat_feas_union = [0u128; MAX_SEATS];
+    let mut seat_has_unpub = [false; MAX_SEATS];
+    let mut ordered_vis = [0u32; MAX_CARDS];
+    let mut ord_len = 0usize;
+
+    for idx in 0..nc {
         let inst = &st.instances[idx];
         let z = inst.zone_id as usize;
+        if z >= 4 && z < 4 + n && inst.known_mask != pub_all {
+            let s = z - 4;
+            seat_feas_union[s] |= st.inst_feasible[idx];
+            seat_has_unpub[s] = true;
+        }
         if (inst.known_mask & abit) != 0 {
-            known_by_zone_type[z][inst.type_id as usize] += 1;
+            vis_zone_mask |= 1u64 << z;
             if rule.box_sites[z] > 1 || rule.box_ordered[z] {
-                h = fx_mix64(
-                    h,
-                    ((z as u64) << 32) | ((inst.site_id as u64) << 16) | (inst.type_id as u64),
-                );
+                ordered_vis[ord_len] = ((z as u32) << 24)
+                    | (((inst.site_id as u32) & 0xFFFF) << 8)
+                    | (inst.type_id as u32);
+                ord_len += 1;
             }
         } else {
             hidden_by_zone[z] += 1;
         }
     }
+
+    if ord_len > 1 {
+        ordered_vis[..ord_len].sort_unstable();
+    }
+    for &ow in &ordered_vis[..ord_len] {
+        h = fx_mix64(h, ow as u64);
+    }
+
+    for s in 0..n {
+        let elim = if seat_has_unpub[s] {
+            rule.all_types_mask & !seat_feas_union[s]
+        } else {
+            0
+        };
+        h = fx_mix128(h, elim);
+    }
+
+    let mut mixed_counts = [0u8; MAX_TYPES];
     for z in 0..MAX_ZONES {
-        if hidden_by_zone[z] > 0 {
-            h = fx_mix64(h, ((z as u64) << 16) | (hidden_by_zone[z] as u64));
+        if st.zone_totals[z] == 0 {
+            continue;
         }
-        for t in 0..rule.num_types {
-            let c = known_by_zone_type[z][t];
-            if c > 0 {
-                h = fx_mix64(h, ((z as u64) << 24) | ((t as u64) << 8) | (c as u64));
+        let hid = hidden_by_zone[z];
+        if hid > 0 {
+            h = fx_mix64(h, ((z as u64) << 16) | (hid as u64));
+        }
+        if (vis_zone_mask & (1u64 << z)) == 0 {
+            continue;
+        }
+        if hid == 0 {
+            // Fast path (99% of active zones): every card in `z` is visible to `actor`,
+            // so visible counts equal `st.zone_counts[z]` directly via `st.zone_presence[z]`!
+            let mut pres = st.zone_presence[z];
+            while pres != 0 {
+                let t = pres.trailing_zeros() as usize;
+                if t < nt {
+                    let c = st.zone_counts[z][t];
+                    if c > 0 {
+                        h = fx_mix64(h, ((z as u64) << 24) | ((t as u64) << 8) | (c as u64));
+                    }
+                }
+                pres &= pres - 1;
+            }
+        } else {
+            // Mixed visible/hidden zone: zero only `[0..nt]` locally (`<= 128 B`)
+            mixed_counts[..nt].fill(0);
+            let z_u8 = z as u8;
+            for idx in 0..nc {
+                let inst = &st.instances[idx];
+                if inst.zone_id == z_u8 && (inst.known_mask & abit) != 0 {
+                    let t = inst.type_id as usize;
+                    if t < nt {
+                        mixed_counts[t] = mixed_counts[t].saturating_add(1);
+                    }
+                }
+            }
+            for (t, &c) in mixed_counts[..nt].iter().enumerate() {
+                if c > 0 {
+                    h = fx_mix64(h, ((z as u64) << 24) | ((t as u64) << 8) | (c as u64));
+                }
             }
         }
     }

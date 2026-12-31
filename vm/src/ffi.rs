@@ -12,7 +12,7 @@ use std::path::Path;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 
@@ -521,14 +521,22 @@ impl SeatHistoryCache {
     }
 }
 
+#[inline]
+fn empty_shared_history() -> Arc<[TokenHistoryStep]> {
+    static EMPTY: OnceLock<Arc<[TokenHistoryStep]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from(&[][..])))
+}
+
 struct EnvSlot {
     rule_idx: u16,
     cur_rule: Arc<CompiledRule>,
     state: VmState,
-    history: Vec<TokenHistoryStep>,
+    shared_history: Arc<[TokenHistoryStep]>,
+    local_history: Vec<TokenHistoryStep>,
     legal_cache: Vec<VmAction>,
     selected_action_indices: Vec<u16>,
     perm: SymmetryPermuter,
+    shared_static_prefix: Option<Arc<[u16]>>,
     static_prefix: Vec<u16>,
     decision_buf: Vec<u16>,
     anchors_cache: DecisionFrameAnchors,
@@ -615,10 +623,12 @@ impl EnvSlot {
             rule_idx,
             cur_rule: rule,
             state: st,
-            history: Vec::with_capacity(hist_cap),
+            shared_history: empty_shared_history(),
+            local_history: Vec::with_capacity(hist_cap),
             legal_cache,
             selected_action_indices,
             perm,
+            shared_static_prefix: None,
             static_prefix,
             decision_buf: Vec::with_capacity(2048),
             anchors_cache: DecisionFrameAnchors::default(),
@@ -643,6 +653,55 @@ impl EnvSlot {
         }
     }
 
+    #[inline(always)]
+    fn static_prefix_slice(&self) -> &[u16] {
+        match &self.shared_static_prefix {
+            Some(arc) => arc.as_ref(),
+            None => self.static_prefix.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    fn total_history_len(&self) -> usize {
+        self.shared_history.len() + self.local_history.len()
+    }
+
+    #[cfg(all(test, feature = "ts-frontend"))]
+    #[inline(always)]
+    fn history_slices_from(&self, start_ev: usize) -> (&[TokenHistoryStep], &[TokenHistoryStep]) {
+        let sh_len = self.shared_history.len();
+        if start_ev < sh_len {
+            (&self.shared_history[start_ev..], self.local_history.as_slice())
+        } else {
+            let loc_off = (start_ev - sh_len).min(self.local_history.len());
+            (&[], &self.local_history[loc_off..])
+        }
+    }
+
+    fn freeze_shared_history(&self) -> Arc<[TokenHistoryStep]> {
+        let total = self.total_history_len();
+        if total == 0 {
+            return empty_shared_history();
+        }
+        if self.local_history.is_empty() {
+            return Arc::clone(&self.shared_history);
+        }
+        if self.shared_history.is_empty() {
+            return Arc::from(self.local_history.as_slice());
+        }
+        let mut combined = Vec::with_capacity(total);
+        combined.extend_from_slice(&self.shared_history);
+        combined.extend_from_slice(&self.local_history);
+        Arc::from(combined)
+    }
+
+    fn freeze_shared_static_prefix(&self) -> Arc<[u16]> {
+        match &self.shared_static_prefix {
+            Some(arc) => Arc::clone(arc),
+            None => Arc::from(self.static_prefix.as_slice()),
+        }
+    }
+
     #[inline]
     fn clear_history_caches(&mut self) {
         let gen = self.state.redeal_count;
@@ -653,8 +712,8 @@ impl EnvSlot {
 
     fn ensure_rule_capacities(&mut self, num_seats: usize, max_steps: usize) {
         let hist_cap = max_steps.clamp(256, 2048) + 8;
-        if self.history.capacity() < hist_cap {
-            self.history.reserve(hist_cap - self.history.len());
+        if self.local_history.capacity() < hist_cap {
+            self.local_history.reserve(hist_cap - self.local_history.len());
         }
         let tok_cap = (hist_cap * 12).clamp(2048, 8192);
         let limit = num_seats.min(MAX_SEATS);
@@ -674,9 +733,13 @@ impl EnvSlot {
         self.rule_idx = rule_idx;
         self.cur_rule = rule;
         self.state = new_episode(&self.cur_rule, seed);
-        self.history.clear();
+        if !self.shared_history.is_empty() {
+            self.shared_history = empty_shared_history();
+        }
+        self.local_history.clear();
         self.clear_history_caches();
         self.perm = SymmetryPermuter::from_seed(&self.cur_rule, seed, permute_symmetry);
+        self.shared_static_prefix = None;
         encode_static_prefix_into(&self.cur_rule, &self.perm, &mut self.static_prefix);
         self.refresh_legal_actions(max_actions);
         self.prev_actor = self.state.current_seat;
@@ -718,20 +781,31 @@ impl EnvSlot {
             &mut self.anchors_cache,
             belief_out,
         );
-        let p_len = self.static_prefix.len();
+        let p_len = self.static_prefix_slice().len();
         let d_len = self.decision_buf.len();
 
-        // Update observer seat's lazy incremental history cache
+        // Update observer seat's lazy incremental history cache across `shared_history` + `local_history`
         let cur_gen = self.state.redeal_count;
+        let total_hist = self.total_history_len();
+        let (hist_a, hist_b) = {
+            let sh_len = self.shared_history.len();
+            let cache_pre = &mut self.seat_hist_caches[(actor as usize).min(MAX_SEATS - 1)];
+            if cache_pre.redeal_gen != cur_gen || (cache_pre.encoded_up_to as usize) > total_hist {
+                cache_pre.clear(cur_gen);
+            }
+            let start_ev = cache_pre.encoded_up_to as usize;
+            if start_ev < sh_len {
+                (&self.shared_history[start_ev..], self.local_history.as_slice())
+            } else {
+                let loc_off = (start_ev - sh_len).min(self.local_history.len());
+                (&[][..], &self.local_history[loc_off..])
+            }
+        };
         let cache_idx = (actor as usize).min(MAX_SEATS - 1);
-        let cache = &mut self.seat_hist_caches[cache_idx];
-        if cache.redeal_gen != cur_gen || (cache.encoded_up_to as usize) > self.history.len() {
-            cache.clear(cur_gen);
-        }
-        let start_ev = cache.encoded_up_to as usize;
-        if start_ev < self.history.len() {
+        if !hist_a.is_empty() || !hist_b.is_empty() {
+            let cache = &mut self.seat_hist_caches[cache_idx];
             let mut ev_buf = [0u16; MAX_ACTION_TOKENS];
-            for ev in &self.history[start_ev..] {
+            for ev in hist_a.iter().chain(hist_b.iter()) {
                 if ev.redeal_gen == cur_gen {
                     let tok_start = cache.tok_buf.len();
                     let elen =
@@ -741,8 +815,13 @@ impl EnvSlot {
                     cache.spans.push((tok_start as u32, elen as u16));
                 }
             }
-            cache.encoded_up_to = self.history.len() as u32;
+            cache.encoded_up_to = total_hist as u32;
         }
+        let pref_slice: &[u16] = match &self.shared_static_prefix {
+            Some(arc) => arc.as_ref(),
+            None => self.static_prefix.as_slice(),
+        };
+        let cache = &self.seat_hist_caches[cache_idx];
 
         let raw_hist: usize = 1 + cache.tok_buf.len();
         let mut cursor = 0usize;
@@ -750,7 +829,7 @@ impl EnvSlot {
         if let Some(obs_row) = obs_row_opt {
             if p_len + d_len + 2 >= seq_cap {
                 let take_p = p_len.min(seq_cap.saturating_sub(d_len));
-                obs_row[..take_p].copy_from_slice(&self.static_prefix[..take_p]);
+                obs_row[..take_p].copy_from_slice(&pref_slice[..take_p]);
                 cursor += take_p;
                 let d_start = cursor;
                 let take_d = d_len.min(seq_cap - cursor);
@@ -763,7 +842,7 @@ impl EnvSlot {
                 self.last_history_ntp_end = d_start as u16;
                 self.last_decision_len = take_d as u16;
             } else if p_len + raw_hist + d_len <= seq_cap {
-                obs_row[..p_len].copy_from_slice(&self.static_prefix);
+                obs_row[..p_len].copy_from_slice(pref_slice);
                 cursor += p_len;
                 obs_row[cursor] = TOK_SEC_HISTORY;
                 cursor += 1;
@@ -782,7 +861,7 @@ impl EnvSlot {
                 self.last_decision_len = d_len as u16;
             } else {
                 let budget = seq_cap - p_len - d_len;
-                obs_row[..p_len].copy_from_slice(&self.static_prefix);
+                obs_row[..p_len].copy_from_slice(pref_slice);
                 cursor += p_len;
                 let h_start = cursor;
                 let mut ntp_start_opt: Option<usize> = None;
@@ -963,7 +1042,7 @@ impl EnvSlot {
                 let act = self.legal_cache[real_idx];
                 acted_seat = act.actor;
                 let h_ev = TokenHistoryStep::record_before_step(&self.cur_rule, &self.state, act);
-                self.history.push(h_ev);
+                self.local_history.push(h_ev);
                 let _ = step_fast(&self.cur_rule, &mut self.state, act, None);
 
                 let next_obs = if self.state.is_terminal() {
@@ -2048,9 +2127,13 @@ impl BatchEnv {
         if rule_changed {
             let seed = mix_seed(base_seed, idx as u64, slot.episode_id);
             slot.perm = SymmetryPermuter::from_seed(&slot.cur_rule, seed, permute);
+            slot.shared_static_prefix = None;
             encode_static_prefix_into(&slot.cur_rule, &slot.perm, &mut slot.static_prefix);
         }
-        slot.history.clear();
+        if !slot.shared_history.is_empty() {
+            slot.shared_history = empty_shared_history();
+        }
+        slot.local_history.clear();
         slot.clear_history_caches();
         slot.prev_actor = slot.state.current_seat;
         slot.terminal_emitted = slot.state.is_terminal();
@@ -2133,6 +2216,8 @@ impl BatchEnv {
         let rule = &src.cur_rule;
         let act_cap = self.max_actions;
         let n_seats = rule.spec.num_seats;
+        let shared_hist = src.freeze_shared_history();
+        let shared_pref = src.freeze_shared_static_prefix();
         let slots: Vec<EnvSlot> = (0..p)
             .into_par_iter()
             .map(|k| {
@@ -2165,11 +2250,13 @@ impl BatchEnv {
                     rule_idx: 0,
                     cur_rule: Arc::clone(rule),
                     state: st,
-                    history: src.history.clone(),
+                    shared_history: Arc::clone(&shared_hist),
+                    local_history: Vec::new(),
                     legal_cache,
                     selected_action_indices,
                     perm: src.perm,
-                    static_prefix: src.static_prefix.clone(),
+                    shared_static_prefix: Some(Arc::clone(&shared_pref)),
+                    static_prefix: Vec::new(),
                     decision_buf: Vec::with_capacity(512),
                     anchors_cache: DecisionFrameAnchors::default(),
                     seat_hist_caches,
@@ -2442,9 +2529,31 @@ pub unsafe extern "C" fn unigame_rule_checksum64(rule_ptr: *const RuleHandle) ->
         0
     } else {
         let handle = &*rule_ptr;
-        crate::bytecode::verify_bytecode_static(&handle.inner)
-            .map(|r| r.checksum64)
-            .unwrap_or(0)
+        handle.inner.checksum64
+    }
+}
+
+/// Runs static bytecode verification plus `probe_episodes` micro-sandbox admission probing
+/// (`legal_actions.len() <= max_actions_cap`, zero non-yielding infinite loops, step-by-step
+/// card conservation, and `MoneyLedger` zero-sum solvency).
+/// Returns `0` when safe, `-1` on null `rule_ptr`, or `1` when rejected.
+#[no_mangle]
+pub unsafe extern "C" fn unigame_rule_verify_fuzz_safe(
+    rule_ptr: *const RuleHandle,
+    probe_episodes: u32,
+    max_actions_cap: usize,
+) -> i32 {
+    if rule_ptr.is_null() {
+        return -1;
+    }
+    let handle = &*rule_ptr;
+    match crate::bytecode::verify_fuzzer_rule_admission(
+        &handle.inner,
+        probe_episodes,
+        max_actions_cap,
+    ) {
+        Ok(()) => 0,
+        Err(_) => 1,
     }
 }
 
@@ -3060,13 +3169,17 @@ mod tests {
                         let row = &obs_tokens[i * seq_cap..i * seq_cap + seq_cap];
 
                         // Compare against full from-scratch `encode_episode_observation`!
-                        let p_len = slot.static_prefix.len();
+                        let p_len = slot.static_prefix_slice().len();
                         let d_len = slot.decision_buf.len();
                         if p_len + d_len + 2 < seq_cap {
+                            let (ha, hb) = slot.history_slices_from(0);
+                            let mut full_hist = Vec::with_capacity(ha.len() + hb.len());
+                            full_hist.extend_from_slice(ha);
+                            full_hist.extend_from_slice(hb);
                             let gt = encode_episode_observation(
                                 rule,
                                 &slot.state,
-                                &slot.history,
+                                &full_hist,
                                 &[],
                                 Some(actor),
                                 &slot.perm,
@@ -3584,6 +3697,196 @@ mod tests {
             unigame_batch_free(env_ptr);
             for h in handles {
                 unigame_rule_free(h);
+            }
+        }
+    }
+
+    #[test]
+    fn test_phase3a_clone_determinize_64_shared_history_and_verify_fuzz_safe_cabi() {
+        let rules = load_all_14_rules();
+
+        // 1. C-ABI `unigame_rule_verify_fuzz_safe`: null safety + all 14 games pass + cap rejection
+        unsafe {
+            assert_eq!(unigame_rule_verify_fuzz_safe(ptr::null(), 8, 4096), -1);
+            for (name, rule) in &rules {
+                let h = RuleHandle {
+                    inner: Arc::clone(rule),
+                };
+                assert_eq!(
+                    unigame_rule_verify_fuzz_safe(&h, 8, 4096),
+                    0,
+                    "canonical game {} failed unigame_rule_verify_fuzz_safe",
+                    name
+                );
+                assert_eq!(
+                    unigame_rule_checksum64(&h),
+                    rule.checksum64,
+                    "cached checksum64 mismatch on {}",
+                    name
+                );
+            }
+            let ddz = &rules
+                .iter()
+                .find(|(n, _)| n == "doudizhu_54")
+                .expect("doudizhu_54")
+                .1;
+            let h_ddz = RuleHandle {
+                inner: Arc::clone(ddz),
+            };
+            assert_eq!(
+                unigame_rule_verify_fuzz_safe(&h_ddz, 4, 3),
+                1,
+                "must reject rule exceeding max_actions_cap=3"
+            );
+            assert_eq!(
+                unigame_rule_verify_fuzz_safe(&h_ddz, 0, 4096),
+                1,
+                "probe_episodes=0 must be rejected"
+            );
+        }
+
+        // 2. `clone_determinize` 64 particles: zero-copy `Arc<[TokenHistoryStep]>` & `Arc<[u16]>`
+        //    sharing + bit-exact `SeatHistoryCache` continuation across normal & sliding-window caps!
+        let sgs_rule = Arc::clone(
+            &rules
+                .iter()
+                .find(|(n, _)| n == "sanguosha_poker_108")
+                .expect("sanguosha_poker_108")
+                .1,
+        );
+        for &seq_cap in &[384usize, 1024usize] {
+            let mut base_env = BatchEnv::new(Arc::clone(&sgs_rule), 2, 20261231, seq_cap, 128, true);
+            let mut num_legal = vec![0u16; 2];
+            let mut ep_base = FusedEncodePtrs {
+                out_num_legal: num_legal.as_mut_ptr(),
+                ..FusedEncodePtrs::default()
+            };
+            unsafe {
+                base_env.encode_all_raw(&ep_base, 0);
+            }
+            for step_i in 0..14usize {
+                let acts = [
+                    ((step_i * 3) % (num_legal[0].max(1) as usize)) as u16,
+                    ((step_i * 5) % (num_legal[1].max(1) as usize)) as u16,
+                ];
+                unsafe {
+                    base_env.step_and_encode_raw(&acts, true, None, Some(&mut ep_base), 0);
+                }
+            }
+            assert!(
+                base_env.slots[0].total_history_len() > 0,
+                "expected non-empty history before clone_determinize"
+            );
+
+            let obs_seat = base_env.slots[0].state.current_seat;
+            let root_ikey = compute_infoset_key(&sgs_rule, &base_env.slots[0].state, obs_seat);
+            let mut particles = base_env.clone_determinize(0, 64, obs_seat as i8, 0xCAFE_BEEF);
+            assert_eq!(particles.batch_size(), 64);
+
+            let p0_hist_ptr = particles.slots[0].shared_history.as_ptr();
+            let p0_pref_ptr = particles.slots[0]
+                .shared_static_prefix
+                .as_ref()
+                .expect("shared_static_prefix must be populated")
+                .as_ptr();
+            let expected_shared_len = base_env.slots[0].total_history_len();
+
+            for k in 0..64 {
+                let sk = &particles.slots[k];
+                assert_eq!(sk.shared_history.len(), expected_shared_len);
+                assert_eq!(
+                    sk.shared_history.as_ptr(),
+                    p0_hist_ptr,
+                    "all 64 particles must share the exact same Arc<[TokenHistoryStep]> allocation"
+                );
+                assert_eq!(
+                    sk.local_history.capacity(),
+                    0,
+                    "freshly forked particle local_history must have 0 heap capacity"
+                );
+                assert_eq!(
+                    sk.static_prefix.capacity(),
+                    0,
+                    "freshly forked particle static_prefix Vec must have 0 heap capacity"
+                );
+                assert_eq!(
+                    sk.shared_static_prefix.as_ref().unwrap().as_ptr(),
+                    p0_pref_ptr,
+                    "all 64 particles must share the exact same Arc<[u16]> static prefix"
+                );
+                assert!(sk.state.verify_conservation(&sgs_rule.expected_type_counts));
+                assert_eq!(
+                    compute_infoset_key(&sgs_rule, &sk.state, obs_seat),
+                    root_ikey,
+                    "determinized particle {} leaked hidden state into InfoSetKey",
+                    k
+                );
+            }
+
+            // Step all 64 particles forward independently (appending into `local_history`) and verify
+            // per-seat incremental history cache matches from-scratch `encode_episode_observation`!
+            let mut p_obs = vec![0u16; 64 * seq_cap];
+            let mut p_lens = vec![0u16; 64];
+            let mut p_nleg = vec![0u16; 64];
+            let mut p_ikeys = vec![0u64; 64];
+            let ep_part = FusedEncodePtrs {
+                out_obs_tokens: p_obs.as_mut_ptr(),
+                out_obs_lens: p_lens.as_mut_ptr(),
+                out_num_legal: p_nleg.as_mut_ptr(),
+                out_infoset_keys: p_ikeys.as_mut_ptr(),
+                ..FusedEncodePtrs::default()
+            };
+            unsafe {
+                particles.encode_all_raw(&ep_part, FUSED_FLAG_META);
+            }
+            assert!(p_ikeys.iter().all(|&ik| ik == root_ikey));
+
+            let mut p_acts = vec![0u16; 64];
+            for step_p in 0..10usize {
+                for k in 0..64 {
+                    let nl = (p_nleg[k] as usize).max(1);
+                    p_acts[k] = ((step_p * 7 + k * 3) % nl) as u16;
+                }
+                unsafe {
+                    particles.step_and_encode_raw(
+                        &p_acts,
+                        false,
+                        None,
+                        Some(&ep_part),
+                        FUSED_FLAG_META,
+                    );
+                }
+                for k in 0..64 {
+                    let sk = &particles.slots[k];
+                    let actor = sk.state.current_seat;
+                    let olen = p_lens[k] as usize;
+                    let row = &p_obs[k * seq_cap..k * seq_cap + seq_cap];
+                    let p_len = sk.static_prefix_slice().len();
+                    let d_len = sk.decision_buf.len();
+                    if p_len + d_len + 2 < seq_cap {
+                        let (ha, hb) = sk.history_slices_from(0);
+                        let mut full_hist = Vec::with_capacity(ha.len() + hb.len());
+                        full_hist.extend_from_slice(ha);
+                        full_hist.extend_from_slice(hb);
+                        let gt = encode_episode_observation(
+                            &sgs_rule,
+                            &sk.state,
+                            &full_hist,
+                            &[],
+                            Some(actor),
+                            &sk.perm,
+                            Some(seq_cap),
+                        );
+                        assert_eq!(
+                            &row[..olen],
+                            gt.sequence_tokens.as_slice(),
+                            "shared+local history cache mismatch on particle={} step={} seq_cap={}",
+                            k,
+                            step_p,
+                            seq_cap
+                        );
+                    }
+                }
             }
         }
     }

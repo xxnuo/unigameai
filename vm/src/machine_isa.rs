@@ -1802,16 +1802,77 @@ fn apply_yield_domain(
                     && st.mem_slots[MEM_ACTIVE_SUBSET].tier == 0
                 {
                     let target_key = st.mem_slots[MEM_ACTIVE_SUBSET].primary_key;
+                    let target_shape = st.mem_slots[MEM_ACTIVE_SUBSET].shape_sig;
                     let mut elim_mask = 0u128;
                     for tid in 0..rule.num_types {
-                        if st.eff_rank[tid] > target_key {
+                        let ep = st.eff_rank[tid];
+                        let is_wild = (st.wild_mask & (1u128 << tid)) != 0;
+                        let can_beat_single = rule.spec.subset_patterns.iter().any(|pat| match &pat.kind {
+                            SubsetPatternKind::AdjacencyChain {
+                                len_min,
+                                tuple_size,
+                                step_delta,
+                                max_rank,
+                                pure_only,
+                                attach,
+                                ..
+                            } => {
+                                *step_delta == 0
+                                    && *tuple_size == 1
+                                    && *len_min <= 1
+                                    && matches!(attach, AttachmentSpec::None)
+                                    && ep <= *max_rank
+                                    && (!*pure_only || !is_wild)
+                                    && (pat.tier > 0
+                                        || (ep > target_key
+                                            && crate::pattern::encode_shape_sig(
+                                                pat.id,
+                                                1,
+                                                1,
+                                                AttachmentSpec::None,
+                                            ) == target_shape))
+                            }
+                            SubsetPatternKind::UniformTupleScale {
+                                min_len,
+                                max_len,
+                                max_rank,
+                                tier_base,
+                                ..
+                            } => {
+                                *min_len <= 1
+                                    && *max_len >= 1
+                                    && ep <= *max_rank
+                                    && (*tier_base > 0
+                                        || (ep > target_key
+                                            && crate::pattern::encode_shape_sig(
+                                                pat.id,
+                                                1,
+                                                1,
+                                                AttachmentSpec::None,
+                                            ) == target_shape))
+                            }
+                            SubsetPatternKind::ExactMultiset { required } => {
+                                required.len() == 1
+                                    && required[0] == (tid as u8, 1)
+                                    && (pat.tier > 0 || i16::MAX > target_key)
+                            }
+                        });
+                        if can_beat_single {
                             elim_mask |= 1u128 << tid;
                         }
                     }
+                    elim_mask &= !st.locked_mask;
                     let hz = zone_seat_private(actor);
                     for idx in 0..(st.num_cards as usize) {
                         if st.instances[idx].zone_id == hz {
                             st.inst_feasible[idx] &= !elim_mask;
+                            debug_assert!(
+                                (st.inst_feasible[idx] & (1u128 << st.instances[idx].type_id))
+                                    != 0,
+                                "inst_feasible deduction falsely eliminated ground-truth card type {} (locked_mask=0x{:x})",
+                                st.instances[idx].type_id,
+                                st.locked_mask
+                            );
                         }
                     }
                 }

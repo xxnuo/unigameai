@@ -131,6 +131,7 @@ fn deal_and_reset_zones(rule: &CompiledRule, st: &mut VmState, rng: &mut FastRng
         inst.order_idx = (pos & 0xFF) as u8;
         inst.site_id = pos as u16;
         st.inst_feasible[pos] = rule.back_domain_masks[(inst.back_group as usize).min(15)];
+        debug_assert!((st.inst_feasible[pos] & (1u128 << inst.type_id)) != 0);
     }
     for pos in 0..idx {
         let tid = st.instances[pos].type_id;
@@ -536,8 +537,12 @@ fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
         if st.pending_mode == PendingMode::Terminal
             || target_pc == BLOCK_HALT
             || (target_pc as usize) >= bc_len
-            || hops > 4096
         {
+            st.pending_mode = PendingMode::Terminal;
+            return;
+        }
+        if hops > 4096 {
+            st.block_pc = crate::compiler::BLOCK_TRAP_NON_YIELDING;
             st.pending_mode = PendingMode::Terminal;
             return;
         }
@@ -597,8 +602,14 @@ fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
 
 pub fn keeper_complete(rule: &CompiledRule, st: &mut VmState) {
     let bc = &rule.bytecode;
+    let mut barrier_hops = 0usize;
     loop {
         if st.pending_mode == PendingMode::Terminal || st.step_count >= rule.spec.max_steps_guard {
+            st.pending_mode = PendingMode::Terminal;
+            return;
+        }
+        if barrier_hops > 4096 {
+            st.block_pc = crate::compiler::BLOCK_TRAP_NON_YIELDING;
             st.pending_mode = PendingMode::Terminal;
             return;
         }
@@ -618,6 +629,7 @@ pub fn keeper_complete(rule: &CompiledRule, st: &mut VmState) {
                 ..
             } => {
                 if st.barrier_pending_mask == 0 {
+                    barrier_hops += 1;
                     enter_block(rule, st, cb.e0);
                     continue;
                 }

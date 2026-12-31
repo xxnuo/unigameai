@@ -2734,4 +2734,1055 @@ mod tests {
         }
         assert_eq!(leak_hits, 0, "KERNEL_LEAK_HITS must be strictly 0");
     }
+
+    fn make_minimal_test_cards(n: u8, count_each: u8) -> Vec<CardDef> {
+        (0..n)
+            .map(|i| CardDef {
+                id: i,
+                label: format!("C{}", i),
+                group: (i % 2) as i16,
+                rank: (i as i16) + 3,
+                coords: [-1, -1],
+                score: 0,
+                attrs: [0, 0, 0, 0],
+                count: count_each,
+                back_group: 0,
+            })
+            .collect()
+    }
+
+    fn make_minimal_setup(deal_per_seat: u16) -> SetupSpec {
+        SetupSpec {
+            shuffle_cluster_kappa: 0,
+            deal_per_seat,
+            aux0_cards: 0,
+            aux1_cards: 0,
+            source_tail_reserve: 0,
+            boxes: Vec::new(),
+            init_regs: Vec::new(),
+            init_seat_vars: Vec::new(),
+            carry_global_vars: Vec::new(),
+            carry_seat_vars: Vec::new(),
+            marker_wild: MarkerWildSpec::None,
+            initial_actor: InitialActorPolicy::FixedSeat(0),
+            prior_order: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_phase3a_step31_infoset_key_no_collision_zero_leak_and_canonical_action_sig() {
+        use crate::money::MoneyRuleSpec;
+        use crate::snapshot::{action_signature, compute_infoset_key, fork_determinized_worlds};
+        use crate::state::{
+            zone_seat_private, ActionOp, CallFrame, MemPlaySlot, PendingMode, VmAction,
+            MEM_ACTIVE_SUBSET, MEM_LAST_SINGLE,
+        };
+        use std::collections::HashSet;
+
+        // 1. Canonical `action_signature`: order-independent `pairs` + `macro_bucket` discrimination
+        let mut a1 = VmAction::empty(ActionOp::EmitSubset, 0);
+        a1.macro_bucket = 3;
+        a1.declared_tier = 1;
+        a1.declared_key = 12;
+        a1.param = 7;
+        a1.declared_shape = 0x1234_5678;
+        a1.pairs[0] = (9, 1);
+        a1.pairs[1] = (2, 3);
+        a1.pairs[2] = (5, 2);
+        a1.num_pairs = 3;
+        a1.total_cards = 6;
+
+        let mut a2 = a1;
+        a2.pairs[0] = (2, 3);
+        a2.pairs[1] = (5, 2);
+        a2.pairs[2] = (9, 1);
+        assert_eq!(
+            action_signature(&a1),
+            action_signature(&a2),
+            "permuted `pairs` multiset must produce identical action_signature"
+        );
+
+        let mut a_split = a1;
+        a_split.pairs[0] = (5, 1);
+        a_split.pairs[1] = (2, 1);
+        a_split.pairs[2] = (9, 1);
+        a_split.pairs[3] = (2, 2);
+        a_split.pairs[4] = (5, 1);
+        a_split.num_pairs = 5;
+        assert_eq!(
+            action_signature(&a1),
+            action_signature(&a_split),
+            "unmerged duplicate `type_id` entries of equal multiset must produce identical action_signature"
+        );
+
+        let mut a_diff_bucket = a1;
+        a_diff_bucket.macro_bucket = 4;
+        assert_ne!(
+            action_signature(&a1),
+            action_signature(&a_diff_bucket),
+            "distinct `macro_bucket` must produce distinct action_signature"
+        );
+
+        // 2. `compute_infoset_key` zero-collision check across every newly covered visible field
+        let spec_a = RuleSpec {
+            title: "InfoSetSpecA".into(),
+            num_seats: 4,
+            max_steps_guard: 100,
+            cards: make_minimal_test_cards(8, 2),
+            partition_mode: PartitionMode::Independent,
+            money: MoneyRuleSpec::default(),
+            wild_selector: WildSelector::MatchRankReg { reg: 2 },
+            rank_remap: RankRemap::MatchRankReg {
+                reg: 2,
+                mapped_rank: 99,
+            },
+            group_remap: GroupRemap::None,
+            subset_patterns: Vec::new(),
+            partition_patterns: Vec::new(),
+            setup: make_minimal_setup(4),
+            blocks: vec![
+                BlockSpec {
+                    id: "b0".into(),
+                    kind: BlockKind::PlayerYield {
+                        schedule: YieldSchedule::Single(SeatRef::CurrentActor),
+                        domain: YieldDomain::IntRange {
+                            min_val: VarOperand::Const(0),
+                            max_val: VarOperand::Const(1),
+                            step_unit: 1,
+                            allow_pass: true,
+                            out_var: VarDest::GlobalVar(0),
+                        },
+                        next_block: "b1".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "b1".into(),
+                    kind: BlockKind::KeeperOp {
+                        op: KeeperMicroOp::SetTerminal {
+                            winning_group_var: None,
+                        },
+                        next_block: "HALT".into(),
+                    },
+                },
+            ],
+        };
+        let mut spec_b = spec_a.clone();
+        spec_b.blocks[0] = BlockSpec {
+            id: "b0".into(),
+            kind: BlockKind::PlayerYield {
+                schedule: YieldSchedule::Single(SeatRef::CurrentActor),
+                domain: YieldDomain::IntRange {
+                    min_val: VarOperand::Const(0),
+                    max_val: VarOperand::Const(5),
+                    step_unit: 2,
+                    allow_pass: false,
+                    out_var: VarDest::GlobalVar(0),
+                },
+                next_block: "b1".into(),
+            },
+        };
+        let rule_a = CompiledRule::compile(spec_a).unwrap();
+        let rule_b = CompiledRule::compile(spec_b).unwrap();
+        assert_ne!(rule_a.checksum64, 0);
+        assert_ne!(rule_a.checksum64, rule_b.checksum64);
+
+        let base_st = new_episode(&rule_a, 20261231);
+        let base_ik = compute_infoset_key(&rule_a, &base_st, 0);
+        assert_ne!(
+            base_ik,
+            compute_infoset_key(&rule_b, &base_st, 0),
+            "different rule.checksum64 must never collide on identical VmState"
+        );
+
+        let mut seen_keys = HashSet::new();
+        seen_keys.insert(base_ik);
+
+        let mut assert_distinct_mutation = |label: &str, mut_fn: &dyn Fn(&mut crate::state::VmState)| {
+            let mut m = base_st;
+            mut_fn(&mut m);
+            let k = compute_infoset_key(&rule_a, &m, 0);
+            assert_ne!(k, base_ik, "mutation '{}' collided with base InfoSetKey!", label);
+            assert!(
+                seen_keys.insert(k),
+                "mutation '{}' collided with another distinct state mutation!",
+                label
+            );
+        };
+
+        assert_distinct_mutation("redeal_count", &|s| s.redeal_count = 2);
+        assert_distinct_mutation("ring_probe_tried", &|s| s.ring_probe_tried = true);
+        assert_distinct_mutation("frame_stack_ret_pc_1", &|s| {
+            s.frame_depth = 1;
+            s.frame_stack[0] = CallFrame {
+                return_pc: 1,
+                saved_actor: 2,
+                restore_actor: true,
+                pad: 0,
+            };
+        });
+        assert_distinct_mutation("frame_stack_ret_pc_2", &|s| {
+            s.frame_depth = 1;
+            s.frame_stack[0] = CallFrame {
+                return_pc: 2,
+                saved_actor: 2,
+                restore_actor: true,
+                pad: 0,
+            };
+        });
+        assert_distinct_mutation("frame_stack_saved_actor", &|s| {
+            s.frame_depth = 1;
+            s.frame_stack[0] = CallFrame {
+                return_pc: 1,
+                saved_actor: 3,
+                restore_actor: true,
+                pad: 0,
+            };
+        });
+        assert_distinct_mutation("frame_stack_restore_flag", &|s| {
+            s.frame_depth = 1;
+            s.frame_stack[0] = CallFrame {
+                return_pc: 1,
+                saved_actor: 2,
+                restore_actor: false,
+                pad: 0,
+            };
+        });
+        assert_distinct_mutation("locked_mask_lo", &|s| s.locked_mask = 1u128 << 3);
+        assert_distinct_mutation("locked_mask_hi", &|s| s.locked_mask = 1u128 << 90);
+        assert_distinct_mutation("reveal_emit_mask", &|s| s.reveal_emit_mask = 1u128 << 2);
+        assert_distinct_mutation("marker_type_id", &|s| s.marker_type_id = 5);
+        assert_distinct_mutation("visible_wild_mask", &|s| s.wild_mask = 1u128 << 4);
+        assert_distinct_mutation("visible_eff_rank", &|s| s.eff_rank[0] = 77);
+        assert_distinct_mutation("finish_order_1_2", &|s| {
+            s.finished_mask = (1 << 1) | (1 << 2);
+            s.finish_count = 2;
+            s.finish_order[0] = 1;
+            s.finish_order[1] = 2;
+        });
+        assert_distinct_mutation("finish_order_2_1", &|s| {
+            s.finished_mask = (1 << 1) | (1 << 2);
+            s.finish_count = 2;
+            s.finish_order[0] = 2;
+            s.finish_order[1] = 1;
+        });
+        assert_distinct_mutation("emit_counts", &|s| s.emit_counts[2] = 4);
+        assert_distinct_mutation("money_net_delta", &|s| s.money.net_delta[1] = -50);
+        assert_distinct_mutation("money_entry_cap", &|s| s.money.entry_cap[1] = 750);
+        assert_distinct_mutation("money_rake", &|s| s.money.rake_collected = 20);
+        assert_distinct_mutation("mem_lead_group_0", &|s| {
+            s.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot {
+                occupied: true,
+                owner_seat: 1,
+                tier: 0,
+                primary_key: 8,
+                shape_sig: 0x0101_0100,
+                lead_group: 0,
+                card_count: 1,
+                single_type_id: 2,
+            };
+        });
+        assert_distinct_mutation("mem_lead_group_1", &|s| {
+            s.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot {
+                occupied: true,
+                owner_seat: 1,
+                tier: 0,
+                primary_key: 8,
+                shape_sig: 0x0101_0100,
+                lead_group: 1,
+                card_count: 1,
+                single_type_id: 2,
+            };
+        });
+        assert_distinct_mutation("mem_single_type_id", &|s| {
+            s.mem_slots[MEM_LAST_SINGLE] = MemPlaySlot {
+                occupied: true,
+                owner_seat: 2,
+                tier: 0,
+                primary_key: 5,
+                shape_sig: 1,
+                lead_group: 0,
+                card_count: 1,
+                single_type_id: 6,
+            };
+        });
+        assert_distinct_mutation("trick_plays_taken", &|s| s.trick_plays_taken = 2);
+        assert_distinct_mutation("trick_leader", &|s| s.trick_leader = 3);
+        assert_distinct_mutation("trick_lead_group_0", &|s| s.trick_lead_group = 0);
+        assert_distinct_mutation("trick_lead_group_2", &|s| s.trick_lead_group = 2);
+        assert_distinct_mutation("trick_tuple_size", &|s| s.trick_tuple_size = 2);
+        assert_distinct_mutation("trick_chain_len", &|s| s.trick_chain_len = 3);
+        assert_distinct_mutation("trick_card_count", &|s| s.trick_card_count = 6);
+        assert_distinct_mutation("trick_best_seat", &|s| s.trick_best_seat = 2);
+        assert_distinct_mutation("trick_best_is_dom", &|s| s.trick_best_is_dom = true);
+        assert_distinct_mutation("trick_best_key", &|s| s.trick_best_key = 42);
+        assert_distinct_mutation("barrier_pending_mask", &|s| s.barrier_pending_mask = 0b1100);
+        assert_distinct_mutation("interrupt_source_seat", &|s| s.interrupt_source_seat = 2);
+        assert_distinct_mutation("interrupt_card_type", &|s| s.interrupt_card_type = 4);
+        assert_distinct_mutation("interrupt_pending_mask", &|s| s.interrupt_pending_mask = 0b0110);
+        assert_distinct_mutation("public_last_action_param", &|s| {
+            s.last_action_op = ActionOp::SelectOption;
+            s.last_action_actor = 1;
+            s.last_action_param = 99;
+        });
+        assert_distinct_mutation("seat_masks", &|s| s.seat_masks[0] = 1u128 << 5);
+        assert_distinct_mutation("inst_feasible_deduction", &|s| {
+            let opp_hz = zone_seat_private(1);
+            for i in 0..(s.num_cards as usize) {
+                if s.instances[i].zone_id == opp_hz {
+                    let truth = s.instances[i].type_id;
+                    let elim_t = if truth == 0 { 1 } else { 0 };
+                    s.inst_feasible[i] &= !(1u128 << elim_t);
+                }
+            }
+        });
+
+        // 3. Zero side-channel leakage across 64 resampled hidden worlds + unresolved PriorityInterrupt
+        //    claims + hidden dynamic-attribute register (`dyn_attr_regs_mask`)!
+        let mut secret_st = base_st;
+        // Make dynamic attribute register `reg 2` hidden from seat 0 and roll across worlds
+        secret_st.reg_vis[2] = 0; // HiddenNone!
+        secret_st.regs[2] = 5;
+        crate::machine::refresh_dynamic_attrs(&rule_a, &mut secret_st);
+
+        let mut rule_hidden_dyn = rule_a.clone();
+        rule_hidden_dyn.roll_global_reg_ranges[2] = vec![(3, 10)];
+        rule_hidden_dyn.roll_global_reg_bounds[2] = Some((3, 10));
+
+        let worlds_64 = fork_determinized_worlds(&rule_hidden_dyn, &secret_st, Some(0), 64, 0x7777_8888);
+        let key_ref = compute_infoset_key(&rule_hidden_dyn, &secret_st, 0);
+        let mut saw_diff_wild = false;
+        for (wi, w) in worlds_64.iter().enumerate() {
+            if w.wild_mask != secret_st.wild_mask || w.eff_rank != secret_st.eff_rank {
+                saw_diff_wild = true;
+            }
+            assert_eq!(
+                compute_infoset_key(&rule_hidden_dyn, w, 0),
+                key_ref,
+                "world {} leaked hidden cards or hidden dyn_attr wild_mask/eff_rank into InfoSetKey!",
+                wi
+            );
+        }
+        assert!(
+            saw_diff_wild,
+            "64 worlds must explore different hidden dyn_attr wild_mask/eff_rank configurations"
+        );
+
+        // Unresolved `PriorityInterrupt` window: 64 different hidden opponent claim intents must
+        // yield 100% identical `InfoSetKey` for the next deciding seat (`actor = 2`)!
+        let mut int_base = base_st;
+        int_base.pending_mode = PendingMode::PriorityInterrupt;
+        int_base.current_seat = 2;
+        int_base.interrupt_source_seat = 0;
+        int_base.interrupt_card_type = 3;
+        int_base.interrupt_pending_mask = (1 << 2) | (1 << 3);
+        int_base.interrupt_best_prio = 0;
+        int_base.last_action_actor = 1;
+        int_base.last_action_op = ActionOp::Pass;
+        let int_ref_key = compute_infoset_key(&rule_a, &int_base, 2);
+
+        for k in 0..64u8 {
+            let mut int_w = int_base;
+            int_w.interrupt_best_prio = k.wrapping_mul(3) + 1;
+            let mut secret_claim = VmAction::empty(
+                if (k & 1) == 0 {
+                    ActionOp::ExposeTuple
+                } else {
+                    ActionOp::DeclarePartition
+                },
+                1,
+            );
+            secret_claim.param = (k % 4) as i16;
+            secret_claim.declared_tier = (k % 5) + 1;
+            secret_claim.push_card(k % 8, 2);
+            int_w.interrupt_best_action = secret_claim;
+            int_w.last_action_op = secret_claim.op;
+            int_w.last_action_actor = 1;
+            int_w.last_action_tier = secret_claim.declared_tier;
+            int_w.last_action_param = secret_claim.param;
+
+            assert_eq!(
+                compute_infoset_key(&rule_a, &int_w, 2),
+                int_ref_key,
+                "InfoSetKey leaked unresolved opponent PriorityInterrupt claim intent on world {}!",
+                k
+            );
+        }
+    }
+
+    #[test]
+    fn test_phase3a_step32_locked_mask_deduction_conflict_fallback_and_hidden_reg_zero_leak() {
+        use crate::money::MoneyRuleSpec;
+        use crate::snapshot::{fork_determinized_worlds, resample_hidden_for_observer};
+        use crate::state::{zone_seat_private, ActionOp, CardInst, ZONE_PUBLIC};
+
+        // 1. Locked high card + `!allow_pass` mandatory single beat:
+        //    Seat 0 plays single card type 1 (rank 10).
+        //    Seat 1 holds card type 0 (rank 5) and LOCKED card type 2 (rank 15), plus unlocked type 3 (rank 20) is absent.
+        //    Seat 1 is forced to Pass because type 2 is locked (`locked_mask = 1 << 2`).
+        //    Deduction MUST eliminate unlocked type 3 (`rank 20 > 10`) while preserving locked truth type 2!
+        let cards = vec![
+            CardDef {
+                id: 0,
+                label: "R5".into(),
+                group: 0,
+                rank: 5,
+                coords: [-1, -1],
+                score: 0,
+                attrs: [0; 4],
+                count: 2,
+                back_group: 0,
+            },
+            CardDef {
+                id: 1,
+                label: "R10".into(),
+                group: 0,
+                rank: 10,
+                coords: [-1, -1],
+                score: 0,
+                attrs: [0; 4],
+                count: 2,
+                back_group: 0,
+            },
+            CardDef {
+                id: 2,
+                label: "R15_LOCKED".into(),
+                group: 0,
+                rank: 15,
+                coords: [-1, -1],
+                score: 0,
+                attrs: [0; 4],
+                count: 2,
+                back_group: 0,
+            },
+            CardDef {
+                id: 3,
+                label: "R20_FREE".into(),
+                group: 0,
+                rank: 20,
+                coords: [-1, -1],
+                score: 0,
+                attrs: [0; 4],
+                count: 2,
+                back_group: 0,
+            },
+        ];
+        let mut setup = make_minimal_setup(2);
+        setup.init_regs = vec![(5, 77)]; // default init_regs[5] = 77
+        setup.init_seat_vars = vec![InitSeatVarSpec {
+            target: SeatTarget::AllSeats,
+            reg: 0,
+            val: 33,
+            vis: BoxVisSpec::OwnerOnly,
+        }];
+
+        let lock_spec = RuleSpec {
+            title: "LockedMustBeatTest".into(),
+            num_seats: 2,
+            max_steps_guard: 50,
+            cards,
+            partition_mode: PartitionMode::Independent,
+            money: MoneyRuleSpec::default(),
+            wild_selector: WildSelector::None,
+            rank_remap: RankRemap::None,
+            group_remap: GroupRemap::None,
+            subset_patterns: vec![SubsetPatternSpec {
+                id: 0,
+                name: "Single".into(),
+                macro_bucket: 1,
+                tier: 0,
+                kind: SubsetPatternKind::AdjacencyChain {
+                    len_min: 1,
+                    len_max: 1,
+                    tuple_size: 1,
+                    step_delta: 0,
+                    use_coords: false,
+                    max_rank: 100,
+                    same_group: false,
+                    allow_wild: false,
+                    pure_only: false,
+                    attach: AttachmentSpec::None,
+                },
+            }],
+            partition_patterns: Vec::new(),
+            setup,
+            blocks: vec![
+                BlockSpec {
+                    id: "cfg_lock".into(),
+                    kind: BlockKind::KeeperOp {
+                        op: KeeperMicroOp::ConfigCardMask {
+                            is_reveal_on_emit: false,
+                            card_ids: CardIdMask128 {
+                                words: [1u64 << 2, 0],
+                                max_raw_id: Some(2),
+                            },
+                        },
+                        next_block: "secret_reg".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "secret_reg".into(),
+                    kind: BlockKind::KeeperOp {
+                        op: KeeperMicroOp::SetGlobalVar {
+                            reg: 5,
+                            val: 9999,
+                            add: false,
+                            vis: BoxVisSpec::HiddenNone,
+                        },
+                        next_block: "find_holder".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "find_holder".into(),
+                    kind: BlockKind::KeeperOp {
+                        op: KeeperMicroOp::FindCardHolder {
+                            card_id: 2,
+                            out_var: VarDest::GlobalVar(6),
+                        },
+                        next_block: "hide_holder".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "hide_holder".into(),
+                    kind: BlockKind::KeeperOp {
+                        op: KeeperMicroOp::SetVisVar {
+                            is_seat: false,
+                            target: SeatTarget::AllSeats,
+                            reg: 6,
+                            vis: BoxVisSpec::HiddenNone,
+                        },
+                        next_block: "play".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "play".into(),
+                    kind: BlockKind::PlayerYield {
+                        schedule: YieldSchedule::Single(SeatRef::CurrentActor),
+                        domain: YieldDomain::VpuSubsetCompare {
+                            allow_pass: false,
+                            collect_staging_score: false,
+                        },
+                        next_block: "route".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "route".into(),
+                    kind: BlockKind::GuardJump {
+                        cond: GuardCond::CmpVars {
+                            op: CmpOp::Eq,
+                            lhs: VarOperand::LastActionOpCode,
+                            rhs: VarOperand::Const(0),
+                        },
+                        set_pivot_on_true: None,
+                        then_block: "adv_pass".into(),
+                        else_block: "adv_emit".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "adv_emit".into(),
+                    kind: BlockKind::KeeperOp {
+                        op: KeeperMicroOp::RouteAfterSubsetEmit {
+                            non_pivot_threshold_reg: None,
+                            ring_probe_offset: None,
+                            collect_staging_score: false,
+                        },
+                        next_block: "chk_done".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "adv_pass".into(),
+                    kind: BlockKind::KeeperOp {
+                        op: KeeperMicroOp::AdvanceSubsetPass {
+                            collect_staging_score: false,
+                            ring_probe_offset: None,
+                        },
+                        next_block: "play".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "chk_done".into(),
+                    kind: BlockKind::GuardJump {
+                        cond: GuardCond::CmpVars {
+                            op: CmpOp::Ge,
+                            lhs: VarOperand::FinishCount,
+                            rhs: VarOperand::Const(1),
+                        },
+                        set_pivot_on_true: None,
+                        then_block: "term".into(),
+                        else_block: "play".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "term".into(),
+                    kind: BlockKind::KeeperOp {
+                        op: KeeperMicroOp::SetTerminal {
+                            winning_group_var: None,
+                        },
+                        next_block: "HALT".into(),
+                    },
+                },
+            ],
+        };
+
+        let rule = CompiledRule::compile(lock_spec).unwrap();
+        let mut st = new_episode(&rule, 101);
+        assert_eq!(st.locked_mask, 1u128 << 2);
+        assert_eq!(st.regs[5], 9999);
+        assert_eq!(st.reg_vis[5], 0);
+
+        // Configure deterministic card distribution conserving 2 copies each of types 0..=3 (total 8 cards):
+        // Seat 0 hand (zone 4): [type 1 (R10), type 3 (R20_FREE)]
+        // Seat 1 hand (zone 5): [type 0 (R5), type 2 (R15_LOCKED)]
+        // Source (zone 0):      [type 0, type 1, type 2, type 3]
+        st.zone_counts = [[0; MAX_TYPES]; crate::ir::MAX_ZONES];
+        st.zone_presence = [0; crate::ir::MAX_ZONES];
+        st.zone_totals = [0; crate::ir::MAX_ZONES];
+        let layout: [(u8, u8, u16); 8] = [
+            (1, zone_seat_private(0), 1 << 0),
+            (3, zone_seat_private(0), 1 << 0),
+            (0, zone_seat_private(1), 1 << 1),
+            (2, zone_seat_private(1), 1 << 1),
+            (0, crate::state::ZONE_SOURCE, 0),
+            (1, crate::state::ZONE_SOURCE, 0),
+            (2, crate::state::ZONE_SOURCE, 0),
+            (3, crate::state::ZONE_SOURCE, 0),
+        ];
+        for (i, &(tid, zid, km)) in layout.iter().enumerate() {
+            st.instances[i] = CardInst {
+                type_id: tid,
+                zone_id: zid,
+                back_group: 0,
+                order_idx: i as u8,
+                known_mask: km,
+                site_id: i as u16,
+            };
+            st.inst_feasible[i] = rule.back_domain_masks[0];
+            crate::machine::add_histogram(&mut st, zid, tid, 1);
+        }
+        st.source_cursor = 4;
+        st.source_end = 8;
+        st.current_seat = 0;
+        st.regs[6] = 1; // Seat 1 holds type 2 initially
+        st.seat_regs[1][0] = 8888; // Opponent Seat 1 secret seat_reg!
+        assert!(st.verify_conservation(&rule.expected_type_counts));
+
+        // Seat 0 emits R10 (type 1)
+        let mut acts = Vec::new();
+        legal_actions(&rule, &st, &mut acts);
+        let play_r10 = *acts
+            .iter()
+            .find(|a| a.op == ActionOp::EmitSubset && a.pairs[0] == (1, 1))
+            .expect("Seat 0 must be able to play R10");
+        step(&rule, &mut st, play_r10).unwrap();
+        assert_eq!(st.current_seat, 1);
+        assert_eq!(st.instances[0].zone_id, ZONE_PUBLIC);
+
+        // Seat 1 holds R5 (< R10) and R15_LOCKED (locked!). Under `!allow_pass`, Seat 1 can ONLY Pass!
+        legal_actions(&rule, &st, &mut acts);
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].op, ActionOp::Pass);
+        step(&rule, &mut st, acts[0]).unwrap();
+
+        // Check `inst_feasible` on Seat 1's cards (indices 2 and 3):
+        // - Unlocked type 3 (R20_FREE > R10) MUST be eliminated!
+        // - Locked truth type 2 (R15_LOCKED) MUST NOT be eliminated!
+        for idx in [2usize, 3usize] {
+            let feas = st.inst_feasible[idx];
+            assert_eq!(
+                feas & (1u128 << 3),
+                0,
+                "unlocked R20_FREE must be deduced-eliminated after forced Pass"
+            );
+            assert_ne!(
+                feas & (1u128 << 2),
+                0,
+                "locked R15_LOCKED must NOT be eliminated by `!allow_pass` deduction"
+            );
+            assert_ne!(
+                feas & (1u128 << st.instances[idx].type_id),
+                0,
+                "ground-truth card type must remain feasible"
+            );
+        }
+
+        // Resample 64 worlds for observer Seat 0:
+        // - 100% particle conservation;
+        // - Non-RollVar hidden global `regs[5]` must reset to `init_regs` default `77` (NEVER leak `9999`!);
+        // - Single-opponent hidden `seat_regs[1][0]` must reset to `init_seat_vars` default `33` (NEVER leak `8888`!);
+        // - `FindCardHolder` hidden global `regs[6]` must dynamically track whoever holds card `2` in each world!
+        let worlds = fork_determinized_worlds(&rule, &st, Some(0), 64, 0x1234_5678);
+        let mut saw_holder_0_or_1 = std::collections::BTreeSet::new();
+        for (wi, w) in worlds.iter().enumerate() {
+            assert!(
+                w.verify_conservation(&rule.expected_type_counts),
+                "world {} violated conservation",
+                wi
+            );
+            assert_eq!(
+                w.regs[5], 77,
+                "non-RollVar hidden global reg leaked secret 9999 in world {}",
+                wi
+            );
+            assert_eq!(
+                w.seat_regs[1][0], 33,
+                "single-opponent non-RollVar hidden seat_reg leaked secret 8888 in world {}",
+                wi
+            );
+            // Verify `regs[6]` matches `FindCardHolder(card_id=2)` in resampled world `w`
+            let mut expected_holder = w.pivot_seat as i32;
+            for s in 0..w.num_seats {
+                if w.zone_counts[zone_seat_private(s) as usize][2] > 0 {
+                    expected_holder = s as i32;
+                    break;
+                }
+            }
+            assert_eq!(w.regs[6], expected_holder);
+            saw_holder_0_or_1.insert(w.regs[6]);
+            // Verify Seat 1 never received eliminated unlocked type 3!
+            assert_eq!(w.zone_counts[zone_seat_private(1) as usize][3], 0);
+        }
+        assert!(
+            saw_holder_0_or_1.len() >= 2,
+            "FindCardHolder hidden global reg must vary across resampled card distributions"
+        );
+
+        // 2. Conflicting external snapshot `inst_feasible` -> automatic fallback to `back_domain_masks`
+        //    without losing conservation!
+        let mut conflict_st = st;
+        for idx in 2..8 {
+            // Force all 6 unknown cards to claim they can ONLY be type 0 (impossible: only 2 copies exist!)
+            conflict_st.inst_feasible[idx] = 1u128 << 0;
+        }
+        let mut rng = FastRng::from_seed(0xBEEF_2026);
+        let recovered = resample_hidden_for_observer(&rule, &conflict_st, 0, &mut rng);
+        assert!(
+            recovered.verify_conservation(&rule.expected_type_counts),
+            "fallback bipartite matching must strictly conserve card counts"
+        );
+
+        // 3. Disjoint multi-block `RollVar` intervals (`1..=2` and `100..=101`) must never sample
+        //    illegal convex-hull intermediate values (`3..=99`)!
+        let mut disjoint_roll_rule = rule.clone();
+        disjoint_roll_rule.roll_global_reg_ranges[7] = vec![(1, 2), (100, 101)];
+        disjoint_roll_rule.roll_global_reg_bounds[7] = Some((1, 101));
+        let mut st_roll = st;
+        st_roll.reg_vis[7] = 0;
+        st_roll.regs[7] = 1;
+        for w in fork_determinized_worlds(&disjoint_roll_rule, &st_roll, Some(0), 64, 0xABCD_EF01)
+        {
+            assert!(
+                matches!(w.regs[7], 1 | 2 | 100 | 101),
+                "disjoint RollVar sampled out-of-domain convex hull value {}",
+                w.regs[7]
+            );
+        }
+    }
+
+    #[test]
+    fn test_phase3a_step33_static_verifier_cycles_recursion_and_fuzzer_admission_gate() {
+        use crate::bytecode::{verify_bytecode_static, verify_fuzzer_rule_admission};
+        use crate::compiler::{CompiledBlock, CompiledBlockKind};
+        use crate::money::MoneyRuleSpec;
+
+        let base_valid_spec = || RuleSpec {
+            title: "VerifierBase".into(),
+            num_seats: 2,
+            max_steps_guard: 64,
+            cards: make_minimal_test_cards(4, 2),
+            partition_mode: PartitionMode::Independent,
+            money: MoneyRuleSpec::default(),
+            wild_selector: WildSelector::None,
+            rank_remap: RankRemap::None,
+            group_remap: GroupRemap::None,
+            subset_patterns: Vec::new(),
+            partition_patterns: Vec::new(),
+            setup: make_minimal_setup(2),
+            blocks: vec![
+                BlockSpec {
+                    id: "b0".into(),
+                    kind: BlockKind::PlayerYield {
+                        schedule: YieldSchedule::Single(SeatRef::Fixed(0)),
+                        domain: YieldDomain::IntRange {
+                            min_val: VarOperand::Const(0),
+                            max_val: VarOperand::Const(1),
+                            step_unit: 1,
+                            allow_pass: true,
+                            out_var: VarDest::GlobalVar(0),
+                        },
+                        next_block: "b1".into(),
+                    },
+                },
+                BlockSpec {
+                    id: "b1".into(),
+                    kind: BlockKind::KeeperOp {
+                        op: KeeperMicroOp::SetTerminal {
+                            winning_group_var: None,
+                        },
+                        next_block: "HALT".into(),
+                    },
+                },
+            ],
+        };
+
+        let valid_rule = CompiledRule::compile(base_valid_spec()).unwrap();
+        assert!(verify_fuzzer_rule_admission(&valid_rule, 8, 4096).is_ok());
+
+        // (a) Conditional `GuardJump` self-loop (`B0: GuardJump(RegAtLeast(0,0), then=B0, else=HALT)`)
+        let mut guard_self_loop = base_valid_spec();
+        guard_self_loop.blocks = vec![BlockSpec {
+            id: "g0".into(),
+            kind: BlockKind::GuardJump {
+                cond: GuardCond::RegAtLeast { reg: 0, min_val: 0 },
+                set_pivot_on_true: None,
+                then_block: "g0".into(),
+                else_block: "HALT".into(),
+            },
+        }];
+        assert!(
+            CompiledRule::compile(guard_self_loop).is_err(),
+            "GuardJump self-loop must be rejected at compile time"
+        );
+        // Also test direct bytecode mutation bypassing Pass 1 directly against `verify_bytecode_static`!
+        let mut raw_guard_cycle = valid_rule.clone();
+        raw_guard_cycle.bytecode = vec![
+            CompiledBlock {
+                e0: 1,
+                e1: crate::compiler::BLOCK_HALT,
+                kind: CompiledBlockKind::GuardJump {
+                    cond: GuardCond::RegAtLeast { reg: 0, min_val: 0 },
+                    set_pivot_on_true: None,
+                },
+            },
+            CompiledBlock {
+                e0: 0,
+                e1: crate::compiler::BLOCK_HALT,
+                kind: CompiledBlockKind::GuardJump {
+                    cond: GuardCond::RegAtLeast { reg: 1, min_val: 0 },
+                    set_pivot_on_true: None,
+                },
+            },
+        ];
+        assert!(
+            verify_bytecode_static(&raw_guard_cycle).is_err(),
+            "verify_bytecode_static must reject 2-node pure GuardJump cycle even with HALT exit"
+        );
+
+        // (b) Direct `KeeperOp` / `RandomOp` self-loop
+        let mut raw_keeper_self = valid_rule.clone();
+        raw_keeper_self.bytecode[0] = CompiledBlock {
+            e0: 0,
+            e1: crate::compiler::BLOCK_HALT,
+            kind: CompiledBlockKind::KeeperOp(KeeperMicroOp::SetGlobalVar {
+                reg: 0,
+                val: 1,
+                add: true,
+                vis: BoxVisSpec::PublicAll,
+            }),
+        };
+        assert!(verify_bytecode_static(&raw_keeper_self).is_err());
+
+        // (c) `CallSub` direct recursion (`B0 -> B0`), mutual recursion (`B0 -> B1 -> B0`),
+        //     and stack overflow (`depth 9 > MAX_CALL_FRAMES = 8`) vs valid `depth == 8`!
+        let mut mutual_rec = base_valid_spec();
+        mutual_rec.blocks = vec![
+            BlockSpec {
+                id: "sub_a".into(),
+                kind: BlockKind::CallSub {
+                    target_block: "sub_b".into(),
+                    return_block: "HALT".into(),
+                    restore_actor: false,
+                },
+            },
+            BlockSpec {
+                id: "sub_b".into(),
+                kind: BlockKind::CallSub {
+                    target_block: "sub_a".into(),
+                    return_block: "HALT".into(),
+                    restore_actor: false,
+                },
+            },
+        ];
+        assert!(
+            CompiledRule::compile(mutual_rec).is_err(),
+            "CallSub mutual recursion A -> B -> A must be statically rejected"
+        );
+
+        let build_call_chain = |depth: usize| -> RuleSpec {
+            let mut sp = base_valid_spec();
+            let mut blks = Vec::new();
+            for d in 0..depth {
+                blks.push(BlockSpec {
+                    id: format!("call_{}", d),
+                    kind: BlockKind::CallSub {
+                        target_block: if d + 1 < depth {
+                            format!("call_{}", d + 1)
+                        } else {
+                            "leaf_yield".into()
+                        },
+                        return_block: if d == 0 {
+                            "HALT".into()
+                        } else {
+                            format!("ret_{}", d - 1)
+                        },
+                        restore_actor: false,
+                    },
+                });
+            }
+            blks.push(BlockSpec {
+                id: "leaf_yield".into(),
+                kind: BlockKind::PlayerYield {
+                    schedule: YieldSchedule::Single(SeatRef::Fixed(0)),
+                    domain: YieldDomain::IntRange {
+                        min_val: VarOperand::Const(0),
+                        max_val: VarOperand::Const(1),
+                        step_unit: 1,
+                        allow_pass: true,
+                        out_var: VarDest::GlobalVar(0),
+                    },
+                    next_block: "leaf_ret".into(),
+                },
+            });
+            blks.push(BlockSpec {
+                id: "leaf_ret".into(),
+                kind: BlockKind::RetSub {
+                    fallback_block: "HALT".into(),
+                },
+            });
+            for d in 0..depth.saturating_sub(1) {
+                blks.push(BlockSpec {
+                    id: format!("ret_{}", d),
+                    kind: BlockKind::RetSub {
+                        fallback_block: "HALT".into(),
+                    },
+                });
+            }
+            sp.blocks = blks;
+            sp
+        };
+        assert!(
+            CompiledRule::compile(build_call_chain(8)).is_ok(),
+            "acyclic CallSub chain of exact depth MAX_CALL_FRAMES (8) must pass"
+        );
+        assert!(
+            CompiledRule::compile(build_call_chain(9)).is_err(),
+            "CallSub chain of depth 9 (> MAX_CALL_FRAMES = 8) must be statically rejected"
+        );
+
+        // (d) Invalid `MoneyRuleSpec` overflow / negative ante rejection in `verify_bytecode_static`
+        let mut bad_money = valid_rule.clone();
+        bad_money.spec.money.ante = i64::MAX;
+        assert!(verify_bytecode_static(&bad_money).is_err());
+        bad_money.spec.money.ante = -1;
+        assert!(verify_bytecode_static(&bad_money).is_err());
+        bad_money.spec.money.ante = 0;
+        bad_money.spec.money.mult_cap = 0;
+        assert!(verify_bytecode_static(&bad_money).is_err());
+
+        // (e1) Dynamic non-yielding runtime infinite loop (`KeeperOp(reg0 += 1) -> GuardJump(reg0 >= 0 ? loop : HALT)`)
+        //      statically has a HALT branch, so `verify_fuzzer_rule_admission` must catch `BLOCK_TRAP_NON_YIELDING`!
+        let mut dyn_spin_spec = base_valid_spec();
+        dyn_spin_spec.blocks = vec![
+            BlockSpec {
+                id: "yield_once".into(),
+                kind: BlockKind::PlayerYield {
+                    schedule: YieldSchedule::Single(SeatRef::Fixed(0)),
+                    domain: YieldDomain::IntRange {
+                        min_val: VarOperand::Const(1),
+                        max_val: VarOperand::Const(1),
+                        step_unit: 1,
+                        allow_pass: false,
+                        out_var: VarDest::GlobalVar(0),
+                    },
+                    next_block: "inc".into(),
+                },
+            },
+            BlockSpec {
+                id: "inc".into(),
+                kind: BlockKind::KeeperOp {
+                    op: KeeperMicroOp::SetGlobalVar {
+                        reg: 0,
+                        val: 1,
+                        add: true,
+                        vis: BoxVisSpec::PublicAll,
+                    },
+                    next_block: "chk".into(),
+                },
+            },
+            BlockSpec {
+                id: "chk".into(),
+                kind: BlockKind::GuardJump {
+                    cond: GuardCond::RegAtLeast { reg: 0, min_val: 0 },
+                    set_pivot_on_true: None,
+                    then_block: "inc".into(),
+                    else_block: "HALT".into(),
+                },
+            },
+        ];
+        let dyn_spin_rule = CompiledRule::compile(dyn_spin_spec).unwrap();
+        let spin_err = verify_fuzzer_rule_admission(&dyn_spin_rule, 4, 4096)
+            .expect_err("runtime non-yielding infinite loop must be rejected by Fuzzer admission");
+        assert!(spin_err.contains("infinite loop"));
+
+        // (e2) Combinatorial action branching explosion (> 4096 legal actions in a single step
+        //      via Fuzzer-synthesized multi-pattern winged chains over a 36-type hand)
+        let mut explode_spec = base_valid_spec();
+        explode_spec.cards = make_minimal_test_cards(36, 2);
+        explode_spec.setup = make_minimal_setup(36);
+        explode_spec.subset_patterns = (0..16u8)
+            .map(|pid| SubsetPatternSpec {
+                id: pid,
+                name: format!("WingChain{}", pid),
+                macro_bucket: (pid % 8) + 1,
+                tier: 0,
+                kind: SubsetPatternKind::AdjacencyChain {
+                    len_min: 1,
+                    len_max: 12,
+                    tuple_size: 1,
+                    step_delta: 1,
+                    use_coords: false,
+                    max_rank: 100,
+                    same_group: false,
+                    allow_wild: false,
+                    pure_only: false,
+                    attach: AttachmentSpec::TwoSinglesTotal,
+                },
+            })
+            .collect();
+        explode_spec.blocks[0] = BlockSpec {
+            id: "b0".into(),
+            kind: BlockKind::PlayerYield {
+                schedule: YieldSchedule::Single(SeatRef::Fixed(0)),
+                domain: YieldDomain::VpuSubsetCompare {
+                    allow_pass: true,
+                    collect_staging_score: false,
+                },
+                next_block: "b1".into(),
+            },
+        };
+        let explode_rule = CompiledRule::compile(explode_spec).unwrap();
+        let exp_err = verify_fuzzer_rule_admission(&explode_rule, 4, 4096)
+            .expect_err("combinatorial action branching > 4096 must be rejected by Fuzzer admission");
+        assert!(exp_err.contains("max_actions_cap"));
+
+        // (f) All 14 canonical games pass `verify_bytecode_static` & `verify_fuzzer_rule_admission(8, 4096)` with 0 false positives!
+        #[cfg(feature = "ts-frontend")]
+        {
+            let ws = locate_workspace_root(None);
+            let mut game_files: Vec<PathBuf> = std::fs::read_dir(ws.join("games"))
+                .unwrap()
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ts"))
+                .collect();
+            game_files.sort();
+            assert_eq!(game_files.len(), 14);
+            for gp in &game_files {
+                let r = compile_ts_file(gp).unwrap();
+                verify_bytecode_static(&r).unwrap_or_else(|e| {
+                    panic!("canonical game {:?} failed static verifier: {}", gp, e)
+                });
+                verify_fuzzer_rule_admission(&r, 8, 4096).unwrap_or_else(|e| {
+                    panic!("canonical game {:?} failed Fuzzer admission: {}", gp, e)
+                });
+            }
+        }
+    }
 }
