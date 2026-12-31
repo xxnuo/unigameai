@@ -16,6 +16,68 @@ pub const fn encode_shape_sig(pat_id: u8, len: u8, tuple_size: u8, attach: Attac
         | (attach as u32)
 }
 
+/// Sink receiving candidate actions emitted by `generate_subset_actions_into` without forcing heap allocation.
+pub trait ActionSink {
+    fn clear(&mut self);
+    fn push(&mut self, act: VmAction);
+}
+
+impl ActionSink for Vec<VmAction> {
+    #[inline(always)]
+    fn clear(&mut self) {
+        Vec::clear(self);
+    }
+
+    #[inline(always)]
+    fn push(&mut self, act: VmAction) {
+        Vec::push(self, act);
+    }
+}
+
+struct BestPatternScoreSink {
+    best_score: Option<i32>,
+}
+
+impl ActionSink for BestPatternScoreSink {
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.best_score = None;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, a: VmAction) {
+        let sc = (a.declared_tier as i32) * 100_000
+            + (a.declared_key as i32 + 100) * 100
+            + (a.total_cards as i32);
+        self.best_score = Some(self.best_score.map_or(sc, |cur| cur.max(sc)));
+    }
+}
+
+/// Zero-allocation query returning the maximum pattern comparison score across all subset patterns
+/// formable from `hand_counts` (identically matching `KeeperMicroOp::QueryBestPattern`).
+pub fn query_best_subset_pattern_score(
+    rule: &CompiledRule,
+    actor: u8,
+    hand_counts: &[u8; MAX_TYPES],
+    hand_total: u16,
+    eff_of_type: &[i16; MAX_TYPES],
+    wild_mask: u128,
+) -> i32 {
+    let mut sink = BestPatternScoreSink { best_score: None };
+    generate_subset_actions_into(
+        rule,
+        actor,
+        hand_counts,
+        hand_total,
+        eff_of_type,
+        wild_mask,
+        None,
+        false,
+        &mut sink,
+    );
+    sink.best_score.unwrap_or(0)
+}
+
 /// Forward enumerator: generates all legal `EmitSubset` (and optional `Pass`) actions from `zone_counts`
 /// using the current state's dynamic `eff_of_type` and `wild_mask`.
 #[allow(clippy::too_many_arguments)]
@@ -29,6 +91,31 @@ pub fn generate_subset_actions(
     target: Option<&MemPlaySlot>,
     allow_pass: bool,
     out: &mut Vec<VmAction>,
+) {
+    generate_subset_actions_into(
+        rule,
+        actor,
+        hand_counts,
+        hand_total,
+        eff_of_type,
+        wild_mask,
+        target,
+        allow_pass,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_subset_actions_into<S: ActionSink>(
+    rule: &CompiledRule,
+    actor: u8,
+    hand_counts: &[u8; MAX_TYPES],
+    hand_total: u16,
+    eff_of_type: &[i16; MAX_TYPES],
+    wild_mask: u128,
+    target: Option<&MemPlaySlot>,
+    allow_pass: bool,
+    out: &mut S,
 ) {
     out.clear();
     if hand_total == 0 {
@@ -561,7 +648,7 @@ pub fn generate_subset_actions(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn attach_secondary_and_emit(
+fn attach_secondary_and_emit<S: ActionSink>(
     base_act: VmAction,
     attach: AttachmentSpec,
     group_len: u8,
@@ -570,7 +657,7 @@ fn attach_secondary_and_emit(
     eff_of_type: &[i16; MAX_TYPES],
     power_levels: &[i16],
     wild_mask_for_wings: u128,
-    out: &mut Vec<VmAction>,
+    out: &mut S,
 ) {
     if attach == AttachmentSpec::None {
         out.push(base_act);

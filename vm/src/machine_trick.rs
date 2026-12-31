@@ -303,33 +303,39 @@ fn emit_tactical_fillers(
     need: u8,
     out: &mut Vec<VmAction>,
 ) {
-    let mut cands: Vec<usize> = (0..rule.num_types)
-        .filter(|&t| hcounts[t] > 0 && st.eff_group[t] != exclude_group)
-        .collect();
-    cands.sort_unstable_by_key(|&t| (rule.spec.cards[t].score > 0, st.eff_rank[t]));
+    let mut cand_buf = [0u8; MAX_TYPES];
+    let mut nc = 0usize;
+    for t in 0..rule.num_types.min(MAX_TYPES) {
+        if hcounts[t] > 0 && st.eff_group[t] != exclude_group {
+            cand_buf[nc] = t as u8;
+            nc += 1;
+        }
+    }
+    let cands = &mut cand_buf[..nc];
+    cands.sort_unstable_by_key(|&t| (rule.spec.cards[t as usize].score > 0, st.eff_rank[t as usize]));
     let mut a_trash = base;
     let mut rem = need;
-    for &t in &cands {
+    for &t in cands.iter() {
         if rem == 0 {
             break;
         }
-        let take = hcounts[t].min(rem);
-        a_trash.push_card(t as u8, take);
+        let take = hcounts[t as usize].min(rem);
+        a_trash.push_card(t, take);
         rem -= take;
     }
     if a_trash.total_cards == base.total_cards + need {
         out.push(a_trash);
     }
 
-    cands.sort_unstable_by_key(|&t| (-rule.spec.cards[t].score, st.eff_rank[t]));
+    cands.sort_unstable_by_key(|&t| (-rule.spec.cards[t as usize].score, st.eff_rank[t as usize]));
     let mut a_pts = base;
     let mut rem2 = need;
-    for &t in &cands {
+    for &t in cands.iter() {
         if rem2 == 0 {
             break;
         }
-        let take = hcounts[t].min(rem2);
-        a_pts.push_card(t as u8, take);
+        let take = hcounts[t as usize].min(rem2);
+        a_pts.push_card(t, take);
         rem2 -= take;
     }
     if a_pts.total_cards == base.total_cards + need && a_pts.pairs != a_trash.pairs {

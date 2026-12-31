@@ -576,27 +576,14 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
                     total = total.saturating_add(st.zone_totals[zb as usize]);
                 }
             }
-            let mut cands = Vec::with_capacity(32);
-            generate_subset_actions(
+            let best_score = crate::pattern::query_best_subset_pattern_score(
                 rule,
                 st.current_seat,
                 &merged,
                 total,
                 &st.eff_rank,
                 st.wild_mask,
-                None,
-                false,
-                &mut cands,
             );
-            let best_score = cands
-                .iter()
-                .map(|a| {
-                    (a.declared_tier as i32) * 100_000
-                        + (a.declared_key as i32 + 100) * 100
-                        + (a.total_cards as i32)
-                })
-                .max()
-                .unwrap_or(0);
             write_var_dest(rule, st, out_score_var, best_score, None, None);
         }
         &KeeperMicroOp::QuerySitePiece {

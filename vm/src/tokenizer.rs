@@ -284,15 +284,16 @@ pub fn encode_rel_seat(seat: u8, observer_seat: Option<u8>, num_seats: u8) -> u1
 // Per-Episode Symmetry Permuter (Card ID Bijection + Group Permutation)
 // ============================================================================
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct SymmetryPermuter {
     pub seed: u64,
     pub permute_enabled: bool,
     pub card_to_tok: [u16; MAX_TYPES],
     pub tok_to_card: [i16; MAX_TYPES],
     low_group_perm: [u8; 16],
-    high_distinct_groups: Vec<i16>,
-    high_permuted_groups: Vec<i16>,
+    high_len: u8,
+    high_distinct_groups: [i16; MAX_TYPES],
+    high_permuted_groups: [i16; MAX_TYPES],
 }
 
 impl SymmetryPermuter {
@@ -302,7 +303,8 @@ impl SymmetryPermuter {
     }
 
     /// Builds a seeded random bijection over `[0..128)` for card tokens AND a collision-free bijection
-    /// over `[0..16)` (plus any high `>= 16` distinct groups) for non-negative `group` IDs.
+    /// over `[0..16)` (plus any high `>= 16` distinct groups) for non-negative `group` IDs
+    /// strictly on the stack with ZERO heap allocations.
     pub fn from_seed(rule: &CompiledRule, seed: u64, permute_enabled: bool) -> Self {
         let mut pool = [0u16; MAX_TYPES];
         for (i, slot) in pool.iter_mut().enumerate() {
@@ -312,7 +314,8 @@ impl SymmetryPermuter {
         let mut low_active = [0u8; 16];
         let mut low_is_active = [false; 16];
         let mut n_low_active = 0usize;
-        let mut high_distinct_groups = Vec::new();
+        let mut high_distinct_groups = [0i16; MAX_TYPES];
+        let mut n_high = 0usize;
         for &g in &rule.distinct_groups {
             if (0..16).contains(&g) {
                 let gu = g as usize;
@@ -321,11 +324,12 @@ impl SymmetryPermuter {
                     low_active[n_low_active] = g as u8;
                     n_low_active += 1;
                 }
-            } else if g >= 16 {
-                high_distinct_groups.push(g);
+            } else if g >= 16 && n_high < MAX_TYPES {
+                high_distinct_groups[n_high] = g;
+                n_high += 1;
             }
         }
-        let mut high_permuted_groups = high_distinct_groups.clone();
+        let mut high_permuted_groups = high_distinct_groups;
         let mut low_group_perm = [0u8; 16];
         for (g, slot) in low_group_perm.iter_mut().enumerate() {
             *slot = g as u8;
@@ -372,8 +376,8 @@ impl SymmetryPermuter {
                 }
             }
 
-            if high_permuted_groups.len() > 1 {
-                for i in (1..high_permuted_groups.len()).rev() {
+            if n_high > 1 {
+                for i in (1..n_high).rev() {
                     let j = rng.next_bounded(i + 1);
                     high_permuted_groups.swap(i, j);
                 }
@@ -396,6 +400,7 @@ impl SymmetryPermuter {
             card_to_tok,
             tok_to_card,
             low_group_perm,
+            high_len: n_high as u8,
             high_distinct_groups,
             high_permuted_groups,
         }
@@ -414,7 +419,8 @@ impl SymmetryPermuter {
         if raw_group < 16 {
             return encode_nonneg_int(self.low_group_perm[raw_group as usize] as u16);
         }
-        if let Ok(idx) = self.high_distinct_groups.binary_search(&raw_group) {
+        let hlen = self.high_len as usize;
+        if let Ok(idx) = self.high_distinct_groups[..hlen].binary_search(&raw_group) {
             encode_signed_int(self.high_permuted_groups[idx] as i32)
         } else {
             encode_signed_int(raw_group as i32)
@@ -531,8 +537,19 @@ impl TokenHistoryStep {
 // ============================================================================
 
 pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec<u16> {
+    let mut out = Vec::with_capacity(256 + rule.spec.cards.len() * 9);
+    encode_static_prefix_into(rule, perm, &mut out);
+    out
+}
+
+/// Zero-allocation static rule/card prefix encoder reusing caller-owned `out` buffer capacity.
+pub fn encode_static_prefix_into(
+    rule: &CompiledRule,
+    perm: &SymmetryPermuter,
+    out: &mut Vec<u16>,
+) {
+    out.clear();
     let spec = &rule.spec;
-    let mut out = Vec::with_capacity(256 + spec.cards.len() * 9);
 
     out.push(TOK_BOS_PROGRAM);
     out.push(encode_nonneg_int(spec.num_seats as u16));
@@ -545,18 +562,17 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
 
     // 1. Citizen 1: `Card` table sorted by `permuted card_tok` ascending (zero original-ID positional leak!)
     out.push(TOK_SEC_CARDS);
-    out.push(encode_nonneg_int(spec.cards.len() as u16));
+    let n_cards = spec.cards.len().min(MAX_TYPES);
+    out.push(encode_nonneg_int(n_cards as u16));
 
-    let mut order: Vec<(u16, usize)> = spec
-        .cards
-        .iter()
-        .enumerate()
-        .map(|(idx, c)| (perm.card_tok(c.id), idx))
-        .collect();
-    order.sort_unstable_by_key(|&(ctok, _)| ctok);
+    let mut order = [(0u16, 0u16); MAX_TYPES];
+    for (idx, c) in spec.cards[..n_cards].iter().enumerate() {
+        order[idx] = (perm.card_tok(c.id), idx as u16);
+    }
+    order[..n_cards].sort_unstable_by_key(|&(ctok, _)| ctok);
 
-    for (ctok, idx) in order {
-        let c = &spec.cards[idx];
+    for &(ctok, idx) in &order[..n_cards] {
+        let c = &spec.cards[idx as usize];
         out.push(TOK_CARD_DEF);
         out.push(ctok);
         out.push(perm.group_tok(c.group));
@@ -579,10 +595,14 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
         WildSelector::None => out.push(TOK_WILD_NONE),
         WildSelector::FixedIds(ids) => {
             out.push(TOK_WILD_FIXED);
-            out.push(encode_nonneg_int(ids.len() as u16));
-            let mut wtoks: Vec<u16> = ids.iter().map(|&id| perm.card_tok(id)).collect();
-            wtoks.sort_unstable();
-            out.extend(wtoks);
+            let wn = ids.len().min(MAX_TYPES);
+            out.push(encode_nonneg_int(wn as u16));
+            let mut wtoks = [0u16; MAX_TYPES];
+            for (k, &id) in ids[..wn].iter().enumerate() {
+                wtoks[k] = perm.card_tok(id);
+            }
+            wtoks[..wn].sort_unstable();
+            out.extend_from_slice(&wtoks[..wn]);
         }
         WildSelector::MatchGroupAndRankReg { group, reg } => {
             out.push(TOK_WILD_GRP_REG);
@@ -666,17 +686,17 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
         out.push(encode_bool(bd.per_seat));
         out.push(encode_nonneg_int(bd.sites as u16));
         out.push(encode_bool(bd.ordered));
-        encode_box_vis(bd.vis_exist, &mut out);
-        encode_box_vis(bd.vis_identity, &mut out);
+        encode_box_vis(bd.vis_exist, out);
+        encode_box_vis(bd.vis_identity, out);
         out.push(encode_nonneg_int(bd.edges.len() as u16));
         out.push(encode_nonneg_int(bd.rays.len() as u16));
     }
     for sv in &spec.setup.init_seat_vars {
         out.push(TOK_INIT_SEAT_VAR);
-        encode_seat_target(sv.target, &mut out);
+        encode_seat_target(sv.target, out);
         out.push(encode_nonneg_int(sv.reg as u16));
         out.push(encode_signed_int(sv.val));
-        encode_box_vis(sv.vis, &mut out);
+        encode_box_vis(sv.vis, out);
     }
     if !spec.setup.carry_global_vars.is_empty() || !spec.setup.carry_seat_vars.is_empty() {
         out.push(TOK_CARRY_VARS);
@@ -768,13 +788,14 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
             }
             SubsetPatternKind::ExactMultiset { required } => {
                 out.push(TOK_PAT_EXACT_MULTISET);
-                let mut req: Vec<(u16, u8)> = required
-                    .iter()
-                    .map(|&(cid, cnt)| (perm.card_tok(cid), cnt))
-                    .collect();
-                req.sort_unstable_by_key(|&(ctok, _)| ctok);
-                out.push(encode_nonneg_int(req.len() as u16));
-                for (ctok, cnt) in req {
+                let rn = required.len().min(MAX_TYPES);
+                let mut req = [(0u16, 0u8); MAX_TYPES];
+                for (k, &(cid, cnt)) in required[..rn].iter().enumerate() {
+                    req[k] = (perm.card_tok(cid), cnt);
+                }
+                req[..rn].sort_unstable_by_key(|&(ctok, _)| ctok);
+                out.push(encode_nonneg_int(rn as u16));
+                for &(ctok, cnt) in &req[..rn] {
                     out.push(ctok);
                     out.push(encode_nonneg_int(cnt as u16));
                 }
@@ -792,7 +813,7 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                 ..
             } => {
                 out.push(TOK_PART_PAT_CHAIN_TUPLE_PAIR);
-                push_permuted_group_mask16(perm, *chain_groups_mask, &mut out);
+                push_permuted_group_mask16(perm, *chain_groups_mask, out);
                 out.push(encode_bool(*allow_triplets));
                 out.push(encode_nonneg_int(*tier as u16));
             }
@@ -811,10 +832,14 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                 required_ids, tier, ..
             } => {
                 out.push(TOK_PART_PAT_COVER_DUP);
-                let mut rtoks: Vec<u16> = required_ids.iter().map(|&id| perm.card_tok(id)).collect();
-                rtoks.sort_unstable();
-                out.push(encode_nonneg_int(rtoks.len() as u16));
-                out.extend(rtoks);
+                let rn = required_ids.len().min(MAX_TYPES);
+                let mut rtoks = [0u16; MAX_TYPES];
+                for (k, &id) in required_ids[..rn].iter().enumerate() {
+                    rtoks[k] = perm.card_tok(id);
+                }
+                rtoks[..rn].sort_unstable();
+                out.push(encode_nonneg_int(rn as u16));
+                out.extend_from_slice(&rtoks[..rn]);
                 out.push(encode_nonneg_int(*tier as u16));
             }
             PartitionPatternSpec::DisjointDomainCover {
@@ -828,10 +853,14 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                 out.push(encode_nonneg_int(*total_count as u16));
                 out.push(encode_nonneg_int(*min_coord_gap as u16));
                 out.push(encode_nonneg_int(*tier as u16));
-                let mut atoks: Vec<u16> = allowed_ids.iter().map(|&id| perm.card_tok(id)).collect();
-                atoks.sort_unstable();
-                out.push(encode_nonneg_int(atoks.len() as u16));
-                out.extend(atoks);
+                let an = allowed_ids.len().min(MAX_TYPES);
+                let mut atoks = [0u16; MAX_TYPES];
+                for (k, &id) in allowed_ids[..an].iter().enumerate() {
+                    atoks[k] = perm.card_tok(id);
+                }
+                atoks[..an].sort_unstable();
+                out.push(encode_nonneg_int(an as u16));
+                out.extend_from_slice(&atoks[..an]);
             }
         }
     }
@@ -855,19 +884,19 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
         match &blk.kind {
             BlockKind::GuardJump { cond, .. } => {
                 out.push(TOK_BLK_GUARD_JUMP);
-                encode_guard_cond(*cond, perm, &mut out);
-                push_edge(&mut out, e0);
-                push_edge(&mut out, e1);
+                encode_guard_cond(*cond, perm, out);
+                push_edge(out, e0);
+                push_edge(out, e1);
             }
             BlockKind::KeeperOp { op, .. } => {
                 out.push(TOK_BLK_KEEPER_OP);
-                encode_keeper_op(op, perm, &mut out);
-                push_edge(&mut out, e0);
+                encode_keeper_op(op, perm, out);
+                push_edge(out, e0);
             }
             BlockKind::RandomOp { op, .. } => {
                 out.push(TOK_BLK_RANDOM_OP);
-                encode_random_op(op, &mut out);
-                push_edge(&mut out, e0);
+                encode_random_op(op, out);
+                push_edge(out, e0);
             }
             BlockKind::PlayerSelect {
                 mode,
@@ -881,27 +910,27 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                 match *mode {
                     PlayerScheduleMode::Single(sr) => {
                         out.push(encode_nonneg_int(0));
-                        encode_seat_ref(sr, &mut out);
+                        encode_seat_ref(sr, out);
                     }
                     PlayerScheduleMode::SimultaneousAll => {
                         out.push(encode_nonneg_int(1));
                     }
                 }
-                encode_box_addr(*from_box, &mut out);
-                encode_box_addr(*to_box, &mut out);
-                encode_item_selector(*selector, perm, &mut out);
-                encode_box_vis(*vis, &mut out);
-                push_edge(&mut out, e0);
+                encode_box_addr(*from_box, out);
+                encode_box_addr(*to_box, out);
+                encode_item_selector(*selector, perm, out);
+                encode_box_vis(*vis, out);
+                push_edge(out, e0);
             }
             BlockKind::CallSub { restore_actor, .. } => {
                 out.push(TOK_BLK_CALL_SUB);
                 out.push(encode_bool(*restore_actor));
-                push_edge(&mut out, e0);
-                push_edge(&mut out, e1);
+                push_edge(out, e0);
+                push_edge(out, e1);
             }
             BlockKind::RetSub { .. } => {
                 out.push(TOK_BLK_RET_SUB);
-                push_edge(&mut out, e0);
+                push_edge(out, e0);
             }
             BlockKind::PlayerYield {
                 schedule, domain, ..
@@ -910,7 +939,7 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                 match schedule {
                     YieldSchedule::Single(sr) => {
                         out.push(encode_nonneg_int(0));
-                        encode_seat_ref(*sr, &mut out);
+                        encode_seat_ref(*sr, out);
                     }
                     YieldSchedule::SimultaneousAll => out.push(encode_nonneg_int(1)),
                     YieldSchedule::PriorityInterrupt {
@@ -919,19 +948,18 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                         ..
                     } => {
                         out.push(encode_nonneg_int(2));
-                        encode_seat_ref(*origin_seat, &mut out);
+                        encode_seat_ref(*origin_seat, out);
                         out.push(encode_bool(push_return_block.is_some()));
-                        push_edge(&mut out, e1);
+                        push_edge(out, e1);
                     }
                 }
-                encode_yield_domain(domain, perm, &mut out);
-                push_edge(&mut out, e0);
+                encode_yield_domain(domain, perm, out);
+                push_edge(out, e0);
             }
         }
     }
 
     out.push(TOK_EOS_STATIC_PREFIX);
-    out
 }
 
 fn encode_yield_domain(domain: &YieldDomain, perm: &SymmetryPermuter, out: &mut Vec<u16>) {
@@ -1511,11 +1539,18 @@ fn encode_keeper_op(op: &KeeperMicroOp, perm: &SymmetryPermuter, out: &mut Vec<u
         } => {
             out.push(encode_nonneg_int(17));
             out.push(encode_bool(*is_reveal_on_emit));
-            let mut ltoks: Vec<u16> = card_ids.iter().map(|id| perm.card_tok(id)).collect();
-            ltoks.sort_unstable();
+            let mut ltoks = [0u16; MAX_TYPES];
+            let mut ln = 0usize;
+            for id in card_ids.iter() {
+                if ln < MAX_TYPES {
+                    ltoks[ln] = perm.card_tok(id);
+                    ln += 1;
+                }
+            }
+            ltoks[..ln].sort_unstable();
             out.push(TOK_LOCKED_CARD_MASK);
-            out.push(encode_nonneg_int(ltoks.len() as u16));
-            out.extend(ltoks);
+            out.push(encode_nonneg_int(ln as u16));
+            out.extend_from_slice(&ltoks[..ln]);
         }
         KeeperMicroOp::ResetSubsetRound { set_actor_to_pivot } => {
             out.push(encode_nonneg_int(18));
@@ -1836,25 +1871,75 @@ pub fn encode_decision_frame_into(
     out: &mut Vec<u16>,
     anchors: &mut DecisionFrameAnchors,
 ) {
+    encode_decision_frame_and_belief_into(rule, st, observer_seat, perm, out, anchors, None);
+}
+
+/// Zero-allocation fused decision-frame, anchor-offset, and optional Sinkhorn `L_Belief` encoder.
+/// Computes decision-frame anchor capacities and `belief_targets [13, 128]` in a SINGLE scan over
+/// `st.instances[..num_cards]` with ZERO heap allocations once `out` capacity is warmed up.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_decision_frame_and_belief_into(
+    rule: &CompiledRule,
+    st: &VmState,
+    observer_seat: Option<u8>,
+    perm: &SymmetryPermuter,
+    out: &mut Vec<u16>,
+    anchors: &mut DecisionFrameAnchors,
+    belief_out: Option<(&mut [u8], &mut [u16], &mut [u8])>,
+) {
     out.clear();
     *anchors = DecisionFrameAnchors::default();
     let n_seats = st.num_seats;
     let pub_all = st.public_mask_all();
     let unit_denom = rule.spec.money.ante.max(10);
 
-    // Single-source-of-truth hidden Sinkhorn container capacities & unseen type counts
+    // Single-source-of-truth hidden Sinkhorn container capacities, unseen type counts & optional belief matrix
     let mut hidden_caps = [0u16; BELIEF_NUM_CONTAINERS];
     let mut unseen = [0u8; MAX_TYPES];
-    if let Some(obs) = observer_seat.filter(|&s| s < n_seats) {
-        for inst in &st.instances[..(st.num_cards as usize)] {
-            if let Some(c_idx) = classify_hidden_belief_container(inst, obs, n_seats) {
-                hidden_caps[c_idx] = hidden_caps[c_idx].saturating_add(1);
-                let t = inst.type_id as usize;
-                if t < MAX_TYPES {
-                    unseen[t] = unseen[t].saturating_add(1);
+    match (observer_seat.filter(|&s| s < n_seats), belief_out) {
+        (Some(obs), Some((out_mat, out_caps, out_uns_tok))) => {
+            debug_assert!(out_mat.len() >= BELIEF_NUM_CONTAINERS * 128);
+            debug_assert!(out_caps.len() >= BELIEF_NUM_CONTAINERS);
+            debug_assert!(out_uns_tok.len() >= 128);
+            out_mat[..BELIEF_NUM_CONTAINERS * 128].fill(0);
+            out_uns_tok[..128].fill(0);
+            for inst in &st.instances[..(st.num_cards as usize)] {
+                if let Some(c_idx) = classify_hidden_belief_container(inst, obs, n_seats) {
+                    hidden_caps[c_idx] = hidden_caps[c_idx].saturating_add(1);
+                    let t = inst.type_id as usize;
+                    if t < MAX_TYPES {
+                        unseen[t] = unseen[t].saturating_add(1);
+                    }
+                    let c_tok = (perm.card_tok(inst.type_id) as usize) & 127;
+                    out_mat[c_idx * 128 + c_tok] = out_mat[c_idx * 128 + c_tok].saturating_add(1);
+                    out_uns_tok[c_tok] = out_uns_tok[c_tok].saturating_add(1);
+                }
+            }
+            out_caps[..BELIEF_NUM_CONTAINERS].copy_from_slice(&hidden_caps);
+        }
+        (Some(obs), None) => {
+            for inst in &st.instances[..(st.num_cards as usize)] {
+                if let Some(c_idx) = classify_hidden_belief_container(inst, obs, n_seats) {
+                    hidden_caps[c_idx] = hidden_caps[c_idx].saturating_add(1);
+                    let t = inst.type_id as usize;
+                    if t < MAX_TYPES {
+                        unseen[t] = unseen[t].saturating_add(1);
+                    }
                 }
             }
         }
+        (None, Some((out_mat, out_caps, out_uns_tok))) => {
+            encode_belief_ground_truth(
+                rule,
+                st,
+                observer_seat.unwrap_or(0),
+                perm,
+                out_mat,
+                out_caps,
+                out_uns_tok,
+            );
+        }
+        (None, None) => {}
     }
 
     out.push(TOK_SEC_DECISION);
@@ -1892,30 +1977,34 @@ pub fn encode_decision_frame_into(
 
     if st.wild_mask != 0 {
         out.push(TOK_ACTIVE_WILD_SET);
-        let mut wtoks = Vec::new();
-        for tid in 0..rule.num_types {
+        let mut wtoks = [0u16; MAX_TYPES];
+        let mut wn = 0usize;
+        for tid in 0..rule.num_types.min(MAX_TYPES) {
             if (st.wild_mask & (1u128 << tid)) != 0 {
-                wtoks.push(perm.card_tok(tid as u8));
+                wtoks[wn] = perm.card_tok(tid as u8);
+                wn += 1;
             }
         }
-        wtoks.sort_unstable();
-        out.push(encode_nonneg_int(wtoks.len() as u16));
-        out.extend(wtoks);
+        wtoks[..wn].sort_unstable();
+        out.push(encode_nonneg_int(wn as u16));
+        out.extend_from_slice(&wtoks[..wn]);
     }
 
     // Active non-zero scalar registers `regs[0..16]` (strictly gated by `st.reg_vis[r]` FOSG permission!)
     let obs_bit_opt = observer_seat.filter(|&s| s < n_seats).map(|s| 1u16 << s);
-    let mut nz_regs = Vec::new();
+    let mut nz_regs = [(0u16, 0i32); MAX_REGS];
+    let mut nr = 0usize;
     for r in 0..MAX_REGS {
         let readable = obs_bit_opt.is_none_or(|b| (st.reg_vis[r] & b) != 0);
         if readable && st.regs[r] != 0 {
-            nz_regs.push((r as u16, st.regs[r]));
+            nz_regs[nr] = (r as u16, st.regs[r]);
+            nr += 1;
         }
     }
-    if !nz_regs.is_empty() {
+    if nr > 0 {
         out.push(TOK_GLOBAL_REGS);
-        out.push(encode_nonneg_int(nz_regs.len() as u16));
-        for (r, val) in nz_regs {
+        out.push(encode_nonneg_int(nr as u16));
+        for &(r, val) in &nz_regs[..nr] {
             out.push(encode_nonneg_int(r));
             out.push(encode_signed_int(val));
         }
@@ -2080,16 +2169,18 @@ pub fn encode_decision_frame_into(
                 if any_hidden {
                     let elim = rule.all_types_mask & !feas_union;
                     if elim != 0 {
-                        let mut etoks = Vec::new();
-                        for tid in 0..rule.num_types {
+                        let mut etoks = [0u16; MAX_TYPES];
+                        let mut en = 0usize;
+                        for tid in 0..rule.num_types.min(MAX_TYPES) {
                             if (elim & (1u128 << tid)) != 0 {
-                                etoks.push(perm.card_tok(tid as u8));
+                                etoks[en] = perm.card_tok(tid as u8);
+                                en += 1;
                             }
                         }
-                        etoks.sort_unstable();
+                        etoks[..en].sort_unstable();
                         out.push(TOK_SEAT_DEDUCED_ELIM);
-                        out.push(encode_nonneg_int(etoks.len() as u16));
-                        out.extend(etoks);
+                        out.push(encode_nonneg_int(en as u16));
+                        out.extend_from_slice(&etoks[..en]);
                     }
                 }
             }
@@ -2144,13 +2235,18 @@ fn push_counts_sorted_by_card_tok(
     perm: &SymmetryPermuter,
     out: &mut Vec<u16>,
 ) {
-    let mut pairs: Vec<(u16, u8)> = (0..num_types)
-        .filter(|&t| counts[t] > 0)
-        .map(|t| (perm.card_tok(t as u8), counts[t]))
-        .collect();
-    pairs.sort_unstable_by_key(|&(ctok, _)| ctok);
-    out.push(encode_nonneg_int(pairs.len() as u16));
-    for (ctok, cnt) in pairs {
+    let limit = num_types.min(MAX_TYPES);
+    let mut pairs = [(0u16, 0u8); MAX_TYPES];
+    let mut n = 0usize;
+    for (t, &cnt) in counts[..limit].iter().enumerate() {
+        if cnt > 0 {
+            pairs[n] = (perm.card_tok(t as u8), cnt);
+            n += 1;
+        }
+    }
+    pairs[..n].sort_unstable_by_key(|&(ctok, _)| ctok);
+    out.push(encode_nonneg_int(n as u16));
+    for &(ctok, cnt) in &pairs[..n] {
         out.push(ctok);
         out.push(encode_nonneg_int(cnt as u16));
     }
