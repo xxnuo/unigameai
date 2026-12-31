@@ -95,11 +95,23 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{R-NaD}}(\pi_\theta, p_V) + \la
 
 ---
 
-## 5. 已落地里程碑与下一阶段工程议题
+## 5. 当前落地接口（`v1.3.x`）与 `v1.4.0` 待交付契约
 
-- **已完成（`unigame-vm v1.2.0`）**：
-  1. **纯 7-Block RISC + 3-VPU + `64B` 单缓存行扁平字节码虚拟机**：14 款跨品类外部 TypeScript 博弈全部通过守恒、零和与 FOSG 隐藏掩码校验，单核 `0.26M ~ 5.49M steps/s`（远超 `50,000 steps/s` 目标两个数量级），核显异构峰值达 **`58.33M steps/s`**。
-  2. **通用零先验信息集蒙特卡洛树搜索引擎（`vm/src/search.rs`）**：已完整落地 §3.2/§3.3 的 L0 唯一必应步瞬时响应、`fork_determinized_worlds`（MRV + Kuhn 精确二分图零作弊暗牌/暗阵营/暗摇点重采样）、HyperPlay `1/|A_legal|` `ChoiceFactor` 重要性权重、观察者 `InfoSetKey` 合并防策略融合、动态奖励归一化、Cowling 可用性修正 PUCT 与 `ArgmaxVal*` 神经网络先验门槛接口（`LeafEvaluator` trait），并通过 C-ABI `unigame_batch_search` 与 Python `VectorizedUniGameEnv.ismcts_search` 直接导出归一化访问计数目标策略分布 `visit_probs`。
-- **下一阶段工程议题（`model/` + `fuzzer/` + `train/`）**：
-  1. **实现 PyTorch `UniCardLM`（`|V| = 1024` 四头因果 Transformer + `< 0.4M` `Fast Leaf Head`）**：对接 `vm/python/unigame_vm.py` 零拷贝张量环境与 `ismcts_search` 专家策略目标，跑通 `R-NaD + NTP + Pointer Belief + FastLeafDistill` 自博弈蒸馏训练闭环；
-  2. **构建程序化合成规则生成器（`Procedural Rule Fuzzer`）**：在合法 7-Block RISC 语法空间内自动合成陌生规则，开展留空规则零样本盲测评测。
+- **当前已实现（`unigame-vm v1.3.x` 纯 CPU Rust/SIMD/Rayon VM 与零拷贝 C-ABI 桥接）**：
+  1. **纯粹 VM 职责边界与零 JS `.ugbc` 生产运行时**：将内置启发式搜索与无关的 WGSL 随机跑分模块彻底剥离出 `vm/` 内核，保持纯粹零先验 CPU Rust + SIMD + Rayon 内核（`KERNEL_LEAK_HITS = 0`），GPU 算力专留 PyTorch 训练；落地 `.ugbc` v1 二进制字节码 + 静态校验器 + `UGST` v1 二进制快照，关闭 `ts-frontend`（`--no-default-features`）可编译极简无 JS 依赖的 `libunigame_vm.so`。
+  2. **当前 `vm/src/ffi.rs` 与 `vm/python/unigame_vm.py` 实际导出的 C-ABI / Python 接口**：
+     - 规则加载与序列化：`unigame_rule_compile_file`、`unigame_rule_compile_source`、`unigame_rule_load_bytes`、`unigame_rule_to_ugbc`、`unigame_rule_num_seats` / `num_types` / `total_cards` / `checksum64` / `probe`；
+     - 批量环境生命周期与步进：`unigame_batch_create`、`unigame_batch_reset`、`unigame_batch_step`、`unigame_batch_free`（单规则 `BatchEnv`，`ACTION_TOKEN_STRIDE = 16`）；
+     - 零拷贝训练编码分步导出：
+       * `unigame_batch_encode`：导出 `obs_tokens [B, L]`、`obs_lens [B]`、`action_tokens [B, A, 16]`、`legal_mask [B, A]`、`num_legal [B]`、`current_seat [B]`；
+       * `unigame_batch_encode_metadata`：导出 `prefix_lens / history_lens / decision_lens`、`seat_anchor_pos [B, 10]`、`hidden_zone_anchor_pos [B, 3]`、`action_macro_buckets`、`action_declared_keys`、`action_signatures`、`infoset_keys [B]`、`choice_factors [B]`；
+       * `unigame_batch_encode_belief_targets`：导出 `belief_targets [B, 13, 128]`、`hidden_capacities [B, 13]`、`unseen_counts [B, 128]`；
+       * `unigame_batch_encode_leaf_features`：导出当前状态 64 维观察者摘要特征 `leaf_features [B, 64]`；
+     - 外部搜索与快照原语：`unigame_batch_save_slot` / `unigame_batch_load_slot`（`UGST` 二进制快照）、`unigame_batch_clone_determinize`（按观察者信息集分叉平行暗牌世界）、`unigame_batch_rollout`；Python 侧由 `VectorizedUniGameEnv` 封装 `encode_training_batch()` 与 `torch_views()` 零拷贝视图。
+- **`v1.4.0` 训练场底座待交付契约（修复 `v1.3.x` 已知数据/性能缺口）**：
+  1. **训练数据正确性闭环**：将 `ACTION_TOKEN_STRIDE` 升级至 `40` 并导出 `action_token_lens [B, A]` 实现零截断与 `macro_bucket` 分层保底采样；补齐终局旁路事件（`last_event_tokens`、`episode_ids`、`prev_actors`、`terminal_flags`）与非重置幂等锁；统一 `Pointer Belief` 13 容器真值源修复决策帧锚点与 `belief_targets` 容量失配；落地 51 桶对数对称收益 Two-Hot 目标、相对根节点差分 `extract_leaf_deltas` 与显式 `history_ntp_starts / history_ntp_ends` 区间。
+  2. **超高速零分配与多规则混训引擎**：清零热路径堆分配（`0 allocs/step`）；按观察者座位引入增量历史 Token 缓存；将 4 次分步 FFI 融合为单次 `encode_all` / `step_and_encode`；落地单 Batch 异构混训 `MultiRuleBatchEnv`（14 基础规则 + Fuzzer 热插拔安全准入）及 Python 侧锁页双缓冲异步收集器 `AsyncDoubleBufferedEnv`。
+  3. **外部搜索确定化与静态校验加固**：补全 `compute_infoset_key` 全量可见状态并防暗中断泄露；加固 `resample_hidden_for_observer` 锁牌演绎与隐藏全局寄存器重置；加固 `verify_bytecode_static` 条件环与调用栈深度证明。
+- **后续系统里程碑（`model/` + `search/` + `fuzzer/` + `train/`）**：
+  1. **实现 PyTorch `UniCardLM`（`|V| = 1024` 四头因果 Transformer + `< 0.4M` `Fast Leaf Head`）与外部 `search/`**：消费 `v1.4.0` 融合训练接口跑通 `R-NaD + NTP + Pointer Belief + FastLeafDistill` 联合训练闭环与 `0 ~ 9s` 在线贝叶斯信息集搜索；
+  2. **构建程序化合成规则生成器（`Procedural Rule Fuzzer`）**：直接生成合法 `.ugbc` 7-Block RISC 规则包并通过准入器热注入 `MultiRuleBatchEnv`，开展陌生规则零样本盲测评测。

@@ -54,10 +54,6 @@ pub struct DifferentialAuditReport {
     pub ugst_snapshot_exact: bool,
     pub conservation_all_ok: bool,
     pub zero_sum_all_ok: bool,
-    pub gpu_checked: bool,
-    pub gpu_episodes: u32,
-    pub gpu_total_steps: u64,
-    pub gpu_zero_sum_ok: bool,
 }
 
 #[inline]
@@ -1418,7 +1414,7 @@ pub fn decode_state_bytes(rule: &CompiledRule, bytes: &[u8]) -> Result<VmState, 
 /// 1. Compiles rule -> stripped `.ugbc` -> reloads via zero-JS `decode_ugbc_bytes` and verifies bit-exact execution parity.
 /// 2. Forces Scalar vs SIMD bitmask kernels across `episodes` episodes and checks step-by-step action & `InfoSetKey` equivalence.
 /// 3. Checkpoints mid-episode `UGST` binary snapshots, restores them, and verifies bit-exact terminal trajectory reproduction.
-/// 4. Audits particle conservation & zero-sum ledger accounting on every single step and terminal state (CPU + WGSL GPU).
+/// 4. Audits particle conservation & zero-sum ledger accounting on every single step and terminal state.
 pub fn run_differential_audit(
     rule_key: &str,
     rule: &CompiledRule,
@@ -1544,38 +1540,6 @@ pub fn run_differential_audit(
         }
     }
 
-    #[allow(unused_mut)]
-    let (mut gpu_checked, mut gpu_episodes, mut gpu_total_steps) = (false, 0u32, 0u64);
-    let gpu_zero_sum_ok = true;
-
-    #[cfg(feature = "gpu-wgpu")]
-    {
-        let gpus = crate::gpu_wgpu::GpuComputeEngine::discover_all_hardware_gpus();
-        if let Some(gpu) = gpus.first() {
-            if rule.gpu_compatible {
-                let g_eps = episodes.max(64);
-                let (g_steps, raw_results) = gpu.run_batch_rollouts_detailed(rule, g_eps, base_seed)?;
-                gpu_checked = true;
-                gpu_episodes = raw_results.len() as u32;
-                gpu_total_steps = g_steps;
-                for (ri, r) in raw_results.iter().enumerate() {
-                    if r.steps == 0 || r.steps > (rule.spec.max_steps_guard as u32) + 8 {
-                        return Err(format!(
-                            "[{}] GPU episode #{} invalid step count {} (max_guard={})",
-                            rule_key, ri, r.steps, rule.spec.max_steps_guard
-                        ));
-                    }
-                    if r.net_sum_and_pot != 0 {
-                        return Err(format!(
-                            "[{}] GPU episode #{} violated zero-sum accounting (net_sum_and_pot={})",
-                            rule_key, ri, r.net_sum_and_pot
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
     Ok(DifferentialAuditReport {
         rule_key: rule_key.to_string(),
         episodes,
@@ -1587,9 +1551,5 @@ pub fn run_differential_audit(
         ugst_snapshot_exact: true,
         conservation_all_ok: true,
         zero_sum_all_ok: true,
-        gpu_checked,
-        gpu_episodes,
-        gpu_total_steps,
-        gpu_zero_sum_ok,
     })
 }

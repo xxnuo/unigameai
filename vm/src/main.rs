@@ -253,7 +253,7 @@ fn check_ts_programs(target: &Path) -> Result<(), String> {
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let rep = compiled.report();
         println!(
-            "[Rule -> Verified IR OK in {:.2}ms] {} -> {} ({} seats, {} types, {} cards, {} blocks, {} IR tokens, .ugbc={}B, GPU={}, csum={})",
+            "[Rule -> Verified IR OK in {:.2}ms] {} -> {} ({} seats, {} types, {} cards, {} blocks, {} IR tokens, .ugbc={}B, csum={})",
             ms,
             path.display(),
             rep.title,
@@ -263,7 +263,6 @@ fn check_ts_programs(target: &Path) -> Result<(), String> {
             compiled.spec.blocks.len(),
             rep.canonical_token_len,
             rep.ugbc_stripped_bytes,
-            rep.gpu_compatible,
             rep.bytecode_checksum_hex
         );
     }
@@ -324,37 +323,25 @@ fn compile_ugbc_programs(
 fn run_cli_verify_diff(rule_filter: &str, episodes: u32, seed: u64) -> Result<(), String> {
     let rules = load_programs_by_arg(rule_filter)?;
     let mut total_cpu = 0u64;
-    let mut total_gpu = 0u64;
-    let mut gpu_active_rules = 0usize;
     for (key, rule) in &rules {
         let t0 = Instant::now();
         let rep = run_differential_audit(key, rule, episodes, seed)?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         total_cpu += rep.total_cpu_steps;
-        total_gpu += rep.gpu_total_steps;
-        if rep.gpu_checked {
-            gpu_active_rules += 1;
-        }
         println!(
-            "[DIFF-AUDIT OK in {:6.1}ms] {:26} | eps={:4} | cpu_steps={:6} | .ugbc={:5}B | UGST={:4}B | GPU={:5} ({:6} steps, zero_sum={})",
+            "[DIFF-AUDIT OK in {:6.1}ms] {:26} | eps={:4} | cpu_steps={:6} | .ugbc={:5}B | UGST={:4}B | SIMD=OK | conservation=OK | zero_sum=OK",
             ms,
             key,
             rep.episodes,
             rep.total_cpu_steps,
             rep.ugbc_bytes_len,
             rep.ugst_bytes_len,
-            if rep.gpu_checked { "PASS" } else { "SKIP" },
-            rep.gpu_total_steps,
-            rep.gpu_zero_sum_ok
         );
     }
     println!(
-        "[ALL {} PROGRAMS VERIFIED] total_cpu_steps={} | gpu_active={}/{} | total_gpu_steps={}",
+        "[ALL {} PROGRAMS VERIFIED] total_cpu_steps={}",
         rules.len(),
         total_cpu,
-        gpu_active_rules,
-        rules.len(),
-        total_gpu
     );
     Ok(())
 }
@@ -364,17 +351,9 @@ fn run_cli_bench(rule_filter: &str, episodes: u32) -> Result<(), String> {
     let inv = sched.inventory();
     println!("=========================================================================");
     println!(
-        "Hardware Inventory: CPU {} Threads [{}] | Physical GPUs: {}",
-        inv.cpu_threads,
-        inv.cpu_simd,
-        inv.gpus.len()
+        "Hardware Inventory: CPU {} Threads [{}]",
+        inv.cpu_threads, inv.cpu_simd
     );
-    for g in &inv.gpus {
-        println!(
-            "  - GPU #{}: {} | Backend: {} | Type: {} (vendor=0x{:04x}, dev=0x{:04x})",
-            g.index, g.name, g.backend, g.device_type, g.vendor, g.device_id
-        );
-    }
     println!("=========================================================================");
 
     let rules = load_programs_by_arg(rule_filter)?;

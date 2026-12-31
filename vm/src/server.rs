@@ -69,7 +69,6 @@ pub struct PresetEntry {
     pub num_seats: u8,
     pub num_blocks: usize,
     pub total_cards: u16,
-    pub gpu_compatible: bool,
     pub spec_json: String,
 }
 
@@ -370,13 +369,12 @@ pub fn run_debugger_server(host: &str, port: u16) -> Result<(), String> {
     let session = Mutex::new(DebuggerSession::new(default_rule, 42, None));
 
     println!("================================================================");
-    println!("  UniGame-VM v1.0.0 Pure 7-Block RISC + 3-VPU Visual Debugger:");
+    println!("  UniGame-VM v1.3.0 Pure 7-Block RISC + 3-VPU Visual Debugger:");
     println!("  Address -> http://{}", addr);
     println!(
-        "  CPU: {}T ({}) | Hardware GPUs: {} | External TS Games: {}",
+        "  CPU: {}T ({}) | External TS Games: {}",
         scheduler.cpu_threads,
         scheduler.cpu_simd,
-        scheduler.gpus.len(),
         external_games.len()
     );
     println!("================================================================");
@@ -480,7 +478,6 @@ fn handle_http_connection(
                     num_seats: compiled.spec.num_seats,
                     num_blocks: compiled.spec.blocks.len(),
                     total_cards: compiled.total_cards,
-                    gpu_compatible: compiled.gpu_compatible,
                     spec_json: ts_src.clone(),
                 })
                 .collect();

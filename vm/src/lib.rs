@@ -1,13 +1,12 @@
 //! `unigame-vm` v1.3.0: Pure Zero-Domain-Prior Universal Imperfect-Information Game Virtual Machine
 //! built on 5 computer-science primitives, strictly 7 pure RISC `BlockKind`s + 3 mathematical set-solver VPUs
 //! (`GuardJump`, `KeeperOp`, `RandomOp`, `PlayerSelect`, `CallSub`, `RetSub`, `PlayerYield`),
-//! `.ugbc` zero-JS binary bytecode + static verifier, 14/14 unified WGSL GPU interpreter,
+//! `.ugbc` zero-JS binary bytecode + static verifier, CPU SIMD + Rayon parallel execution,
 //! zero-copy `BatchEnv` C-ABI tensor bridge, and `|V| = 1024` pure-integer tokenizer.
 
 pub mod bytecode;
 pub mod compiler;
 pub mod ffi;
-pub mod gpu_wgpu;
 pub mod ir;
 pub mod machine;
 pub mod machine_automaton;
@@ -372,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn test_all_external_games_heterogeneous_gpu_execution() {
+    fn test_all_external_games_cpu_simd_scheduler_execution() {
         let ws = locate_workspace_root(None);
         let sched = HeterogeneousVmScheduler::discover();
         for name in [
@@ -1083,11 +1082,10 @@ mod tests {
         let st2 = new_episode_with_carry(&rule, 2027002, &carry1);
         assert_eq!(st2.regs[5], 2);
         assert_eq!(st2.seat_regs[pivot as usize][4], 1);
-        assert!(rule.gpu_compatible);
     }
 
     #[test]
-    fn test_v07_cross_genre_dice_cup_spatial_board_lines_and_gpu_automaton() {
+    fn test_v07_cross_genre_dice_cup_spatial_board_lines_and_automaton() {
         use crate::tokenizer::{encode_episode_observation, SymmetryPermuter, VOCAB_SIZE};
 
         let gd_rule = CompiledRule::compile(load_external_game_spec("guandan_108")).unwrap();
@@ -1095,9 +1093,7 @@ mod tests {
             CompiledRule::compile(load_external_game_spec("dice_cup_clash_36")).unwrap();
         let grid_rule =
             CompiledRule::compile(load_external_game_spec("spatial_grid_line_36")).unwrap();
-        assert!(gd_rule.gpu_compatible);
-        assert!(dice_rule.gpu_compatible);
-        assert!(grid_rule.gpu_compatible);
+        assert!(!gd_rule.spec.blocks.is_empty());
 
         // 1. Dice Cup Game (`dice_cup_clash_36`): 36 6-sided dice, 1-pip universal wild ("飞"), RandomOp table & secret die
         assert_eq!(dice_rule.total_cards, 36);
@@ -1346,7 +1342,6 @@ mod tests {
         paths.sort();
         assert_eq!(paths.len(), 14);
 
-        let mut gpu_count = 0usize;
         let mut scratch = Vec::new();
         for path in &paths {
             let rule = compile_ts_file(path)
@@ -1364,9 +1359,6 @@ mod tests {
                         | BlockKind::PlayerYield { .. }
                 ));
             }
-            if rule.gpu_compatible {
-                gpu_count += 1;
-            }
             for seed in 0..8u64 {
                 let s = new_episode(&rule, 0x0900_0000 + seed);
                 let mut rng = FastRng::from_seed(0x0900_CAFE ^ seed);
@@ -1377,7 +1369,6 @@ mod tests {
                 assert_eq!(net_sum + fin.money.pot + fin.money.rake_collected, 0, "zero-sum violated in '{}'", rule.spec.title);
             }
         }
-        assert_eq!(gpu_count, 14, "all 14 external games must be 100% WGSL GPU-compatible");
     }
 
     #[test]
@@ -1567,7 +1558,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v13_hot_cold_state_ugbc_verifier_gpu14_and_training_hooks() {
+    fn test_v13_hot_cold_state_ugbc_verifier_and_training_hooks() {
         use crate::bytecode::{decode_ugbc_bytes, encode_ugbc_bytes, run_differential_audit};
         use crate::compiler::{CompiledBlock, CompiledCardRom};
         use crate::ffi::{BatchEnv, ACTION_TOKEN_STRIDE};
@@ -1634,15 +1625,14 @@ mod tests {
             loop_err
         );
 
-        // 4. All 14 external games are 100% WGSL GPU compatible and pass cross-backend differential audit
+        // 4. All 14 external games pass differential audit (.ugbc round-trip, Scalar vs SIMD, UGST, conservation & zero-sum)
         let ws = locate_workspace_root(None);
         let all_games = discover_external_games(&ws).unwrap();
         assert_eq!(all_games.len(), 14);
         for (key, _src, rule) in &all_games {
-            assert!(rule.gpu_compatible, "Rule {} expected gpu_compatible == true", key);
             let audit = run_differential_audit(key, rule, 8, 20261230).unwrap();
             assert!(audit.scalar_vs_simd_exact && audit.ugbc_roundtrip_exact && audit.ugst_snapshot_exact);
-            assert!(audit.conservation_all_ok && audit.zero_sum_all_ok && audit.gpu_zero_sum_ok);
+            assert!(audit.conservation_all_ok && audit.zero_sum_all_ok);
         }
 
         // 5. Full-pipeline zero-copy Transformer training hooks & UGST slot checkpointing

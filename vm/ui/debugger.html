@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>UniGame-VM v1.0.0 · 可视化调试器与异构基准工作台</title>
+<title>UniGame-VM v1.3.0 · 可视化调试器与 CPU SIMD 基准工作台</title>
 <script>
 (function() {
   try {
@@ -533,12 +533,11 @@
   <div class="brand-row">
     <div class="brand-logo">
       <span class="logo-dot"></span>
-      <span>UniGame-VM <span class="mono" style="font-size:12.5px;color:var(--primary-text);">v1.0.0</span></span>
+      <span>UniGame-VM <span class="mono" style="font-size:12.5px;color:var(--primary-text);">v1.3.0</span></span>
     </div>
     <span class="badge purple">7-RISC · 3-VPU · |V|=1024</span>
     <span id="hwSummaryBadge" class="badge">硬件探测中...</span>
     <span id="conservationBadge" class="badge ok">守恒: --</span>
-    <span id="gpuCompatBadge" class="badge">--</span>
   </div>
 
   <div class="toolbar-row">
@@ -655,7 +654,7 @@
     <section class="panel">
       <div class="panel-hdr">
         <div class="segmented" id="deepTabs">
-          <button type="button" class="active" data-dtab="bench" onclick="switchDeepTab('bench')">⚡ 异构加速压测</button>
+          <button type="button" class="active" data-dtab="bench" onclick="switchDeepTab('bench')">⚡ CPU SIMD 压测</button>
           <button type="button" data-dtab="cfg" onclick="switchDeepTab('cfg')">🔀 RISC 基本块与 CFG</button>
           <button type="button" data-dtab="ir" onclick="switchDeepTab('ir')">📜 Pass-3 IR 指令流</button>
           <button type="button" data-dtab="rom" onclick="switchDeepTab('rom')">🃏 粒子属性表 (ROM)</button>
@@ -666,7 +665,7 @@
             <option value="8192">8,192 局</option>
             <option value="16384" selected>16,384 局</option>
           </select>
-          <button class="btn-primary" id="benchBtn" onclick="runBenchmark()">运行全设备压测</button>
+          <button class="btn-primary" id="benchBtn" onclick="runBenchmark()">运行 CPU 压测</button>
         </div>
         <div id="cfgToolbar" style="display:none;gap:6px;align-items:center;">
           <input id="cfgFilterInput" type="text" placeholder="筛选块名 / RISC类型 / VPU..." style="width:210px;" oninput="renderCfgTable()" />
@@ -675,7 +674,7 @@
 
       <div id="deepPane_bench">
         <div id="benchResultArea" style="color:var(--muted);font-size:12px;">
-          点击「运行全设备压测」实测本机单核、多核 SIMD、硬件 GPU (Vulkan/Metal/DX12) 及 CPU+GPU 协同吞吐（含完整零和 Money 结算）。
+          点击「运行 CPU 压测」实测本机单核与多核 SIMD (Rayon) 吞吐（含完整零和 Money 结算）。
         </div>
       </div>
 
@@ -754,7 +753,7 @@
             <button type="button" id="verifyUgbcBtn" class="btn-primary" onclick="runVerifyUgbc()" style="font-size:11px;padding:3px 8px;">✓ 校验字节码 &amp; 快照</button>
           </div>
         </div>
-        <div id="verifyUgbcResultBox" style="font-size:11px;color:var(--muted);">点击执行零字符串 .ugbc 往返、静态无死循环验证、InfoSetKey 计算、UGST 快照重放与 CPU/SIMD/GPU 零和差分审计。</div>
+        <div id="verifyUgbcResultBox" style="font-size:11px;color:var(--muted);">点击执行零字符串 .ugbc 往返、静态无死循环验证、InfoSetKey 计算、UGST 快照重放与 CPU Scalar/SIMD 零和差分审计。</div>
       </div>
 
       <input id="actionFilterInput" type="text" placeholder="搜索过滤合法动作（牌面 / Op / 目标座位）..." style="width:100%;" oninput="renderActionsList()" />
@@ -1083,15 +1082,6 @@ function renderSnapshot(snap) {
   document.getElementById('moneyModeBadge').textContent = `💰 ${rep.money_mode_summary}`;
   document.getElementById('irMetaBadge').textContent = `${rep.num_blocks || 0} RISC 块 · ${rep.canonical_token_len} IR Tokens`;
 
-  const gpuB = document.getElementById('gpuCompatBadge');
-  if (rep.gpu_compatible) {
-    gpuB.className = 'badge ok';
-    gpuB.textContent = 'GPU WGSL + CPU SIMD';
-  } else {
-    gpuB.className = 'badge cyan';
-    gpuB.textContent = 'CPU 16T AVX2 完备';
-  }
-
   const cBadge = document.getElementById('conservationBadge');
   if (obs.conservation_ok) {
     cBadge.className = 'badge ok';
@@ -1397,8 +1387,7 @@ async function loadPresets() {
   const res = await fetch('/api/presets');
   const data = await res.json();
   const hw = data.hardware;
-  const gpuNames = hw.gpus.length > 0 ? hw.gpus.map(g => `${g.name} (${g.backend})`).join(' + ') : '无GPU';
-  document.getElementById('hwSummaryBadge').textContent = `CPU ${hw.cpu_threads}T ${hw.cpu_simd} · ${gpuNames}`;
+  document.getElementById('hwSummaryBadge').textContent = `CPU ${hw.cpu_threads}T ${hw.cpu_simd}`;
 
   stdlibMap = {};
   (data.stdlib_files || []).forEach(f => { stdlibMap[f.filename] = f.source; });
@@ -1410,7 +1399,7 @@ async function loadPresets() {
     presetsMeta[p.key] = p;
     const o = document.createElement('option');
     o.value = p.key;
-    o.textContent = `${p.key} (${p.num_seats}座·${p.num_blocks}块${p.gpu_compatible ? '·GPU' : ''}) — ${p.title.slice(0, 26)}`;
+    o.textContent = `${p.key} (${p.num_seats}座·${p.num_blocks}块) — ${p.title.slice(0, 26)}`;
     sel.appendChild(o);
   });
   sel.onchange = () => {
@@ -1559,13 +1548,10 @@ async function runVerifyUgbc() {
       observer_seat: getObserverParam(),
     });
     const d = rep.diff_report;
-    const gpuBadge = d.gpu_checked
-      ? `WGSL GPU ✓ (${d.gpu_episodes} 局 / ${d.gpu_total_steps} 步 / 零和=${d.gpu_zero_sum_ok})`
-      : 'WGSL GPU 未启用';
     box.innerHTML = `<div class="mono" style="line-height:1.55;color:var(--text);">
       <div><strong>InfoSetKey(S${rep.observer_seat})</strong>: ${escHtml(rep.infoset_key_hex)} · <strong>Checksum64</strong>: ${escHtml(rep.checksum64_hex)}</div>
       <div><strong>.ugbc (stripped)</strong>: ${rep.ugbc_stripped_bytes} B · <strong>UGST Snapshot</strong>: ${rep.ugst_snapshot_bytes} B · <strong>Non-Yielding Acyclic</strong>: ${rep.verify_report.non_yielding_acyclic ? '✓' : '✗'} (depth=${rep.verify_report.max_non_yielding_depth})</div>
-      <div style="color:var(--success-text);"><strong>差分审计 (${d.episodes} 局 / ${d.total_cpu_steps} 步)</strong>: Scalar=SIMD ${d.scalar_vs_simd_exact ? '✓' : '✗'} · .ugbc往返 ${d.ugbc_roundtrip_exact ? '✓' : '✗'} · UGST重放 ${d.ugst_snapshot_exact ? '✓' : '✗'} · 守恒/零和 ${d.conservation_all_ok && d.zero_sum_all_ok ? '✓' : '✗'} · ${escHtml(gpuBadge)}</div>
+      <div style="color:var(--success-text);"><strong>差分审计 (${d.episodes} 局 / ${d.total_cpu_steps} 步)</strong>: Scalar=SIMD ${d.scalar_vs_simd_exact ? '✓' : '✗'} · .ugbc往返 ${d.ugbc_roundtrip_exact ? '✓' : '✗'} · UGST重放 ${d.ugst_snapshot_exact ? '✓' : '✗'} · 守恒/零和 ${d.conservation_all_ok && d.zero_sum_all_ok ? '✓' : '✗'}</div>
     </div>`;
   } catch (e) {
     box.innerHTML = `<span style="color:var(--danger-text);">${escHtml(String(e))}</span>`;
@@ -1580,7 +1566,7 @@ async function runBenchmark() {
   btn.disabled = true;
   btn.textContent = '压测中...';
   const area = document.getElementById('benchResultArea');
-  area.innerHTML = '正在依次压测 CPU 1T、多核 SIMD、硬件 GPU 与 CPU+GPU 同时异构调度...';
+  area.innerHTML = '正在依次压测 CPU 1T 与多核 SIMD (Rayon)...';
   try {
     const rep = await apiPost('/api/bench', { episodes: eps });
     const maxSps = Math.max(...rep.records.map(r => r.steps_per_sec), 1);
@@ -1607,7 +1593,7 @@ async function runBenchmark() {
     area.innerHTML = `<span style="color:var(--danger-text)">压测出错: ${escHtml(e.message)}</span>`;
   } finally {
     btn.disabled = false;
-    btn.textContent = '运行全设备压测';
+    btn.textContent = '运行 CPU 压测';
   }
 }
 

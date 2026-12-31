@@ -21,3 +21,6 @@ logs/
 wandb/
 data/
 dist/
+
+# Local Scratch & Task Logs
+.tmp/

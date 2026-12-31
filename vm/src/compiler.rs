@@ -190,7 +190,6 @@ pub struct CompiledRule {
     pub dyn_attr_regs_mask: u16,
     pub roll_seat_reg_bounds: [Option<(i32, i32)>; crate::state::MAX_SEAT_REGS],
     pub roll_global_reg_bounds: [Option<(i32, i32)>; MAX_REGS],
-    pub gpu_compatible: bool,
     pub canonical_ir_tokens: Vec<u16>,
     pub rule_probe: [f32; 16],
 }
@@ -213,7 +212,6 @@ pub struct RuleCompileReport {
     pub num_types: usize,
     pub total_cards: u16,
     pub num_blocks: usize,
-    pub gpu_compatible: bool,
     pub dyn_attr_regs_mask: u16,
     pub partition_mode: String,
     pub max_steps_guard: u16,
@@ -371,10 +369,6 @@ impl CompiledRule {
                 }
             }
         }
-
-        // Unified 256-Block 10-Seat WGSL GPU Bytecode VM covers 100% of the RISC + 3-VPU ISA!
-        let gpu_compatible =
-            (spec.num_seats as usize) <= MAX_SEATS && spec.blocks.len() <= MAX_BLOCKS;
 
         let rule_probe = Self::pass2_compute_probe(&spec, total_cards);
         let lowered_ir = Self::pass3_lower_ir_ops(&spec, &block_edges);
@@ -622,7 +616,6 @@ impl CompiledRule {
             dyn_attr_regs_mask,
             roll_seat_reg_bounds,
             roll_global_reg_bounds,
-            gpu_compatible,
             canonical_ir_tokens: Vec::new(),
             rule_probe,
         };
@@ -1387,7 +1380,6 @@ impl CompiledRule {
             num_types: self.num_types,
             total_cards: self.total_cards,
             num_blocks: self.spec.blocks.len(),
-            gpu_compatible: self.gpu_compatible,
             dyn_attr_regs_mask: self.dyn_attr_regs_mask,
             partition_mode: format!("{:?}", self.spec.partition_mode),
             max_steps_guard: self.spec.max_steps_guard,
