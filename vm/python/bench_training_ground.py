@@ -39,17 +39,15 @@ from unigame_vm import (
     FAST_LEAF_FEATURE_DIM,
     MAX_SEATS,
     MAX_TYPES,
+    TOK_EOS_ACTION,
     TOK_HIDDEN_ZONE_ANCHOR,
+    TOK_INT_POS_BASE,
     TOK_SEAT_ANCHOR,
     VOCAB_SIZE,
     CompiledGameRule,
     UniGameLib,
     VectorizedUniGameEnv,
 )
-
-# Exact token IDs from `vm/src/tokenizer.rs`
-TOK_INT_POS_BASE = 128
-TOK_EOS_ACTION = 654
 
 TYPICAL_RULES = [
     "doudizhu_54",
@@ -355,6 +353,7 @@ def audit_data_defects_all_14(
             obs_t = views["obs_tokens"]
             obs_lens = views["obs_lens"]
             act_t = views["action_tokens"]
+            act_lens = views["action_token_lens"]
             num_leg = views["num_legal"]
             cf = views["choice_factors"]
             seat_anc = views["seat_anchor_pos"]
@@ -372,15 +371,16 @@ def audit_data_defects_all_14(
                 if cf_i > nl:
                     states_with_cap_trunc += 1
 
-                # 1. Action token truncation: missing TOK_EOS_ACTION (654) inside stride window
-                row_has_trunc = False
+                # 1. Action token truncation: verify `action_token_lens` bounds AND `act_t[i, k, alen - 1] == TOK_EOS_ACTION`
                 if nl > 0:
-                    has_eos = (act_t[i, :nl, :].to(torch.int32) == TOK_EOS_ACTION).any(dim=1)
-                    trunc_n = int((~has_eos).sum().item())
+                    trunc_n = 0
+                    for k in range(nl):
+                        alen = int(act_lens[i, k].item())
+                        if alen < 4 or alen > ACTION_TOKEN_STRIDE or int(act_t[i, k, alen - 1].item()) != TOK_EOS_ACTION:
+                            trunc_n += 1
                     total_legal_actions += nl
                     truncated_actions += trunc_n
                     if trunc_n > 0:
-                        row_has_trunc = True
                         states_with_action_trunc += 1
 
                 # 2. Sinkhorn anchor capacity mismatch:
@@ -395,13 +395,13 @@ def audit_data_defects_all_14(
                     assert gt_cap == int(hid_caps[i, m_idx].item())
                     zpos = int(hz_anc[i, z].item())
                     if zpos < 0:
-                        # Anchor omitted in decision frame
+                        # Anchor omitted in decision frame (must only happen when gt_cap == 0)
                         if gt_cap > 0:
                             hz_mismatches += 1
                             state_hz_bad = True
                     else:
                         # Anchor emitted: [TOK_HIDDEN_ZONE_ANCHOR, INT(z), INT(anchor_cap)]
-                        if zpos + 2 >= olen or int(obs_t[i, zpos].item()) != TOK_HIDDEN_ZONE_ANCHOR:
+                        if gt_cap == 0 or zpos + 2 >= olen or int(obs_t[i, zpos].item()) != TOK_HIDDEN_ZONE_ANCHOR:
                             hz_mismatches += 1
                             state_hz_bad = True
                         else:
@@ -410,19 +410,23 @@ def audit_data_defects_all_14(
                                 hz_mismatches += 1
                                 state_hz_bad = True
 
-                # 2b) Opponent seat anchors rel in 1..num_seats-1:
-                # Decision frame writes [TOK_SEAT_ANCHOR, REL_SEAT, REL_COALITION, INT(hand_total), ...]
-                for rel in range(1, num_seats):
-                    opp_seat_checks += 1
+                # 2b) Seat anchors rel in 0..num_seats-1:
+                # Decision frame writes [TOK_SEAT_ANCHOR, REL_SEAT, REL_COALITION, INT(hand_total), INT(hidden_cap_rel), ...]
+                for rel in range(num_seats):
+                    if rel > 0:
+                        opp_seat_checks += 1
                     gt_cap = int(belief_row_sums[i, rel].item())
+                    assert gt_cap == int(hid_caps[i, rel].item())
                     spos = int(seat_anc[i, rel].item())
-                    if spos < 0 or spos + 3 >= olen or int(obs_t[i, spos].item()) != TOK_SEAT_ANCHOR:
-                        opp_seat_mismatches += 1
+                    if spos < 0 or spos + 4 >= olen or int(obs_t[i, spos].item()) != TOK_SEAT_ANCHOR:
+                        if rel > 0:
+                            opp_seat_mismatches += 1
                         state_opp_bad = True
                     else:
-                        emitted_hand_cap = int(obs_t[i, spos + 3].item()) - TOK_INT_POS_BASE
-                        if emitted_hand_cap != gt_cap:
-                            opp_seat_mismatches += 1
+                        emitted_hidden_cap = int(obs_t[i, spos + 4].item()) - TOK_INT_POS_BASE
+                        if emitted_hidden_cap != gt_cap:
+                            if rel > 0:
+                                opp_seat_mismatches += 1
                             state_opp_bad = True
 
                 if state_hz_bad:
@@ -480,7 +484,7 @@ def main() -> None:
     parser.add_argument("--out", type=str, required=True, help="Path to write JSON benchmark report")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--max-seq-len", type=int, default=1024)
-    parser.add_argument("--max-actions", type=int, default=128)
+    parser.add_argument("--max-actions", type=int, default=256)
     parser.add_argument("--torch-threads", type=int, default=8)
     parser.add_argument("--warmup-steps", type=int, default=5)
     parser.add_argument("--measure-steps", type=int, default=40)

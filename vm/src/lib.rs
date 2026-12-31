@@ -1390,6 +1390,7 @@ mod tests {
         let mut obs_tokens = vec![0u16; b * seq_cap];
         let mut obs_lens = vec![0u16; b];
         let mut act_tokens = vec![0u16; b * act_cap * ACTION_TOKEN_STRIDE];
+        let mut act_token_lens = vec![0u8; b * act_cap];
         let mut legal_mask = vec![0u8; b * act_cap];
         let mut num_legal = vec![0u16; b];
         let mut cur_seat = vec![0u8; b];
@@ -1397,6 +1398,15 @@ mod tests {
         let mut rewards = vec![0.0f32; b * MAX_SEATS];
         let mut dones = vec![0u8; b];
         let mut win_grp = vec![-1i8; b];
+        let mut ep_ids = vec![0u64; b];
+        let mut prev_actors = vec![0u8; b];
+        let mut term_flags = vec![0u8; b];
+        let mut last_ev_toks = vec![0u16; b * ACTION_TOKEN_STRIDE];
+        let mut last_ev_lens = vec![0u8; b];
+        let mut val_lo = vec![0u8; b * MAX_SEATS];
+        let mut val_hi = vec![0u8; b * MAX_SEATS];
+        let mut val_w = vec![0.0f32; b * MAX_SEATS];
+        let mut unit_stakes = vec![0.0f32; b];
 
         for path in &paths {
             let rule = Arc::new(compile_ts_file(path).expect("compile ts"));
@@ -1406,6 +1416,7 @@ mod tests {
                     &mut obs_tokens,
                     &mut obs_lens,
                     &mut act_tokens,
+                    &mut act_token_lens,
                     &mut legal_mask,
                     &mut num_legal,
                     &mut cur_seat,
@@ -1419,7 +1430,22 @@ mod tests {
                 }
                 assert!(obs_tokens.iter().all(|&t| t < VOCAB_SIZE));
                 assert!(act_tokens.iter().all(|&t| t < VOCAB_SIZE));
-                env.step_into(&act_idx, true, &mut rewards, &mut dones, &mut win_grp);
+                env.step_into(
+                    &act_idx,
+                    true,
+                    &mut rewards,
+                    &mut dones,
+                    &mut win_grp,
+                    &mut ep_ids,
+                    &mut prev_actors,
+                    &mut term_flags,
+                    &mut last_ev_toks,
+                    &mut last_ev_lens,
+                    &mut val_lo,
+                    &mut val_hi,
+                    &mut val_w,
+                    &mut unit_stakes,
+                );
             }
         }
     }
@@ -1643,6 +1669,7 @@ mod tests {
         let mut obs_toks = vec![0u16; b * l];
         let mut obs_lens = vec![0u16; b];
         let mut act_toks = vec![0u16; b * a * ACTION_TOKEN_STRIDE];
+        let mut act_tok_lens = vec![0u8; b * a];
         let mut leg_mask = vec![0u8; b * a];
         let mut num_leg = vec![0u16; b];
         let mut cur_seat = vec![0u8; b];
@@ -1650,6 +1677,7 @@ mod tests {
             &mut obs_toks,
             &mut obs_lens,
             &mut act_toks,
+            &mut act_tok_lens,
             &mut leg_mask,
             &mut num_leg,
             &mut cur_seat,
@@ -1658,6 +1686,8 @@ mod tests {
         let mut p_lens = vec![0u16; b];
         let mut h_lens = vec![0u16; b];
         let mut d_lens = vec![0u16; b];
+        let mut ntp_starts = vec![0u16; b];
+        let mut ntp_ends = vec![0u16; b];
         let mut seat_anc = vec![0i16; b * MAX_SEATS];
         let mut hz_anc = vec![0i16; b * 3];
         let mut macro_b = vec![0u8; b * a];
@@ -1669,6 +1699,8 @@ mod tests {
             &mut p_lens,
             &mut h_lens,
             &mut d_lens,
+            &mut ntp_starts,
+            &mut ntp_ends,
             &mut seat_anc,
             &mut hz_anc,
             &mut macro_b,
@@ -1721,12 +1753,38 @@ mod tests {
         let mut rews = vec![0.0f32; b * MAX_SEATS];
         let mut dones = vec![0u8; b];
         let mut wgrp = vec![0i8; b];
-        env.step_into(&[0, 0, 0, 0], true, &mut rews, &mut dones, &mut wgrp);
+        let mut ep_ids = vec![0u64; b];
+        let mut prev_actors = vec![0u8; b];
+        let mut term_flags = vec![0u8; b];
+        let mut last_ev_toks = vec![0u16; b * ACTION_TOKEN_STRIDE];
+        let mut last_ev_lens = vec![0u8; b];
+        let mut val_lo = vec![0u8; b * MAX_SEATS];
+        let mut val_hi = vec![0u8; b * MAX_SEATS];
+        let mut val_w = vec![0.0f32; b * MAX_SEATS];
+        let mut unit_stakes = vec![0.0f32; b];
+        env.step_into(
+            &[0, 0, 0, 0],
+            true,
+            &mut rews,
+            &mut dones,
+            &mut wgrp,
+            &mut ep_ids,
+            &mut prev_actors,
+            &mut term_flags,
+            &mut last_ev_toks,
+            &mut last_ev_lens,
+            &mut val_lo,
+            &mut val_hi,
+            &mut val_w,
+            &mut unit_stakes,
+        );
         env.load_slot_bytes(0, &snap0).unwrap();
         env.encode_metadata_into(
             &mut p_lens,
             &mut h_lens,
             &mut d_lens,
+            &mut ntp_starts,
+            &mut ntp_ends,
             &mut seat_anc,
             &mut hz_anc,
             &mut macro_b,
@@ -1736,5 +1794,944 @@ mod tests {
             &mut cfactors,
         );
         assert_eq!(ikeys[0], saved_ikey);
+    }
+
+    #[test]
+    fn test_phase1_zero_truncation_14_pairs_and_stratified_macro_bucket_sampling() {
+        use crate::ffi::{select_stratified_legal_actions, BatchEnv, ACTION_TOKEN_STRIDE};
+        use crate::snapshot::{action_signature, compute_infoset_key};
+        use crate::tokenizer::{
+            encode_action_tokens, encode_action_tokens_into, encode_history_step_into,
+            SymmetryPermuter, TokenHistoryStep, MAX_ACTION_TOKENS, TOK_BOS_ACTION, TOK_EOS_ACTION,
+            TOK_EVT_STEP, VOCAB_SIZE,
+        };
+        use std::sync::Arc;
+
+        assert_eq!(ACTION_TOKEN_STRIDE, 40);
+        assert_eq!(MAX_ACTION_TOKENS, 40);
+
+        // 1. Extreme 14-pair max-load VmAction with target_seat >= 0 -> exact 39 tokens, zero truncation!
+        let rule = CompiledRule::compile(load_external_game_spec("guandan_108")).unwrap();
+        let perm = SymmetryPermuter::from_seed(&rule, 20261231, true);
+        let mut full_act = VmAction::empty(ActionOp::EmitSubset, 1);
+        full_act.target_seat = 3;
+        full_act.macro_bucket = 9;
+        full_act.declared_tier = 2;
+        full_act.declared_key = 14;
+        full_act.param = 5;
+        for pid in 0..14u8 {
+            full_act.push_card(pid, 2);
+        }
+        assert_eq!(full_act.num_pairs, 14);
+        assert_eq!(full_act.total_cards, 28);
+
+        let mut act_buf = [0u16; MAX_ACTION_TOKENS];
+        let act_len = encode_action_tokens_into(&full_act, Some(0), 4, &perm, &mut act_buf);
+        assert_eq!(act_len, 39);
+        assert!((act_len as usize) <= ACTION_TOKEN_STRIDE);
+        assert_eq!(act_buf[0], TOK_BOS_ACTION);
+        assert_eq!(act_buf[(act_len as usize) - 1], TOK_EOS_ACTION);
+        assert!(act_buf[..(act_len as usize)].iter().all(|&t| t < VOCAB_SIZE));
+        assert_eq!(
+            encode_action_tokens(&full_act, Some(0), 4, &perm),
+            &act_buf[..(act_len as usize)]
+        );
+
+        let st0 = new_episode(&rule, 77);
+        let full_ev = TokenHistoryStep::record_before_step(&rule, &st0, full_act);
+        let mut ev_buf = [0u16; MAX_ACTION_TOKENS];
+        let ev_len = encode_history_step_into(&full_ev, Some(0), 4, &perm, &mut ev_buf);
+        assert_eq!(ev_len, 39);
+        assert_eq!(ev_buf[0], TOK_EVT_STEP);
+        assert!(ev_buf[..(ev_len as usize)].iter().all(|&t| t < VOCAB_SIZE));
+
+        // 2. 500 synthetic legal actions across 6 macro_buckets + Pass/ExposeTuple/DeclarePartition -> 64 slots
+        let mut synth = Vec::with_capacity(500);
+        synth.push(VmAction::empty(ActionOp::Pass, 0));
+        let mut exp_act = VmAction::empty(ActionOp::ExposeTuple, 0);
+        exp_act.param = 2;
+        synth.push(exp_act);
+        let mut dec_act = VmAction::empty(ActionOp::DeclarePartition, 0);
+        dec_act.declared_tier = 4;
+        synth.push(dec_act);
+
+        let bucket_sizes = [120usize, 110, 95, 75, 55, 42]; // 3 + 497 = 500 actions across 6 buckets
+        let mut expected_must_keep = vec![0u16, 1u16, 2u16];
+        for (b_off, &b_cnt) in bucket_sizes.iter().enumerate() {
+            let bucket_id = (b_off + 1) as u8;
+            let first_idx = synth.len() as u16;
+            let high_tier_pos = b_cnt / 2;
+            for k in 0..b_cnt {
+                let mut a = VmAction::empty(ActionOp::EmitSubset, 0);
+                a.macro_bucket = bucket_id;
+                a.declared_key = (k as i16) - 10;
+                a.declared_tier = if k == high_tier_pos { 7 } else { 1 };
+                a.push_card((k % 50) as u8, 1);
+                synth.push(a);
+            }
+            let last_idx = (synth.len() - 1) as u16;
+            let tier_idx = first_idx + (high_tier_pos as u16);
+            expected_must_keep.push(first_idx);
+            expected_must_keep.push(last_idx);
+            expected_must_keep.push(tier_idx);
+        }
+        assert_eq!(synth.len(), 500);
+
+        let mut selected = Vec::new();
+        select_stratified_legal_actions(&synth, 64, 0xCAFE_2026, &mut selected);
+        assert_eq!(selected.len(), 64);
+        for w in selected.windows(2) {
+            assert!(w[0] < w[1], "selected_action_indices must be strictly ascending & unique");
+        }
+        for must_idx in expected_must_keep {
+            assert!(
+                selected.contains(&must_idx),
+                "stratified sampler dropped mandatory representative index {}",
+                must_idx
+            );
+        }
+
+        // 3. End-to-end `encode` -> `step(k)` exact mapping when `choice_factors > max_actions`
+        let arc_rule = Arc::new(rule);
+        let mut small_env = BatchEnv::new(Arc::clone(&arc_rule), 1, 1024, 1024, 8, true);
+        let mut obs_toks = vec![0u16; 1024];
+        let mut obs_lens = vec![0u16; 1];
+        let mut act_toks = vec![0u16; 8 * ACTION_TOKEN_STRIDE];
+        let mut act_lens = vec![0u8; 8];
+        let mut leg_mask = vec![0u8; 8];
+        let mut num_leg = vec![0u16; 1];
+        let mut cur_seat = vec![0u8; 1];
+        let mut p_lens = vec![0u16; 1];
+        let mut h_lens = vec![0u16; 1];
+        let mut d_lens = vec![0u16; 1];
+        let mut ntp_s = vec![0u16; 1];
+        let mut ntp_e = vec![0u16; 1];
+        let mut seat_anc = vec![0i16; MAX_SEATS];
+        let mut hz_anc = vec![0i16; 3];
+        let mut macro_b = vec![0u8; 8];
+        let mut decl_k = vec![0i16; 8];
+        let mut act_sigs = vec![0u64; 8];
+        let mut ikeys = vec![0u64; 1];
+        let mut cfactors = vec![0u16; 1];
+
+        let mut verified_cropped_state = false;
+        for _ in 0..20 {
+            small_env.encode_into(
+                &mut obs_toks,
+                &mut obs_lens,
+                &mut act_toks,
+                &mut act_lens,
+                &mut leg_mask,
+                &mut num_leg,
+                &mut cur_seat,
+            );
+            small_env.encode_metadata_into(
+                &mut p_lens,
+                &mut h_lens,
+                &mut d_lens,
+                &mut ntp_s,
+                &mut ntp_e,
+                &mut seat_anc,
+                &mut hz_anc,
+                &mut macro_b,
+                &mut decl_k,
+                &mut act_sigs,
+                &mut ikeys,
+                &mut cfactors,
+            );
+            if cfactors[0] > 8 {
+                assert_eq!(num_leg[0], 8);
+                let root_act_sigs = act_sigs.clone();
+                let root_macro_b = macro_b.clone();
+                let root_decl_k = decl_k.clone();
+                let snap = small_env.save_slot_bytes(0);
+                let raw_st = crate::bytecode::decode_state_bytes(&arc_rule, &snap).unwrap();
+                let mut raw_acts = Vec::new();
+                legal_actions(&arc_rule, &raw_st, &mut raw_acts);
+                assert_eq!(raw_acts.len(), cfactors[0] as usize);
+
+                for pick_k in 0..8usize {
+                    small_env.load_slot_bytes(0, &snap).unwrap();
+                    let expected_sig = root_act_sigs[pick_k];
+                    let expected_mb = root_macro_b[pick_k];
+                    let expected_dk = root_decl_k[pick_k];
+                    let matched_raw = *raw_acts
+                        .iter()
+                        .find(|a| {
+                            action_signature(a) == expected_sig
+                                && a.macro_bucket == expected_mb
+                                && a.declared_key == expected_dk
+                        })
+                        .expect("exported signature must exist in legal_actions");
+                    let mut ref_st = raw_st;
+                    crate::machine::step_fast(&arc_rule, &mut ref_st, matched_raw, None);
+                    let ref_ikey = compute_infoset_key(&arc_rule, &ref_st, ref_st.current_seat);
+
+                    let (mut rews, mut dones, mut wgrp) = (vec![0.0; MAX_SEATS], vec![0], vec![0]);
+                    let (mut ep_ids, mut p_act, mut tflags) = (vec![0u64], vec![0u8], vec![0u8]);
+                    let (mut lev_t, mut lev_l) = (vec![0u16; ACTION_TOKEN_STRIDE], vec![0u8]);
+                    let (mut vlo, mut vhi, mut vw, mut ust) = (
+                        vec![0u8; MAX_SEATS],
+                        vec![0u8; MAX_SEATS],
+                        vec![0.0f32; MAX_SEATS],
+                        vec![0.0f32; 1],
+                    );
+                    small_env.step_into(
+                        &[pick_k as u16],
+                        false,
+                        &mut rews,
+                        &mut dones,
+                        &mut wgrp,
+                        &mut ep_ids,
+                        &mut p_act,
+                        &mut tflags,
+                        &mut lev_t,
+                        &mut lev_l,
+                        &mut vlo,
+                        &mut vhi,
+                        &mut vw,
+                        &mut ust,
+                    );
+                    small_env.encode_metadata_into(
+                        &mut p_lens,
+                        &mut h_lens,
+                        &mut d_lens,
+                        &mut ntp_s,
+                        &mut ntp_e,
+                        &mut seat_anc,
+                        &mut hz_anc,
+                        &mut macro_b,
+                        &mut decl_k,
+                        &mut act_sigs,
+                        &mut ikeys,
+                        &mut cfactors,
+                    );
+                    assert_eq!(ikeys[0], ref_ikey, "step(k) must execute exact selected action k");
+                }
+                verified_cropped_state = true;
+                break;
+            }
+            let (mut rews, mut dones, mut wgrp) = (vec![0.0; MAX_SEATS], vec![0], vec![0]);
+            let (mut ep_ids, mut p_act, mut tflags) = (vec![0u64], vec![0u8], vec![0u8]);
+            let (mut lev_t, mut lev_l) = (vec![0u16; ACTION_TOKEN_STRIDE], vec![0u8]);
+            let (mut vlo, mut vhi, mut vw, mut ust) = (
+                vec![0u8; MAX_SEATS],
+                vec![0u8; MAX_SEATS],
+                vec![0.0f32; MAX_SEATS],
+                vec![0.0f32; 1],
+            );
+            small_env.step_into(
+                &[0],
+                true,
+                &mut rews,
+                &mut dones,
+                &mut wgrp,
+                &mut ep_ids,
+                &mut p_act,
+                &mut tflags,
+                &mut lev_t,
+                &mut lev_l,
+                &mut vlo,
+                &mut vhi,
+                &mut vw,
+                &mut ust,
+            );
+        }
+        assert!(verified_cropped_state, "must encounter >8 legal actions in guandan_108");
+    }
+
+    #[test]
+    fn test_phase1_terminal_idempotence_autoreset_boundary_and_max_steps_flag() {
+        use crate::ffi::{
+            BatchEnv, ACTION_TOKEN_STRIDE, TERM_NONE, TERM_NORMAL, TERM_TRUNCATED_MAX_STEPS,
+        };
+        use crate::tokenizer::{TOK_BLK_HALT, TOK_EVT_STEP, TOK_MODE_TERMINAL, VOCAB_SIZE};
+        use std::sync::Arc;
+
+        let rule = Arc::new(CompiledRule::compile(load_external_game_spec("doudizhu_54")).unwrap());
+        let b = 4usize;
+        let l = 1024usize;
+        let a = 128usize;
+
+        // 1. `auto_reset = false`: step until all 4 slots finish, then step 5 extra times idempotently
+        let mut env = BatchEnv::new(Arc::clone(&rule), b, 20261231, l, a, true);
+        let mut obs_toks = vec![0u16; b * l];
+        let mut obs_lens = vec![0u16; b];
+        let mut act_toks = vec![0u16; b * a * ACTION_TOKEN_STRIDE];
+        let mut act_lens = vec![0u8; b * a];
+        let mut leg_mask = vec![0u8; b * a];
+        let mut num_leg = vec![0u16; b];
+        let mut cur_seat = vec![0u8; b];
+        let mut act_idx = vec![0u16; b];
+        let mut rews = vec![0.0f32; b * MAX_SEATS];
+        let mut dones = vec![0u8; b];
+        let mut wgrp = vec![0i8; b];
+        let mut ep_ids = vec![0u64; b];
+        let mut prev_actors = vec![0u8; b];
+        let mut term_flags = vec![0u8; b];
+        let mut last_ev_toks = vec![0u16; b * ACTION_TOKEN_STRIDE];
+        let mut last_ev_lens = vec![0u8; b];
+        let mut val_lo = vec![0u8; b * MAX_SEATS];
+        let mut val_hi = vec![0u8; b * MAX_SEATS];
+        let mut val_w = vec![0.0f32; b * MAX_SEATS];
+        let mut unit_stakes = vec![0.0f32; b];
+
+        let mut term_emitted_count = [0usize; 4];
+        let mut saw_nonzero_payoff = [false; 4];
+
+        for step_i in 0..400usize {
+            env.encode_into(
+                &mut obs_toks,
+                &mut obs_lens,
+                &mut act_toks,
+                &mut act_lens,
+                &mut leg_mask,
+                &mut num_leg,
+                &mut cur_seat,
+            );
+            for i in 0..b {
+                let nl = num_leg[i] as usize;
+                act_idx[i] = if nl > 0 { ((step_i * 5 + i) % nl) as u16 } else { 0 };
+            }
+            env.step_into(
+                &act_idx,
+                false,
+                &mut rews,
+                &mut dones,
+                &mut wgrp,
+                &mut ep_ids,
+                &mut prev_actors,
+                &mut term_flags,
+                &mut last_ev_toks,
+                &mut last_ev_lens,
+                &mut val_lo,
+                &mut val_hi,
+                &mut val_w,
+                &mut unit_stakes,
+            );
+            for i in 0..b {
+                let row_rew_abs: f32 = rews[i * MAX_SEATS..(i + 1) * MAX_SEATS]
+                    .iter()
+                    .map(|x| x.abs())
+                    .sum();
+                if term_flags[i] != TERM_NONE {
+                    assert_eq!(term_flags[i], TERM_NORMAL);
+                    assert_eq!(dones[i], 1);
+                    assert_eq!(ep_ids[i], 0);
+                    assert!(last_ev_lens[i] >= 4);
+                    assert_eq!(last_ev_toks[i * ACTION_TOKEN_STRIDE], TOK_EVT_STEP);
+                    term_emitted_count[i] += 1;
+                    if row_rew_abs > 0.0 {
+                        saw_nonzero_payoff[i] = true;
+                    }
+                } else {
+                    assert_eq!(row_rew_abs, 0.0, "non-emitting tick must output zero reward");
+                }
+            }
+            if dones.iter().all(|&d| d == 1) {
+                break;
+            }
+        }
+        assert_eq!(term_emitted_count, [1, 1, 1, 1]);
+        assert!(saw_nonzero_payoff.iter().any(|&x| x));
+
+        // 5 consecutive extra steps after terminal with `auto_reset = false` -> strictly idempotent 0 reward!
+        for _ in 0..5 {
+            env.step_into(
+                &[0, 0, 0, 0],
+                false,
+                &mut rews,
+                &mut dones,
+                &mut wgrp,
+                &mut ep_ids,
+                &mut prev_actors,
+                &mut term_flags,
+                &mut last_ev_toks,
+                &mut last_ev_lens,
+                &mut val_lo,
+                &mut val_hi,
+                &mut val_w,
+                &mut unit_stakes,
+            );
+            assert_eq!(dones, vec![1, 1, 1, 1]);
+            assert_eq!(term_flags, vec![TERM_NONE; b]);
+            assert_eq!(last_ev_lens, vec![0; b]);
+            assert!(rews.iter().all(|&r| r == 0.0));
+        }
+        env.encode_into(
+            &mut obs_toks,
+            &mut obs_lens,
+            &mut act_toks,
+            &mut act_lens,
+            &mut leg_mask,
+            &mut num_leg,
+            &mut cur_seat,
+        );
+        for i in 0..b {
+            assert_eq!(num_leg[i], 0);
+            let slice = &obs_toks[i * l..i * l + (obs_lens[i] as usize)];
+            assert!(slice.contains(&TOK_EVT_STEP));
+            assert!(slice.contains(&TOK_MODE_TERMINAL));
+            assert!(slice.contains(&TOK_BLK_HALT));
+        }
+
+        // 2. `auto_reset = true`: cross-episode boundary check
+        env.reset(20261231);
+        let mut expected_ep = [0u64; 4];
+        let mut live_ep = vec![0u64; b];
+        let mut crossed = 0usize;
+        for step_i in 0..300usize {
+            env.episode_ids_into(&mut live_ep);
+            assert_eq!(&live_ep[..], &expected_ep[..]);
+            env.encode_into(
+                &mut obs_toks,
+                &mut obs_lens,
+                &mut act_toks,
+                &mut act_lens,
+                &mut leg_mask,
+                &mut num_leg,
+                &mut cur_seat,
+            );
+            for i in 0..b {
+                assert!(num_leg[i] >= 1);
+                act_idx[i] = ((step_i * 3 + i) % (num_leg[i] as usize)) as u16;
+            }
+            let expected_actor = cur_seat.clone();
+            env.step_into(
+                &act_idx,
+                true,
+                &mut rews,
+                &mut dones,
+                &mut wgrp,
+                &mut ep_ids,
+                &mut prev_actors,
+                &mut term_flags,
+                &mut last_ev_toks,
+                &mut last_ev_lens,
+                &mut val_lo,
+                &mut val_hi,
+                &mut val_w,
+                &mut unit_stakes,
+            );
+            for i in 0..b {
+                assert_eq!(prev_actors[i], expected_actor[i]);
+                assert_eq!(ep_ids[i], expected_ep[i], "terminal step must report OLD episode_id");
+                let ev_len = last_ev_lens[i] as usize;
+                assert!(ev_len >= 4 && ev_len <= ACTION_TOKEN_STRIDE);
+                let ev_slice = &last_ev_toks[i * ACTION_TOKEN_STRIDE..i * ACTION_TOKEN_STRIDE + ev_len];
+                assert_eq!(ev_slice[0], TOK_EVT_STEP);
+                assert!(ev_slice.iter().all(|&t| t < VOCAB_SIZE));
+                if term_flags[i] != TERM_NONE {
+                    assert_eq!(dones[i], 1);
+                    expected_ep[i] += 1;
+                    crossed += 1;
+                }
+            }
+        }
+        assert!(crossed >= 4, "expected multiple auto_reset episode transitions");
+
+        // 3. `max_steps_guard` truncation emits `TERM_TRUNCATED_MAX_STEPS`
+        let mut short_spec = load_external_game_spec("doudizhu_54");
+        short_spec.max_steps_guard = 2;
+        let short_rule = Arc::new(CompiledRule::compile(short_spec).unwrap());
+        let mut short_env = BatchEnv::new(short_rule, 1, 99, 512, 64, true);
+        let (mut r1, mut d1, mut w1) = (vec![0.0; MAX_SEATS], vec![0u8], vec![0i8]);
+        let (mut e1, mut p1, mut tf1) = (vec![0u64], vec![0u8], vec![0u8]);
+        let (mut le1, mut ll1) = (vec![0u16; ACTION_TOKEN_STRIDE], vec![0u8]);
+        let (mut lo1, mut hi1, mut vw1, mut us1) = (
+            vec![0u8; MAX_SEATS],
+            vec![0u8; MAX_SEATS],
+            vec![0.0f32; MAX_SEATS],
+            vec![0.0f32; 1],
+        );
+        short_env.step_into(
+            &[0], false, &mut r1, &mut d1, &mut w1, &mut e1, &mut p1, &mut tf1, &mut le1, &mut ll1,
+            &mut lo1, &mut hi1, &mut vw1, &mut us1,
+        );
+        assert_eq!(tf1[0], TERM_NONE);
+        short_env.step_into(
+            &[0], false, &mut r1, &mut d1, &mut w1, &mut e1, &mut p1, &mut tf1, &mut le1, &mut ll1,
+            &mut lo1, &mut hi1, &mut vw1, &mut us1,
+        );
+        assert_eq!(d1[0], 1);
+        assert_eq!(tf1[0], TERM_TRUNCATED_MAX_STEPS);
+    }
+
+    #[test]
+    fn test_phase1_sinkhorn_triple_conservation_500_steps_all_14_games_and_group_mask16() {
+        use crate::ffi::{BatchEnv, ACTION_TOKEN_STRIDE};
+        use crate::server::discover_external_games;
+        use crate::tokenizer::{
+            encode_static_prefix, SymmetryPermuter, BELIEF_NUM_CONTAINERS, TOK_EOS_ACTION,
+            TOK_EVT_STEP, TOK_HIDDEN_ZONE_ANCHOR, TOK_INT_POS_BASE, TOK_SEAT_ANCHOR,
+            TOK_SEAT_KNOWN_PRIVATE_CARDS,
+        };
+        use std::sync::Arc;
+
+        // 1. Lossless 16-bit group mask (`group = 7`, `group = 15`, non-contiguous `[2, 7, 15, 20]`)
+        let mask_ts = r#"
+          import { Block, Card, Money, Pattern, Seat, Zone, defineProgram } from "../stdlib";
+          const cards = [
+            Card.def({ id: 0, label: "G2_A", group: 2, rank: 1, coords: [1, -1], count: 4 }),
+            Card.def({ id: 1, label: "G2_B", group: 2, rank: 2, coords: [2, -1], count: 4 }),
+            Card.def({ id: 2, label: "G2_C", group: 2, rank: 3, coords: [3, -1], count: 4 }),
+            Card.def({ id: 3, label: "G7_A", group: 7, rank: 1, coords: [1, -1], count: 4 }),
+            Card.def({ id: 4, label: "G7_B", group: 7, rank: 2, coords: [2, -1], count: 4 }),
+            Card.def({ id: 5, label: "G7_C", group: 7, rank: 3, coords: [3, -1], count: 4 }),
+            Card.def({ id: 6, label: "G15_A", group: 15, rank: 1, coords: [1, -1], count: 4 }),
+            Card.def({ id: 7, label: "G20_A", group: 20, rank: 9, coords: [9, -1], count: 4 }),
+          ];
+          export default defineProgram({
+            title: "GroupMask16NonContiguousTest",
+            seats: 2,
+            cards,
+            partitionMode: "Independent",
+            money: Money.ledger({ initial: 100, allowNegative: true }),
+            partitionPatterns: [
+              Pattern.chainTuplePlusPair("M", (1 << 7) | (1 << 15), true, 1),
+            ],
+            setup: Zone.setup({ perSeat: 14, initialActor: { FixedSeat: 0 } }),
+            blocks: [
+              Block.playerYield("turn", {
+                schedule: { Single: Seat.current() },
+                domain: { VpuPartitionClaim: { chain_groups_mask: (1 << 7) | (1 << 15), chain_next_seat_only: false, allow_triplet_claim: true, allow_quad_claim: true } },
+                nextBlock: "fin",
+              }),
+              Block.keeperOp("fin", { op: { SetTerminal: {} }, nextBlock: "HALT" }),
+            ],
+          });
+        "#;
+        let base_mask_rule = compile_rule_source(mask_ts, "mask16_test.ts").unwrap();
+        for seed in 0..16u64 {
+            let perm = SymmetryPermuter::from_seed(&base_mask_rule, 1000 + seed, seed > 0);
+            let pm7 = perm.permute_group_mask(1u16 << 7);
+            let pm15 = perm.permute_group_mask(1u16 << 15);
+            let pm2 = perm.permute_group_mask(1u16 << 2);
+            let pm0 = perm.permute_group_mask(1u16 << 0);
+            assert_eq!(pm7.count_ones(), 1);
+            assert_eq!(pm15.count_ones(), 1);
+            assert_eq!(pm2.count_ones(), 1);
+            assert_eq!(pm0.count_ones(), 1);
+            assert_ne!(pm7, pm15);
+            assert_ne!(pm7, pm2);
+            assert_ne!(pm7, pm0);
+            assert_ne!(pm15, pm0);
+            assert_ne!(perm.group_tok(20), perm.group_tok(7));
+        }
+
+        // Verify distinct `chain_groups_mask` values `(1<<7)` vs `(1<<15)` vs `0` produce distinct static prefixes
+        let mut spec_g7 = base_mask_rule.spec.clone();
+        spec_g7.partition_patterns = vec![PartitionPatternSpec::ChainTuplePlusPair {
+            name: String::new(),
+            chain_groups_mask: 1u16 << 7,
+            allow_triplets: true,
+            tier: 1,
+        }];
+        let mut spec_g15 = base_mask_rule.spec.clone();
+        spec_g15.partition_patterns = vec![PartitionPatternSpec::ChainTuplePlusPair {
+            name: String::new(),
+            chain_groups_mask: 1u16 << 15,
+            allow_triplets: true,
+            tier: 1,
+        }];
+        let mut spec_g0 = base_mask_rule.spec.clone();
+        spec_g0.partition_patterns = vec![PartitionPatternSpec::ChainTuplePlusPair {
+            name: String::new(),
+            chain_groups_mask: 0,
+            allow_triplets: true,
+            tier: 1,
+        }];
+        let (r_g7, r_g15, r_g0) = (
+            CompiledRule::compile(spec_g7).unwrap(),
+            CompiledRule::compile(spec_g15).unwrap(),
+            CompiledRule::compile(spec_g0).unwrap(),
+        );
+        let (p7, p15, p0) = (
+            encode_static_prefix(&r_g7, &SymmetryPermuter::from_seed(&r_g7, 42, true)),
+            encode_static_prefix(&r_g15, &SymmetryPermuter::from_seed(&r_g15, 42, true)),
+            encode_static_prefix(&r_g0, &SymmetryPermuter::from_seed(&r_g0, 42, true)),
+        );
+        assert_ne!(p7, p0, "group=7 bitmask must never truncate to 0");
+        assert_ne!(p15, p0, "group=15 bitmask must never truncate to 0");
+        assert_ne!(p7, p15, "group=7 and group=15 masks must never collide");
+
+        // 2. All 14 external games x 500 steps full Sinkhorn triple-conservation & NTP start audit
+        let ws = locate_workspace_root(None);
+        let all_games = discover_external_games(&ws).unwrap();
+        assert_eq!(all_games.len(), 14);
+
+        let (b, l, a) = (2usize, 1024usize, 256usize);
+        let mut obs_toks = vec![0u16; b * l];
+        let mut obs_lens = vec![0u16; b];
+        let mut act_toks = vec![0u16; b * a * ACTION_TOKEN_STRIDE];
+        let mut act_lens = vec![0u8; b * a];
+        let mut leg_mask = vec![0u8; b * a];
+        let mut num_leg = vec![0u16; b];
+        let mut cur_seat = vec![0u8; b];
+        let mut p_lens = vec![0u16; b];
+        let mut h_lens = vec![0u16; b];
+        let mut d_lens = vec![0u16; b];
+        let mut ntp_starts = vec![0u16; b];
+        let mut ntp_ends = vec![0u16; b];
+        let mut seat_anc = vec![0i16; b * MAX_SEATS];
+        let mut hz_anc = vec![0i16; b * 3];
+        let mut macro_b = vec![0u8; b * a];
+        let mut decl_k = vec![0i16; b * a];
+        let mut act_sigs = vec![0u64; b * a];
+        let mut ikeys = vec![0u64; b];
+        let mut cfactors = vec![0u16; b];
+        let mut belief_mat = vec![0u8; b * BELIEF_NUM_CONTAINERS * MAX_TYPES];
+        let mut hid_caps = vec![0u16; b * BELIEF_NUM_CONTAINERS];
+        let mut unseen = vec![0u8; b * MAX_TYPES];
+        let mut act_idx = vec![0u16; b];
+        let mut rews = vec![0.0f32; b * MAX_SEATS];
+        let mut dones = vec![0u8; b];
+        let mut wgrp = vec![0i8; b];
+        let mut ep_ids = vec![0u64; b];
+        let mut prev_actors = vec![0u8; b];
+        let mut term_flags = vec![0u8; b];
+        let mut last_ev_toks = vec![0u16; b * ACTION_TOKEN_STRIDE];
+        let mut last_ev_lens = vec![0u8; b];
+        let mut val_lo = vec![0u8; b * MAX_SEATS];
+        let mut val_hi = vec![0u8; b * MAX_SEATS];
+        let mut val_w = vec![0.0f32; b * MAX_SEATS];
+        let mut unit_stakes = vec![0.0f32; b];
+
+        let mut saw_known_priv_tok = false;
+
+        for (key, _src, rule_val) in &all_games {
+            let n_seats = rule_val.spec.num_seats as usize;
+            let rule = Arc::new(rule_val.clone());
+            let mut env = BatchEnv::new(rule, b, 20261231, l, a, true);
+
+            for step_i in 0..500usize {
+                env.encode_into(
+                    &mut obs_toks,
+                    &mut obs_lens,
+                    &mut act_toks,
+                    &mut act_lens,
+                    &mut leg_mask,
+                    &mut num_leg,
+                    &mut cur_seat,
+                );
+                env.encode_metadata_into(
+                    &mut p_lens,
+                    &mut h_lens,
+                    &mut d_lens,
+                    &mut ntp_starts,
+                    &mut ntp_ends,
+                    &mut seat_anc,
+                    &mut hz_anc,
+                    &mut macro_b,
+                    &mut decl_k,
+                    &mut act_sigs,
+                    &mut ikeys,
+                    &mut cfactors,
+                );
+                env.encode_belief_targets_into(&mut belief_mat, &mut hid_caps, &mut unseen);
+
+                for i in 0..b {
+                    let row_off = i * l;
+                    let olen = obs_lens[i] as usize;
+                    if obs_toks[row_off..row_off + olen].contains(&TOK_SEAT_KNOWN_PRIVATE_CARDS) {
+                        saw_known_priv_tok = true;
+                    }
+
+                    // NTP span exactness
+                    assert_eq!(ntp_ends[i], p_lens[i] + h_lens[i]);
+                    assert!(ntp_starts[i] <= ntp_ends[i]);
+                    if ntp_starts[i] < ntp_ends[i] {
+                        assert_eq!(
+                            obs_toks[row_off + (ntp_starts[i] as usize)],
+                            TOK_EVT_STEP,
+                            "[{}] history_ntp_starts must point to TOK_EVT_STEP",
+                            key
+                        );
+                    }
+
+                    // Zero action truncation check
+                    let nl = num_leg[i] as usize;
+                    assert!(nl >= 1);
+                    for k in 0..nl {
+                        let alen = act_lens[i * a + k] as usize;
+                        assert!((4..=ACTION_TOKEN_STRIDE).contains(&alen));
+                        let abase = (i * a + k) * ACTION_TOKEN_STRIDE;
+                        assert_eq!(
+                            act_toks[abase + alen - 1],
+                            TOK_EOS_ACTION,
+                            "[{}] action {} missing TOK_EOS_ACTION",
+                            key,
+                            k
+                        );
+                    }
+
+                    // Triple Sinkhorn conservation check across all 13 containers & 128 card tokens
+                    let mat_base = i * BELIEF_NUM_CONTAINERS * MAX_TYPES;
+                    let cap_base = i * BELIEF_NUM_CONTAINERS;
+                    let uns_base = i * MAX_TYPES;
+                    let mut col_sums = [0u16; MAX_TYPES];
+
+                    for m in 0..BELIEF_NUM_CONTAINERS {
+                        let mut rsum = 0u16;
+                        for c in 0..MAX_TYPES {
+                            let v = belief_mat[mat_base + m * MAX_TYPES + c] as u16;
+                            rsum += v;
+                            col_sums[c] += v;
+                        }
+                        let gt_cap = hid_caps[cap_base + m];
+                        assert_eq!(rsum, gt_cap, "[{}] row sum != hidden_capacities[{}]", key, m);
+
+                        if m < n_seats {
+                            let spos = seat_anc[i * MAX_SEATS + m];
+                            assert!(spos >= 0 && (spos as usize) + 4 < olen);
+                            assert_eq!(obs_toks[row_off + (spos as usize)], TOK_SEAT_ANCHOR);
+                            let anchor_cap =
+                                obs_toks[row_off + (spos as usize) + 4] - TOK_INT_POS_BASE;
+                            assert_eq!(
+                                anchor_cap, gt_cap,
+                                "[{}] seat anchor {} emitted cap {} != gt_cap {}",
+                                key, m, anchor_cap, gt_cap
+                            );
+                        } else if m < MAX_SEATS {
+                            assert_eq!(seat_anc[i * MAX_SEATS + m], -1);
+                            assert_eq!(gt_cap, 0);
+                        } else {
+                            let z = m - MAX_SEATS;
+                            let zpos = hz_anc[i * 3 + z];
+                            if gt_cap > 0 {
+                                assert!(
+                                    zpos >= 0 && (zpos as usize) + 2 < olen,
+                                    "[{}] missing hidden_zone_anchor {} for gt_cap={}",
+                                    key,
+                                    z,
+                                    gt_cap
+                                );
+                                assert_eq!(
+                                    obs_toks[row_off + (zpos as usize)],
+                                    TOK_HIDDEN_ZONE_ANCHOR
+                                );
+                                let anchor_cap =
+                                    obs_toks[row_off + (zpos as usize) + 2] - TOK_INT_POS_BASE;
+                                assert_eq!(
+                                    anchor_cap, gt_cap,
+                                    "[{}] hidden_zone_anchor {} emitted cap {} != gt_cap {}",
+                                    key, z, anchor_cap, gt_cap
+                                );
+                            } else {
+                                assert_eq!(
+                                    zpos, -1,
+                                    "[{}] hidden_zone_anchor {} must be omitted when gt_cap == 0",
+                                    key, z
+                                );
+                            }
+                        }
+                    }
+
+                    for c in 0..MAX_TYPES {
+                        assert_eq!(
+                            col_sums[c],
+                            unseen[uns_base + c] as u16,
+                            "[{}] col sum != unseen_counts[{}]",
+                            key,
+                            c
+                        );
+                    }
+
+                    act_idx[i] = ((step_i * 7 + i * 3) % nl) as u16;
+                }
+
+                env.step_into(
+                    &act_idx,
+                    true,
+                    &mut rews,
+                    &mut dones,
+                    &mut wgrp,
+                    &mut ep_ids,
+                    &mut prev_actors,
+                    &mut term_flags,
+                    &mut last_ev_toks,
+                    &mut last_ev_lens,
+                    &mut val_lo,
+                    &mut val_hi,
+                    &mut val_w,
+                    &mut unit_stakes,
+                );
+            }
+        }
+        assert!(
+            saw_known_priv_tok,
+            "TOK_SEAT_KNOWN_PRIVATE_CARDS (818) must be exercised in games with known opponent private cards"
+        );
+    }
+
+    #[test]
+    fn test_phase1_symlog51_twohot_leaf_deltas_zero_leak_and_kernel_prior_audit() {
+        use crate::ffi::{BatchEnv, ACTION_TOKEN_STRIDE};
+        use crate::tokenizer::{
+            encode_fast_leaf_features_delta, encode_value_symlog51_twohot, FAST_LEAF_FEATURE_DIM,
+            NUM_VALUE_BUCKETS, SYMLOG_51_CENTERS,
+        };
+        use std::sync::Arc;
+
+        // 1. Symmetry & expectation accuracy (< 1e-4) of 51-bucket Two-Hot projection
+        assert_eq!(NUM_VALUE_BUCKETS, 51);
+        assert_eq!(SYMLOG_51_CENTERS[25], 0.0);
+        for k in 1..=25 {
+            assert_eq!(SYMLOG_51_CENTERS[25 - k], -SYMLOG_51_CENTERS[25 + k]);
+            assert!(SYMLOG_51_CENTERS[24 + k] < SYMLOG_51_CENTERS[25 + k]);
+        }
+        for v in -16384i64..=16384i64 {
+            let (lo, hi, w) = encode_value_symlog51_twohot(v, 1);
+            assert!((lo as usize) < NUM_VALUE_BUCKETS && (hi as usize) < NUM_VALUE_BUCKETS);
+            assert!(lo <= hi && (0.0..=1.0).contains(&w));
+            let recon = (1.0 - (w as f64)) * (SYMLOG_51_CENTERS[lo as usize] as f64)
+                + (w as f64) * (SYMLOG_51_CENTERS[hi as usize] as f64);
+            assert!(
+                (recon - (v as f64)).abs() < 1e-4,
+                "Two-Hot error at {}: recon={} err={}",
+                v,
+                recon,
+                (recon - (v as f64)).abs()
+            );
+        }
+        for q in -8192i64..=8192i64 {
+            let (lo, hi, w) = encode_value_symlog51_twohot(q, 4);
+            let x = (q as f64) / 4.0;
+            let recon = (1.0 - (w as f64)) * (SYMLOG_51_CENTERS[lo as usize] as f64)
+                + (w as f64) * (SYMLOG_51_CENTERS[hi as usize] as f64);
+            assert!((recon - x).abs() < 1e-4);
+        }
+
+        // 2. `extract_leaf_deltas`: `[32..64] == 0.0` when `leaf == root`, non-zero after stepping,
+        //    and 100% zero leakage across 32 determinized hidden worlds!
+        let sgs = Arc::new(CompiledRule::compile(load_external_game_spec("sanguosha_poker_108")).unwrap());
+        let env = BatchEnv::new(Arc::clone(&sgs), 2, 2026, 512, 128, true);
+        let snap0 = env.save_slot_bytes(0);
+        let root_st = crate::bytecode::decode_state_bytes(&sgs, &snap0).unwrap();
+        let obs = root_st.current_seat;
+
+        let mut same_feat = [0.0f32; FAST_LEAF_FEATURE_DIM];
+        encode_fast_leaf_features_delta(&sgs, &root_st, Some(&root_st), obs, &mut same_feat);
+        assert!(same_feat.iter().all(|v| v.is_finite()));
+        for d_idx in 32..64 {
+            assert_eq!(
+                same_feat[d_idx], 0.0,
+                "delta slot {} must be 0.0 when leaf == root",
+                d_idx
+            );
+        }
+
+        let mut particles = env.clone_determinize(0, 32, obs as i8, 77777);
+        let mut p_deltas = vec![0.0f32; 32 * FAST_LEAF_FEATURE_DIM];
+        particles.extract_leaf_deltas_into(obs as i8, Some(&root_st), &mut p_deltas);
+        let row0 = p_deltas[..FAST_LEAF_FEATURE_DIM].to_vec();
+        for d_idx in 32..64 {
+            assert_eq!(row0[d_idx], 0.0);
+        }
+        for k in 1..32 {
+            assert_eq!(
+                &p_deltas[k * FAST_LEAF_FEATURE_DIM..(k + 1) * FAST_LEAF_FEATURE_DIM],
+                &row0[..],
+                "extract_leaf_deltas leaked hidden opponent cards/roles in particle {}",
+                k
+            );
+        }
+
+        // Advance particles by 1 step and confirm step-advancement delta (`[60]`) > 0
+        let (mut rews, mut dones, mut wgrp) = (vec![0.0; 32 * MAX_SEATS], vec![0; 32], vec![0; 32]);
+        let (mut ep_ids, mut p_act, mut tflags) = (vec![0u64; 32], vec![0u8; 32], vec![0u8; 32]);
+        let (mut lev_t, mut lev_l) = (vec![0u16; 32 * ACTION_TOKEN_STRIDE], vec![0u8; 32]);
+        let (mut vlo, mut vhi, mut vw, mut ust) = (
+            vec![0u8; 32 * MAX_SEATS],
+            vec![0u8; 32 * MAX_SEATS],
+            vec![0.0f32; 32 * MAX_SEATS],
+            vec![0.0f32; 32],
+        );
+        particles.step_into(
+            &vec![0u16; 32],
+            false,
+            &mut rews,
+            &mut dones,
+            &mut wgrp,
+            &mut ep_ids,
+            &mut p_act,
+            &mut tflags,
+            &mut lev_t,
+            &mut lev_l,
+            &mut vlo,
+            &mut vhi,
+            &mut vw,
+            &mut ust,
+        );
+        particles.extract_leaf_deltas_into(obs as i8, Some(&root_st), &mut p_deltas);
+        assert!(p_deltas[60] > 0.0, "step advancement delta must be positive after stepping");
+
+        // 3. `KERNEL_LEAK_HITS == 0` lexical zero-prior audit on non-test `vm/src/*.rs` & `vm/stdlib/core.ts`
+        let contains_ascii_word = |haystack: &str, word: &str| -> bool {
+            if !word.is_ascii() {
+                return haystack.contains(word);
+            }
+            for (idx, _) in haystack.match_indices(word) {
+                let prev_ok = idx == 0
+                    || !haystack.as_bytes()[idx - 1].is_ascii_alphanumeric();
+                let end = idx + word.len();
+                let next_ok = end >= haystack.len()
+                    || !haystack.as_bytes()[end].is_ascii_alphanumeric();
+                if prev_ok && next_ok {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let ws = locate_workspace_root(None);
+        let banned = [
+            "doudizhu",
+            "mahjong",
+            "guandan",
+            "gouji",
+            "baohuang",
+            "sanguosha",
+            "texas_holdem",
+            "tractor_108",
+            "斗地主",
+            "麻将",
+            "掼蛋",
+            "够级",
+            "保皇",
+            "三国杀",
+            "德州",
+            "五子棋",
+            "骰盅",
+            "暗盒",
+            "tribute",
+        ];
+        let mut files_to_scan = Vec::new();
+        for entry in std::fs::read_dir(ws.join("src")).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                files_to_scan.push(p);
+            }
+        }
+        files_to_scan.push(ws.join("stdlib").join("core.ts"));
+        let mut leak_hits = 0usize;
+        for p in files_to_scan {
+            let raw = std::fs::read_to_string(&p).unwrap();
+            let non_test = raw
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap_or(&raw)
+                .split("#[cfg(all(test")
+                .next()
+                .unwrap_or(&raw);
+            let low = non_test.to_lowercase();
+            for &word in &banned {
+                if contains_ascii_word(&low, word) {
+                    eprintln!("KERNEL_LEAK in {}: '{}'", p.display(), word);
+                    leak_hits += 1;
+                }
+            }
+        }
+        assert_eq!(leak_hits, 0, "KERNEL_LEAK_HITS must be strictly 0");
     }
 }

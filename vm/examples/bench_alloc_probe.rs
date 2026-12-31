@@ -118,6 +118,7 @@ fn run_rule_probe(
     let mut obs_tokens = vec![0u16; batch_size * max_seq_len];
     let mut obs_lens = vec![0u16; batch_size];
     let mut action_tokens = vec![0u16; batch_size * max_actions * ACTION_TOKEN_STRIDE];
+    let mut action_token_lens = vec![0u8; batch_size * max_actions];
     let mut legal_mask = vec![0u8; batch_size * max_actions];
     let mut num_legal = vec![0u16; batch_size];
     let mut current_seat = vec![0u8; batch_size];
@@ -125,6 +126,8 @@ fn run_rule_probe(
     let mut prefix_lens = vec![0u16; batch_size];
     let mut history_lens = vec![0u16; batch_size];
     let mut decision_lens = vec![0u16; batch_size];
+    let mut history_ntp_starts = vec![0u16; batch_size];
+    let mut history_ntp_ends = vec![0u16; batch_size];
     let mut seat_anchor_pos = vec![0i16; batch_size * MAX_SEATS];
     let mut hidden_zone_anchor_pos = vec![0i16; batch_size * 3];
     let mut action_macro_buckets = vec![0u8; batch_size * max_actions];
@@ -142,12 +145,22 @@ fn run_rule_probe(
     let mut rewards = vec![0.0f32; batch_size * MAX_SEATS];
     let mut dones = vec![0u8; batch_size];
     let mut winning_group = vec![0i8; batch_size];
+    let mut episode_ids = vec![0u64; batch_size];
+    let mut prev_actors = vec![0u8; batch_size];
+    let mut terminal_flags = vec![0u8; batch_size];
+    let mut last_event_tokens = vec![0u16; batch_size * ACTION_TOKEN_STRIDE];
+    let mut last_event_lens = vec![0u8; batch_size];
+    let mut value_bucket_lo = vec![0u8; batch_size * MAX_SEATS];
+    let mut value_bucket_hi = vec![0u8; batch_size * MAX_SEATS];
+    let mut value_bucket_hi_weight = vec![0.0f32; batch_size * MAX_SEATS];
+    let mut unit_stakes = vec![0.0f32; batch_size];
 
     let mut run_one_step = |step_idx: usize| {
         env.encode_into(
             &mut obs_tokens,
             &mut obs_lens,
             &mut action_tokens,
+            &mut action_token_lens,
             &mut legal_mask,
             &mut num_legal,
             &mut current_seat,
@@ -156,6 +169,8 @@ fn run_rule_probe(
             &mut prefix_lens,
             &mut history_lens,
             &mut decision_lens,
+            &mut history_ntp_starts,
+            &mut history_ntp_ends,
             &mut seat_anchor_pos,
             &mut hidden_zone_anchor_pos,
             &mut action_macro_buckets,
@@ -180,6 +195,15 @@ fn run_rule_probe(
             &mut rewards,
             &mut dones,
             &mut winning_group,
+            &mut episode_ids,
+            &mut prev_actors,
+            &mut terminal_flags,
+            &mut last_event_tokens,
+            &mut last_event_lens,
+            &mut value_bucket_lo,
+            &mut value_bucket_hi,
+            &mut value_bucket_hi_weight,
+            &mut unit_stakes,
         );
     };
 
