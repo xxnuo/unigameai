@@ -113,11 +113,16 @@ easycardai/
 2. **零作弊信息集确定化（`fork_determinized_worlds`）**：采用 MRV + Kuhn 增广路精确二分图匹配满足跨座位推理排除约束，并同步重采样未公开 `partition_group` 身份与未公开 `RollVar` 寄存器。
 3. **单原语双边零和账本（`SettleBilateral`）与正交目标规则（`ItemTargetRule`）**：彻底删除 9 变体 `MatrixSettleSpec` 与特化目标枚举；全部 14 款游戏结算均由 `SeatRef::IterSeat` 向量化 `AluCompute` 计算有符号权重后交由 `SettleBilateral` 完成破产保护与防套利零和划转。
 4. **划分番数（`PartitionPatternSpec.tier` / `DisjointDomainCover`）与 2D 射线越子拓扑（`BoxDecl.rays` / `ReachableAlongGraph`）**：原生覆盖多番牌型、最小坐标间距不交集覆盖、多步定向射线滑动、隔 `k` 子跳吃与粒子守恒吃子置换（`displace_to_box`）。
-5. **IS-MCTS 零拷贝粒子桥接与 128 块 GPU 着色器**：导出 `unigame_batch_clone_determinize` 与 `unigame_batch_rollout`，并将 `shader_vm.wgsl` 扩容至 128 基本块（`256 × vec4<i32>`）与 8 层 `CallSub`/`RetSub` 调用栈。
+5. **外部搜索零拷贝粒子桥接**：导出 `unigame_batch_clone_determinize` 与 `unigame_batch_rollout`，支持 8 层 `CallSub`/`RetSub` 调用栈与批量粒子确定化推演。
 
-## `v1.2.0` 单缓存行扁平字节码、零溢出 GPU 与通用零先验 IS-MCTS 落地
+## `v1.2.0 ~ v1.4.0` 纯 CPU SIMD/Rayon 零分配训练场底座演进
 
-1. **`sizeof(CompiledBlock) == 64B` 扁平字节码内核**：Pass 2 编译器将全部 `BlockSpec` 编译为单 L1 缓存行 `Copy` 扁平字节码（零 `String`/零 `Vec`、预链接 `PriorityInterrupt.push_return_pc`、降序 `tier` 短路胡牌匹配、`u32` 位掩码目标过滤），单核 `1T` 几何平均较 `v1.0.0` CISC 基线净提速 **`+2.68%`**（较 `v1.1.0` **`+5.59%`**）。
-2. **双 Uniform 零溢出 WGSL GPU 后端**：`GpuRuleHeader`（`160B`）与 `GpuCfgOps`（`4KB`）双缓冲区常驻 GPU EU Constant Cache（`var<uniform>`），并以标量移位寄存器替代局部动态数组调用栈，最优后端 `BEST` 几何平均较 `v1.0.0` 提速 **`+14.71%`**（较 `v1.1.0` **`+23.38%`**）。
-3. **`(mtime, size)` 校验 Oxc TS->ESM 进程级缓存**：消除 `stdlib/*.ts` 重复语法转译，全量 14 款外部 TS 游戏 `check-ts` 降至 **`217.37 ms`（`15.53 ms/款`）**。
-4. **通用零先验 IS-MCTS 搜索引擎（`vm/src/search.rs`）**：落地 L0 瞬时单合法动作返回、多世界 MRV + Kuhn 零作弊确定化、HyperPlay `1/|A_legal|` 选择因子权重、观察者 `InfoSetKey` 合并防策略融合、动态奖励归一化与 Cowling 可用性修正 PUCT，打通 CLI `arena`、C-ABI `unigame_batch_search`、Python `ismcts_search` 与深浅色可视化调试器 `POST /api/search`。
+1. **单缓存行 `64B` 扁平字节码与纯粹 VM 边界确立（`v1.2.0 -> v1.3.0`）**：
+   - Pass 2 编译器将全部基本块编译为 `sizeof(CompiledBlock) <= 64B` 的零指针 `Copy` 扁平字节码，配 `(mtime, size)` 校验的 Oxc TS->ESM 进程级缓存；
+   - 彻底将树搜索与无关图形驱动/随机着色器模块剥离出 `vm/` 内核，确立 **零搜索、零启发式、零图形驱动依赖（`KERNEL_LEAK_HITS == 0`）** 的纯 CPU SIMD + Rayon 虚拟机边界，将 GPU 算力 100% 留给 PyTorch `UniCardLM` 训练；
+   - 引入 `ts-frontend` 条件特性（`--no-default-features` 产出极简零 JS 动态库 `libunigame_vm.so`）与 `UGST` 守恒状态快照。
+2. **`v1.4.0` 生产级 Transformer 训练场底座封板**：
+   - **训练数据 100% 正确性闭环**：`ACTION_TOKEN_STRIDE = 40` + `action_token_lens` + `macro_bucket` 分层保底采样消除动作截断（`7.03% -> 0.00%`）；统一 `classify_hidden_belief_container` 13 容器真值源 + 16-bit 无损 `group_mask` + `TOK_SEAT_KNOWN_PRIVATE_CARDS (818)` 消除 Sinkhorn 锚点容量失配（`48.23% -> 0.00%`）；补齐终局 `last_event_tokens` 旁路、`episode_ids`/`acted_episode_ids` 与非重置幂等锁、51 桶对数对称收益 Two-Hot 目标（`SYMLOG_51_CENTERS`）、相对根节点差分 `extract_leaf_deltas` 与显式 `history_ntp_starts..history_ntp_ends`。
+   - **零分配融合引擎与异构混训流水线**：清零热路径隐式堆分配（稳态 `0 allocs/step`）；落地按观察者座位懒追加增量历史缓存 `SeatHistoryCache`；合并 4 次分步编码为单次 C-ABI + 单次 Rayon 屏障的 `unigame_batch_encode_all` / `unigame_batch_step_and_encode`；落地支持 14 基础规则 + 热插拔 Fuzzer 规则的单 Batch 异构引擎 `MultiRuleBatchEnv`（`MultiRuleVectorizedEnv`）与支持 CUDA 锁页内存异步 H2D DMA 的 `AsyncDoubleBufferedEnv`。
+   - **外部搜索确定化、Fuzzer 安全准入与 `.ugbc v2` 纯二进制化**：补齐全量观察者可见 `InfoSetKey` 防碰撞防暗中断泄密；加固 `resample_hidden_for_observer` / `resample_hidden_into` 锁牌演绎与隐藏寄存器重置；`verify_bytecode_static` 增加纯 `GuardJump` DAG 与 `CallSub` 无递归/深度证明，配套 `unigame_rule_verify_fuzz_safe` 微沙箱准入器；热路径清零 `rule.spec.cards` 直读（100% 走 `cards_rom`）并升级 `.ugbc v2` 纯二进制载荷（14 游戏总字节码压缩 `94.1%` 至 `14.5 KB`）。
+   - **端到端四头混训闭环验证**：`vm/python/smoke_train_unicardlm.py` 串联 `AsyncDoubleBufferedEnv(MultiRuleVectorizedEnv(14+2 规则))` 与轻量四头 `MiniUniCardLM + FastLeafHead` 完成 200 步真实 `AdamW` 混训、热插拔与收敛门禁验证。

@@ -179,7 +179,7 @@ fn main() {
         }
 
         _ => {
-            println!("UniGame-VM v1.3.0: Pure 7-Block RISC + 3 Set-Solver VPU Game VM + .ugbc Binary Bytecode + |V|=1024 Zero-Copy Tokenizer");
+            println!("UniGame-VM v1.4.0: Pure 7-Block RISC + 3 Set-Solver VPU Game VM + .ugbc v2 Binary Bytecode + |V|=1024 Zero-Allocation Training-Ground Bridge");
             println!("Usage:");
             println!("  unigame-vm check-ts [games_dir|file.ts]                 Compile & verify external TypeScript / .ugbc programs");
             println!("  unigame-vm compile-ugbc [games_dir|file.ts] [--out dir] [--keep-debug]");

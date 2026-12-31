@@ -1,8 +1,8 @@
 [package]
 name = "unigame-vm"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2021"
-description = "Zero-prior universal imperfect-information game VM (unigame-vm v1.3.0) — pure 7-block RISC + 3 mathematical set-solver VPUs, 64B flat bytecode, .ugbc binary container & static verifier, hot/cold decoupled VmState, CPU SIMD + Rayon execution, feature-gated zero-JS runtime, and full-pipeline zero-copy Transformer training bridge (|V|=1024)"
+description = "Zero-prior universal imperfect-information game VM (unigame-vm v1.4.0) — pure 7-block RISC + 3 mathematical set-solver VPUs, 64B flat bytecode, .ugbc v2 pure-binary container & Fuzzer static/sandbox verifier, zero-allocation fused single-barrier MultiRuleBatchEnv, zero-truncation STRIDE=40 |V|=1024 tokenizer, Sinkhorn-exact Pointer Belief, 51-bucket symlog Two-Hot & relative-root leaf deltas, feature-gated zero-JS runtime, and pinned-memory async double-buffered PyTorch bridge"
 
 [features]
 default = ["ts-frontend"]

@@ -1,4 +1,4 @@
-//! `unigame-vm` v1.3.0: Pure Zero-Domain-Prior Universal Imperfect-Information Game Virtual Machine
+//! `unigame-vm` v1.4.0: Pure Zero-Domain-Prior Universal Imperfect-Information Game Virtual Machine
 //! built on 5 computer-science primitives, strictly 7 pure RISC `BlockKind`s + 3 mathematical set-solver VPUs
 //! (`GuardJump`, `KeeperOp`, `RandomOp`, `PlayerSelect`, `CallSub`, `RetSub`, `PlayerYield`),
 //! `.ugbc` zero-JS binary bytecode + static verifier, CPU SIMD + Rayon parallel execution,

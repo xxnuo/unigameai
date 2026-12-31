@@ -1,6 +1,6 @@
 # UniGame-VM 历代性能基线与无回退验证台账
 
-本文档记录 `unigame-vm` 从最早 Rust 硬编码预置版（`v0.2`）、外部 TypeScript 固定宏块版（`v0.6`）、无先验通用自动机微指令版（`v0.7`）、实体级属性与金钱账本版（`v0.8`）、纯 7-Block RISC 内核拆解版（`v0.9.0`）、指令集冻结版（`v1.0.0`）、KISS 正交净化与确定化版（`v1.1.0`）到 **`v1.2.0` 单缓存行 `64B` 扁平字节码、零寄存器溢出双 Uniform WGSL GPU 与通用零先验 IS-MCTS 搜索版** 的同机多轮实测数据与无回退门禁（机器可读原始数值同步保存在 `docs/baselines/perf_ledger.json`）。
+本文档记录 `unigame-vm` 从最早 Rust 硬编码预置版（`v0.2`）、外部 TypeScript 固定宏块版（`v0.6`）、无先验通用自动机微指令版（`v0.7`）、实体级属性与金钱账本版（`v0.8`）、纯 7-Block RISC 内核拆解版（`v0.9.0`）、指令集冻结版（`v1.0.0`）、KISS 正交净化与确定化版（`v1.1.0`）、`64B` 扁平字节码版（`v1.2.0`）到 **`v1.4.0` 纯 CPU SIMD/Rayon 零分配 Transformer 训练场底座（`.ugbc v2` 纯二进制、单次 FFI 融合 `step_and_encode`、14+Fuzzer 单 Batch 异构混训与异步双缓冲管道）** 的同机实测数据与无回退门禁（机器可读原始数值同步保存在 `docs/baselines/perf_ledger.json`）。
 
 ## 1. 测试方法与基础指标对比（`wa` 节点同机 3 轮交替中位数）
 
@@ -178,3 +178,42 @@
 | `board_graph_tactics_16` | 二人 `4×4` 邻接图暗战 + 抢占中断 | 32 | `28 / 1 / 3` | **89.1%** | `+156.25` |
 | `doudizhu_54` | 三人 54 张跑牌 + 叫分抢庄 + 炸弹翻倍 | 24 | `20 / 0 / 4` | **83.3%** | `+805.71` |
 | `texas_holdem_nlh_52` | 三人无限注德州（随机基准 ~33.3%） | 32 | `17 / 2 / 13` | **56.2%** | `+464.84` |
+
+## 10. `v1.4.0` 纯 CPU SIMD/Rayon 零分配训练场底座基线（北极星指标切换）
+
+从 `v1.3.0 -> v1.4.0` 起，`vm/` 彻底剥离与训练无关的内置启发式搜索与 Vulkan/WGSL 纯随机跑分着色器（GPU 算力 100% 留给 PyTorch `UniCardLM`），北极星门禁由“纯随机 Rollout 刷分”正式切换为**真实策略驱动的零拷贝训练场吞吐（含 `|V|=1024` 观测、零截断动作、Sinkhorn 13 容器真值与 64 维 `Fast Leaf` 全量编码）、稳态堆分配次数、数据正确率、`.ugbc v2` 体积与端到端 PyTorch 四头混训闭环**。
+
+- **构建、体积与审计指标（`wa` 节点，Intel 16T x86_64 AVX2）**：
+  - 全特性 Release 二进制 `unigame-vm`：**`14,011,992 B`（`13.36 MiB`）**（较 `v1.2.0` `17,032,568 B` 缩减 `-17.7%`）；全特性 `libunigame_vm.so`：`14,361,664 B`（`13.70 MiB`）；
+  - 零 JS 极简生产构建（`cargo build --release --lib --no-default-features`）`libunigame_vm.so`：**`2,233,496 B`（`2.13 MiB`）**，仅凭 `.ugbc v2` 即可 100% 通过全量 14 游戏 Python `--self-test`；
+  - `.ugbc v2` 纯二进制容器（兼容 `v1`）：14 款游戏剥离调试串总体积从 `245,234 B` 降至 **`14,524 B`（`-94.1%` / `16.9x` 压缩**，`389 B ~ 3,945 B/款`），14 游戏 `decode_ugbc_bytes`（含编译与静态校验）总耗时从 `1,838.0 µs` 降至 **`1,059.0 µs`（`1.74x`）**；
+  - `check-ts` 14 款游戏总耗时：**`224.95 ms`（`16.07 ms/款`）**；`verify-diff --rule all --episodes 32` 全量 **`52,848` 步**零误差通过；
+  - `cargo test --release`：**`39 passed; 0 failed`（`1.10s`, `0 warnings`）**，**`KERNEL_LEAK_HITS = 0`**，热路径 `spec.cards[` 命中数为 **`0`**。
+
+### `v1.3.0`（改造前）vs `v1.4.0`（封板）核心训练场指标对比
+
+| 指标 | `v1.3.0` 基线 | `v1.4.0` 封板 | 变化 |
+| :--- | ---: | ---: | :--- |
+| 热路径纯 VM 堆分配（1T, 25,600 步含 `auto_reset`） | `1,079.99 allocs/batch` (`88.3 KB`) | **`0 allocs / 0 reallocs / 0 B`** | **清零（`-100%`）** |
+| 热路径 16T 融合堆分配（含 Rayon 线程池） | `1,079.99 allocs/batch` | **`0.015 allocs/batch`**（`0 reallocs`） | **`-99.9986%`** |
+| 14 游戏动作 Token 截断率（`STRIDE=16 -> 40`） | `7.03%`（`guandan_108` `47.03%`） | **`0.00%`**（115,395 动作） | **清零** |
+| 14 游戏 Sinkhorn 任一锚点失配状态占比 | `48.23%`（`mahjong_136` `100.0%`） | **`0.00%`**（15,360 状态） | **清零** |
+| 4 规则融合 `step_and_encode` 均值（Rust 16T, `B=64, A=128`） | `456,181 env_steps/s`（分步） | **`994,261 env_steps/s`** | **`2.18x`** |
+| 14 规则单 Batch 异构混训（Rust 16T, `B=64, A=128`） | 无（仅独立轮转） | **`949,015 env_steps/s`** | 新增能力 |
+| 14 规则混训（Python 8T, `B=64, A=256, STRIDE=40`） | `435,288 env_steps/s`（轮转） | **`655,732`**（纯 FFI **`757,255`**） | **`1.51x` / `1.74x` FFI** |
+| `AsyncDoubleBufferedEnv`（`Stage12DummyPolicy` MultiRule14） | `3,812/s`（同步 VM 等待 `3.10%`） | **`6,212/s`**（异步 VM 等待 **`1.24%`**） | **`1.63x`**（等待 `< 10%`） |
+
+### `v1.4.0` 分规则融合吞吐明细（`B=64, L=1024`）
+
+| 规则 / 负载 | Rust 16T Fused (`A=128`, `env_steps/s`) | Rust 1T Pure VM (`0 allocs`) | Python 8T Fused (`A=256`, `env_steps/s`) | Python 8T Pure FFI (`env_steps/s`) | Stage12 Async E2E (`VM wait%`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `doudizhu_54` | **1,210,465** | 227,161 | 810,553 | 966,273 | 6,259 (`1.21%`) |
+| `gouji_216` | **974,620** | 174,389 | 678,797 | 805,688 | 7,031 (`1.25%`) |
+| `texas_holdem_nlh_52` | **921,365** | 225,628 | 619,286 | 734,544 | 7,123 (`1.21%`) |
+| `mahjong_136` | **870,594** | 168,093 | 684,330 | 796,094 | 6,567 (`1.23%`) |
+| `MultiRule14`（14 规则单 Batch 混训） | **949,015** | - | 655,732 | 757,255 | 6,212 (`1.24%`) |
+
+### `v1.4.0` 端到端四头 `MiniUniCardLM + FastLeafHead` 200 步 14+2 混训烟测（`vm/python/smoke_train_unicardlm.py`）
+
+- 负载：`AsyncDoubleBufferedEnv(MultiRuleVectorizedEnv(14 基础 .ugbc v2 + 2 份 verify_fuzz_safe() Raw JSON 变体, batch_size=64))` + 第 100 步运行中 `upsert_rule(15, fuzz_variant_c)` 热插拔（命中 `183` 次样本，零崩溃）；
+- 实测结果（CPU 8T，200 步 `AdamW` / `6,400` env-steps / `66.47s`）：全程 `0 NaN / 0 Inf`，五头（`ntp`/`belief`/`value`/`policy`/`leaf_distill`）全部正梯度反传，总损失前 40 步 -> 后 40 步由 **`9.0682 -> 7.7687`（`-14.3%`）**，监督损失（`ntp + belief + leaf_distill`）由 **`5.5977 -> 3.9738`（`-29.0%`）**，5 步对数域 Sinkhorn 行/列最大绝对误差分别为 **`1.69e-3` / `5.72e-6`**（远优于 `< 1e-2`），Two-Hot 期望重构最大误差 **`1.91e-7`**。

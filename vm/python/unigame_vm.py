@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-Copy C-ABI Batch Tensor Bridge for `unigame-vm` (`|V| = 1024`, Phase 2A fused & multi-rule engine).
+"""Zero-Copy C-ABI Batch Tensor Bridge for `unigame-vm v1.4.0` (`|V| = 1024`, zero-allocation fused, multi-rule & async double-buffered training-ground engine).
 
 Directly shares contiguous `ctypes` / `NumPy` / `PyTorch` (`torch.frombuffer`) memory
 with `libunigame_vm` (`rayon` multi-core parallel execution, `.ugbc` zero-JS binary bytecode,
@@ -951,19 +951,6 @@ class VectorizedUniGameEnv:
         written = int(self.bridge.lib.unigame_batch_save_slot(self._ptr, int(slot_idx), out, needed))
         assert written == needed
         return bytes(out)
-
-    def verify_fuzz_safe(self, probe_episodes: int = 8, max_actions_cap: int = 4096) -> bool:
-        """Verifies static bytecode safety and runs `probe_episodes` micro-sandbox admission rollouts
-        enforcing `legal_actions <= max_actions_cap`, zero non-yielding infinite loops, particle
-        conservation, and zero-sum `MoneyLedger` accounting."""
-        if int(probe_episodes) <= 0 or int(max_actions_cap) <= 0:
-            return False
-        rc = int(
-            self.bridge.lib.unigame_rule_verify_fuzz_safe(
-                self._ptr, int(probe_episodes), int(max_actions_cap)
-            )
-        )
-        return rc == 0
 
     def load_slot(self, slot_idx: int, snapshot_bytes: bytes | bytearray) -> None:
         """Restores `slot_idx` from a `UGST` binary snapshot."""

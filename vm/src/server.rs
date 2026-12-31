@@ -369,7 +369,7 @@ pub fn run_debugger_server(host: &str, port: u16) -> Result<(), String> {
     let session = Mutex::new(DebuggerSession::new(default_rule, 42, None));
 
     println!("================================================================");
-    println!("  UniGame-VM v1.3.0 Pure 7-Block RISC + 3-VPU Visual Debugger:");
+    println!("  UniGame-VM v1.4.0 Pure 7-Block RISC + 3-VPU Visual Debugger:");
     println!("  Address -> http://{}", addr);
     println!(
         "  CPU: {}T ({}) | External TS Games: {}",
