@@ -32,7 +32,7 @@ unigameai/
 ├── model/                        # UniCardLM (tiny/small/base 21.26M/large 27.85M) 与 <0.22M FastLeafHead
 ├── train/                        # R-NaD + 四项联合损失 + OpponentLeague + 离线回流 + AMP/DDP 训练器
 ├── search/                       # 0~9s Anytime 贝叶斯 IS-MCTS 搜索器与跨游戏 / Zero-Shot 评测靶场
-├── configs/                      # 开箱即用训练配置 (train_dev_cpu / train_single_gpu_20m / train_multi_gpu_30m)
+├── configs/                      # 开箱即用训练配置 (dev_cpu / rtx5060_8gb_20m / single_gpu_20m / multi_gpu_30m)
 ├── scripts/                      # 一键训练与评测流水线入口 (run_training_pipeline.sh)
 ├── tests/                        # 跨子系统单元测试与全链路集成测试 (fuzzer / model / train / search / e2e)
 ├── docs/                         # 架构总纲、ISA 规范、性能台账与训练运维手册 (00 ~ 07)
@@ -49,14 +49,17 @@ unigameai/
 # 1. 本机 CPU 一键端到端闭环（自动检查 VM -> 隔离 Fuzzer 合成 -> Preflight -> 离线录包 -> R-NaD 训练 -> 续训校验 -> Zero-Shot IS-MCTS 评测）
 ./scripts/run_training_pipeline.sh dev-cpu --run-dir .tmp/scratch/e2e_dev_cpu_run
 
-# 2. 单卡 GPU 生产训练（base 21.26M, BF16 AMP, CUDA 锁页双缓冲）
+# 2. 消费级 8GB 单卡 GPU 训练（base 21.26M + grad_ckpt, RTX 5060 实测 ~4.2 GiB / 100% GPU 利用率）
+./scripts/run_training_pipeline.sh single-gpu-8gb --run-dir .tmp/scratch/prod_rtx5060_8gb_20m
+
+# 3. 24GB+ 单卡 GPU 生产训练（base 21.26M, BF16 AMP, CUDA 锁页双缓冲）
 ./scripts/run_training_pipeline.sh single-gpu --run-dir .tmp/scratch/prod_single_gpu_20m
 
-# 3. 多卡 GPU DDP 生产训练（large 27.85M, torchrun）
+# 4. 多卡 GPU DDP 生产训练（large 27.85M, torch.distributed.run）
 ./scripts/run_training_pipeline.sh multi-gpu --gpus 4 --run-dir .tmp/scratch/prod_multi_gpu_30m
 
-# 4. 仅执行环境与模型预检（可用于上卡前显存与 5 头梯度自检）
-./scripts/run_training_pipeline.sh preflight-only --config configs/train_single_gpu_20m.yaml
+# 5. 仅执行环境与模型预检（可用于上卡前显存与 5 头梯度自检）
+./scripts/run_training_pipeline.sh preflight-only --config configs/train_rtx5060_8gb_20m.yaml
 ```
 
 ### 3.2 分模块验证与全量回归测试
@@ -65,7 +68,7 @@ unigameai/
 # 1. 编译 VM Release 动态库并运行 Rust 全量 39 项单元测试（含 KERNEL_LEAK_HITS == 0 审计）
 (cd vm && cargo test --release && cargo build --release)
 
-# 2. 运行全部 Python 跨模块单测与端到端集成测试（41 项）
+# 2. 运行全部 Python 跨模块单测与端到端集成测试（42 项）
 uv run python -m unittest discover -s tests -p "test_*.py" -v
 
 # 3. 校验全部 14 款外部 TypeScript 游戏规则编译、打包 .ugbc v2 与差分审计

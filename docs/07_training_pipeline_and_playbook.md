@@ -130,21 +130,21 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{R-NaD}} + \lambda_{\text{ntp}}
 
 ---
 
-## 5. 三套开箱即用训练配置对比
+## 5. 四套开箱即用训练配置对比
 
-| 参数项 | `configs/train_dev_cpu.yaml` | `configs/train_single_gpu_20m.yaml` | `configs/train_multi_gpu_30m.yaml` |
-| :--- | :--- | :--- | :--- |
-| 适用硬件 | 本机多核 CPU（8~16 核） | 单卡 24GB+ NVIDIA GPU (4090/A100/H100) | 多卡 NVIDIA GPU (DDP `torchrun`) |
-| 模型预设 / 参数量 | `tiny` (`1.24M`) | `base` (`21.26M`) | `large` (`27.85M`) |
-| `device` / `amp` | `cpu` / `none` (`FP32`) | `auto` / `bf16` | `auto` / `bf16` |
-| `env.batch_size` / `max_seq_len` | `32` / `512` | `128` / `2048` | `128` / `2048` (per rank) |
-| `env.max_actions` | `128` | `256` | `256` |
-| Fuzzer 占比 / 池大小 / 热插拔间隔 | `35%` / `6` / 每 `20` 步 | `40%` / `64` / 每 `250` 步 | `45%` / `128` / 每 `200` 步 |
-| 离线预热步数 / 混训比例 | `8` 步 / `10%` | `2,000` 步 / `10%` | `4,000` 步 / `10%` |
-| 总训练步数 / `minibatch` × `accum` | `60` 步 / `16 × 1` | `100,000` 步 / `64 × 1` | `250,000` 步 / `64 × 2` (per rank) |
-| 学习率 (`lr` -> `min_lr`) | `1.0e-3` -> `1.0e-4` | `3.0e-4` -> `3.0e-5` | `2.5e-4` -> `2.0e-5` |
-| R-NaD $\eta$ / 参考同步间隔 | `0.2` / `20` 步 | `0.2` / `500` 步 | `0.2` / `1,000` 步 |
-| 联盟快照上限 / 存档间隔 | `4` / `20` 步 | `12` / `1,000` 步 | `16` / `2,000` 步 |
+| 参数项 | `configs/train_dev_cpu.yaml` | `configs/train_rtx5060_8gb_20m.yaml` | `configs/train_single_gpu_20m.yaml` | `configs/train_multi_gpu_30m.yaml` |
+| :--- | :--- | :--- | :--- | :--- |
+| 适用硬件 | 本机多核 CPU（8~16 核） | 消费级 8GB 单卡 GPU (RTX 5060 等) | 单卡 24GB+ NVIDIA GPU (4090/A100/H100) | 多卡 NVIDIA GPU (DDP `torch.distributed.run`) |
+| 模型预设 / 参数量 | `tiny` (`1.24M`) | `base` (`21.26M`) | `base` (`21.26M`) | `large` (`27.85M`) |
+| `device` / `amp` / `grad_ckpt` | `cpu` / `none` / `false` | `auto` / `bf16` / **`true`** | `auto` / `bf16` / `false` | `auto` / `bf16` / `false` |
+| `env.batch_size` / `max_seq_len` | `32` / `512` | `64` / `2048` | `128` / `2048` | `128` / `2048` (per rank) |
+| `env.max_actions` | `128` | `256` | `256` | `256` |
+| Fuzzer 占比 / 池大小 / 热插拔间隔 | `35%` / `6` / 每 `20` 步 | `40%` / `32` / 每 `200` 步 | `40%` / `64` / 每 `250` 步 | `45%` / `128` / 每 `200` 步 |
+| 离线预热步数 / 混训比例 | `8` 步 / `10%` | `1,000` 步 / `10%` | `2,000` 步 / `10%` | `4,000` 步 / `10%` |
+| 总训练步数 / `minibatch` × `accum` | `60` 步 / `16 × 1` | `100,000` 步 / `32 × 2` | `100,000` 步 / `64 × 1` | `250,000` 步 / `64 × 2` (per rank) |
+| 学习率 (`lr` -> `min_lr`) | `1.0e-3` -> `1.0e-4` | `3.0e-4` -> `3.0e-5` | `3.0e-4` -> `3.0e-5` | `2.5e-4` -> `2.0e-5` |
+| R-NaD $\eta$ / 参考同步间隔 | `0.2` / `20` 步 | `0.2` / `400` 步 | `0.2` / `500` 步 | `0.2` / `1,000` 步 |
+| 联盟快照上限 / 存档间隔 | `4` / `20` 步 | `8` / `1,000` 步 | `12` / `1,000` 步 | `16` / `2,000` 步 |
 
 ---
 
@@ -161,10 +161,13 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{R-NaD}} + \lambda_{\text{ntp}}
 # 2. 仅跑预检（检查 VM、隔离 Fuzzer 池、5 头梯度、Sinkhorn 误差与显存估算）
 ./scripts/run_training_pipeline.sh preflight-only --config configs/train_single_gpu_20m.yaml --run-dir .tmp/scratch/preflight_20m
 
-# 3. 上卡单卡生产训练（21.26M base, BF16 AMP, CUDA 锁页双缓冲）
+# 3. 消费级 8GB 单卡生产训练（21.26M base + gradient_checkpointing, RTX 5060 实测 ~4.2 GiB VRAM）
+./scripts/run_training_pipeline.sh single-gpu-8gb --run-dir .tmp/scratch/prod_rtx5060_8gb_20m
+
+# 4. 24GB+ 单卡生产训练（21.26M base, BF16 AMP, CUDA 锁页双缓冲）
 ./scripts/run_training_pipeline.sh single-gpu --run-dir .tmp/scratch/prod_single_gpu_20m
 
-# 4. 上卡多卡 DDP 生产训练（27.85M large, 4 卡 torchrun）
+# 5. 多卡 DDP 生产训练（27.85M large, 4 卡 torch.distributed.run）
 ./scripts/run_training_pipeline.sh multi-gpu --gpus 4 --run-dir .tmp/scratch/prod_multi_gpu_30m
 ```
 
@@ -253,21 +256,32 @@ uv run python -m search.cli bench-search \
 | **Zero-Shot IS-MCTS 评测** | 7 规则（3 经典 + 4 未见过 Fuzzer 家族）共 `27` 局对称换座、`1,205` 决策步（`19.19s`）：**`100.0%` 合法率（`0` 非法）**、**`0.0000` 最大零和误差**、`27/27` 正常终局；经典 3 游戏胜率 `65.0%`（`doudizhu_54` `100%`、`texas_holdem_nlh_52` `66.7%`、`mahjong_136` `37.5%`）；未见过 Fuzzer 新规非必应步 **100% 自动直入 L3**（`L0:45, L1:0, L2:0, L3:112`）；决策延迟 `P50=75.7ms`, `P95=113.3ms`, `Max=172.8ms`（远低于 `1,500ms` 硬阈值，`0` 超时） |
 | **KV-Cache 与大牌池单测** | KV-Cache 增量与全序列最大数值误差 `< 2.3e-6`（门禁 `< 1e-4`）；216 张牌 `gouji_216` 5 步 Sinkhorn 误差 `1.14e-5`（门禁 `< 1e-2`） |
 
-### 7.2 CUDA 显卡专属路径与迁机即用说明
+### 7.2 真实 NVIDIA GPU（RTX 5060 8GB, Blackwell `sm_120`）端到端实测基线
 
-由于本机无本地 NVIDIA GPU，以下 CUDA 专属硬件加速路径已通过 `device="auto"`、`amp="bf16"`、静态配置校验、模型实例化与内存/显存建模全量验证，但**尚未在本机做真实 GPU 算力实跑**；迁移至带 NVIDIA GPU（CUDA 12.x）的训练机后**零改代码即可自动激活**：
+在配备 **NVIDIA GeForce RTX 5060（8,151 MiB VRAM, Blackwell `sm_120`, CUDA 13.5 / PyTorch `2.11.0+cu128`）+ 20 核 CPU / 123Gi RAM** 的 GPU 训练机上完成了全量 CUDA 实测：
 
-1. **CUDA 锁页内存异步 H2D DMA**：`AsyncDoubleBufferedEnv` 检测到 `device.type == "cuda"` 时，自动分配 `pin_memory=True` 宿主张量并通过独立 CUDA Stream 将下一批 VM 编码结果与当前 GPU 前向/反传完全重叠；
-2. **BF16 AMP + Flash / SDPA 融合注意力**：`configs/train_single_gpu_20m.yaml` 与 `configs/train_multi_gpu_30m.yaml` 默认启用 `amp: bf16`（Ampere/Ada/Hopper 及以上无需 `GradScaler`，若在旧架构显式切换 `amp: fp16` 自动启用 `torch.amp.GradScaler("cuda")`），`CausalSelfAttention` 直接走 `F.scaled_dot_product_attention`；
-3. **NCCL 多卡 DDP**：通过 `./scripts/run_training_pipeline.sh multi-gpu --gpus N`（底层 `uv run python -m torch.distributed.run --standalone --nproc_per_node=N -m train.cli train ...`）自动初始化 NCCL 进程组、在退出时安全销毁进程组、为每个 rank 分配独立随机种子与本地 VM 并发环境，仅由 `rank 0` 负责 Checkpoint 原子落盘与指标写文件。
+1. **8GB 显存扫描（`base 21.26M` / `large 27.85M`, BF16）**：
 
-迁机首次上卡建议先跑一次 `preflight-only` 核对 CUDA 驱动、BF16 与实际显存峰值：
+| 配置组合 | 状态 | 峰值已分配显存 (`peak_alloc`) | 峰值预留显存 (`peak_reserved`) | 结论 |
+| :--- | :---: | :---: | :---: | :--- |
+| `base` + `seq=1024, mb=32, ckpt=False` | PASS | `7,098.9 MiB` | `7,234.0 MiB` | 贴近 8GB 上限 |
+| `base` + `seq=2048, mb=32, ckpt=False` | OOM | — | — | 长序列需开启激活检查点 |
+| **`base` + `seq=2048, mb=32, ckpt=True`** | **PASS** | **`3,064.9 MiB`** | **`3,532.0 MiB`** | **8GB 黄金甜点（已固化为 `train_rtx5060_8gb_20m.yaml`）** |
+| `base` + `seq=2048, mb=64, ckpt=True` | PASS | `5,760.8 MiB` | `6,494.0 MiB` | 8GB 卡满序列大微批可行 |
+| `large (27.85M)` + `seq=1024, mb=32, ckpt=True` | PASS | `2,016.8 MiB` | `2,174.0 MiB` | 8GB 卡可稳定运行 27.85M |
 
-```bash
-./scripts/run_training_pipeline.sh preflight-only \
-  --config configs/train_single_gpu_20m.yaml \
-  --run-dir .tmp/scratch/gpu_preflight_check
-```
+2. **RTX 5060 全链路真实验证结果（`configs/train_rtx5060_8gb_20m.yaml`, `21.26M base`）**：
+
+| 验证维度 | RTX 5060 真卡实测指标 |
+| :--- | :--- |
+| **底层与全栈测试** | Rust `cargo test --release` **39/39**（`0.48s`）；Python 全套测试 **42/42**（含 CUDA FP16 + `gradient_checkpointing` 等价性测试）全绿；`unigame_vm.py --self-test` 真 CUDA 锁页异步 DMA 通过 |
+| **VM 训练场融合吞吐** | 12 线程 Rayon：斗地主 **`1.258M env_steps/s`**（纯 FFI `1.447M/s`），14 游戏单 Batch 异构混训 **`1.092M env_steps/s`**（纯 FFI `1.350M/s`）；14 游戏动作截断与 Sinkhorn 失配均为 **`0.00%`** |
+| **BF16 & FP16 Preflight** | BF16 与 FP16 + `GradScaler("cuda")` 双模式 **PASS**；46 规则池（14 经典 + 32 Fuzzer）5 头最大梯度全正、Sinkhorn 误差 `3.81e-6 / 4.77e-7`、`upsert_rule` 热插拔 PASS |
+| **140 步真卡训练 + 续训** | 16 步离线预热 + 104 步在线 R-NaD（`312.2s`）+ `--resume latest.pt` 续训 20 步至 `step 140`（`71.2s`）：**GPU 利用率 `100%`**、运行显存 **`4,212 MiB / 8,151 MiB` (51.7%)**、功耗 `112.6W`、`54.4°C`；`loss_total` 由 `9.5926` 降至 **`6.3526`**（`best=5.7534`, 降幅 `33.8%`），`loss_ntp` 由 `4.1255` 降至 **`1.7963`**（降幅 `56.5%`）；0 NaN/Inf、5 头梯度全程非零、Sinkhorn 最大误差 `4.96e-3 < 1e-2`、热插拔 `4` 次、`129` 局全部正常终局 |
+| **GPU Zero-Shot IS-MCTS 评测** | 加载 `step 140` 真卡 `21.26M base` Checkpoint，在 RTX 5060 上实测 3 经典 + 4 Holdout Fuzzer 共 24 局对称换座（`10.39s`）：**`100.0%` 合法率**、**`0.0000` 零和误差**、`0` 超时；经典 3 游戏胜率 **`70.0%`**（`mean_normalized_return = +280.23`），且 32.3% 步自然激活 **L1 `ArgmaxVal*`** 将 `P50` 延迟压至 **`29.9ms`**（`P95=86.3ms`）；未见过 4 家族 Holdout 新规非必应步 **100% 自动直入 L3**（`L0:22, L3:86`），胜率 `35.7%` |
+
+3. **多卡 NCCL DDP 说明**：
+   - 多卡训练通过 `./scripts/run_training_pipeline.sh multi-gpu --gpus N`（底层 `uv run python -m torch.distributed.run --standalone --nproc_per_node=N -m train.cli train ...`）自动初始化进程组、在 `grad_accum_steps > 1` 时启用 `no_sync()`、首次生成 Fuzzer 语料时由 `rank 0` 落盘并无条件 `dist.barrier()` 同步、并在 `try ... finally` 退出时销毁进程组（已在 2-rank Gloo DDP 双场景实测通过；多卡 NCCL 硬件吞吐待多卡主机就位后直接开跑）。
 
 ---
 
