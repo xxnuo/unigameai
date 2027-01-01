@@ -1,0 +1,87 @@
+# UniGameAI Production Single-GPU Training Config (~21.26M base UniCardLM)
+# Target hardware: 1x NVIDIA RTX 4090 (24GB) / A100 / H100 with CUDA pinned-memory double-buffered VM + BF16 AMP.
+
+model:
+  preset: base
+  overrides:
+    max_seq_len: 2048
+    policy_top_k: 16
+  fast_leaf: {}
+
+env:
+  batch_size: 128
+  max_seq_len: 2048
+  max_actions: 256
+  split_sub_batches: true
+  permute_symmetry: true
+  fuzzer_ratio: 0.40
+  fuzzer_pool_size: 64
+  fuzzer_swap_interval: 250
+  fuzzer_corpus_dir: .tmp/scratch/fuzzer_train_64
+  canonical_games: all
+  seed: 20270101
+  torch_threads: 4
+  rayon_threads: 16
+  fuzzer_probe_episodes: 8
+  fuzzer_max_actions_cap: 4096
+
+rnad:
+  eta: 0.2
+  gamma: 1.0
+  vtrace_rho_bar: 1.0
+  vtrace_c_bar: 1.0
+  neurd_clip: 2.0
+  entropy_coef: 0.01
+  reg_sync_interval: 500
+  value_loss_coef: 1.0
+  policy_loss_coef: 1.0
+  q_value_loss_coef: 0.25
+  vm_terminal_value_mix: 0.5
+
+losses:
+  lambda_ntp: 1.0
+  lambda_terminal_ntp: 0.5
+  lambda_belief: 1.0
+  lambda_leaf: 0.5
+  stage1_aux_coef: 0.2
+  top_k: 16
+
+league:
+  enabled: true
+  max_snapshots: 12
+  snapshot_interval: 1000
+  main_self_play_prob: 0.50
+  past_snapshot_prob: 0.25
+  risk_perturbed_prob: 0.15
+  random_prob: 0.10
+  risk_temp_low: 0.65
+  risk_temp_high: 1.45
+
+offline:
+  dir: .tmp/scratch/offline_replay_prod
+  mix_ratio: 0.10
+  pretrain_steps: 2000
+  max_cached_samples: 32768
+
+optim:
+  lr: 3.0e-4
+  min_lr: 3.0e-5
+  weight_decay: 1.0e-2
+  betas: [0.9, 0.95]
+  warmup_steps: 1000
+  total_steps: 100000
+  grad_clip_norm: 1.0
+  grad_accum_steps: 1
+  amp: bf16
+  device: auto
+  prefill_steps: 64
+  rollout_steps_per_update: 2
+  replay_capacity: 16384
+  minibatch_size: 64
+
+checkpoint:
+  out_dir: .tmp/scratch/run_single_gpu_20m
+  save_interval: 2000
+  log_interval: 50
+  keep_last_k: 5
+  resume_path: null

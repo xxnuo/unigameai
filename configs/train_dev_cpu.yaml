@@ -1,0 +1,87 @@
+# UniGameAI Local CPU End-to-End Validation Config (~1.24M tiny UniCardLM)
+# Runs full pipeline (14 canonical + 6 live Fuzzer + League + R-NaD + Checkpoint) on 8T CPU in < 60s.
+
+model:
+  preset: tiny
+  overrides:
+    max_seq_len: 512
+    policy_top_k: 16
+  fast_leaf: {}
+
+env:
+  batch_size: 32
+  max_seq_len: 512
+  max_actions: 128
+  split_sub_batches: true
+  permute_symmetry: true
+  fuzzer_ratio: 0.35
+  fuzzer_pool_size: 6
+  fuzzer_swap_interval: 20
+  fuzzer_corpus_dir: .tmp/scratch/fuzzer_dev_cpu_6
+  canonical_games: all
+  seed: 20270101
+  torch_threads: 8
+  rayon_threads: 8
+  fuzzer_probe_episodes: 8
+  fuzzer_max_actions_cap: 4096
+
+rnad:
+  eta: 0.2
+  gamma: 1.0
+  vtrace_rho_bar: 1.0
+  vtrace_c_bar: 1.0
+  neurd_clip: 2.0
+  entropy_coef: 0.01
+  reg_sync_interval: 20
+  value_loss_coef: 1.0
+  policy_loss_coef: 1.0
+  q_value_loss_coef: 0.25
+  vm_terminal_value_mix: 0.5
+
+losses:
+  lambda_ntp: 1.0
+  lambda_terminal_ntp: 0.5
+  lambda_belief: 1.0
+  lambda_leaf: 0.5
+  stage1_aux_coef: 0.2
+  top_k: 16
+
+league:
+  enabled: true
+  max_snapshots: 4
+  snapshot_interval: 20
+  main_self_play_prob: 0.50
+  past_snapshot_prob: 0.20
+  risk_perturbed_prob: 0.20
+  random_prob: 0.10
+  risk_temp_low: 0.65
+  risk_temp_high: 1.45
+
+offline:
+  dir: .tmp/scratch/offline_dev_cpu
+  mix_ratio: 0.10
+  pretrain_steps: 8
+  max_cached_samples: 4096
+
+optim:
+  lr: 1.0e-3
+  min_lr: 1.0e-4
+  weight_decay: 1.0e-2
+  betas: [0.9, 0.95]
+  warmup_steps: 10
+  total_steps: 60
+  grad_clip_norm: 1.0
+  grad_accum_steps: 1
+  amp: none
+  device: cpu
+  prefill_steps: 16
+  rollout_steps_per_update: 1
+  replay_capacity: 2048
+  minibatch_size: 16
+
+checkpoint:
+  out_dir: .tmp/scratch/run_dev_cpu
+  save_interval: 30
+  log_interval: 10
+  keep_last_k: 3
+  resume_path: null
