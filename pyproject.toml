@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unigameai"
+version = "1.5.0"
+description = "UniGameAI training stack: multi-paradigm procedural rule fuzzer, UniCardLM, R-NaD trainer, and Anytime IS-MCTS search."
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fuzzer*", "model*", "train*", "search*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.uv]
+managed = false
