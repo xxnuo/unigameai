@@ -643,8 +643,11 @@ class AnytimeISMCTSSearcher:
                     active[w] = False
 
             # ---- Batched FastLeafHead evaluation (zero Transformer calls inside tree!) ----
+            # If the hard deadline has already expired mid-wave, skip tail leaf NN eval so we never
+            # overshoot `hard_timeout_s` under heavy host CPU contention; completed terminal paths
+            # in this wave are still backed up.
             leaf_self_vals: Optional[np.ndarray] = None
-            if any(need_leaf_eval):
+            if not timed_out and time.perf_counter() < hard_deadline and any(need_leaf_eval):
                 leaf_deltas = worlds_env.extract_leaf_deltas(
                     observer_seat=observer_seat,
                     root_ugst_bytes_or_slot=root_ugst,
@@ -678,8 +681,8 @@ class AnytimeISMCTSSearcher:
                         st.visits += w_scale
                         st.value_sum += w_scale * v
                         node.total_visits += w_scale
-                else:
-                    raw_self = float(leaf_self_vals[w]) if leaf_self_vals is not None else 0.0
+                elif leaf_self_vals is not None:
+                    raw_self = float(leaf_self_vals[w])
                     v_self = _scale_value(raw_self, value_scale)
                     v_opp = -v_self / opp_denom
                     for node, sig, actor_seat in paths[w]:
@@ -747,7 +750,7 @@ class AnytimeISMCTSSearcher:
         """Runs Anytime L0/L1/L2/L3 IS-MCTS search and returns `(legal_action_idx, diagnostics)`."""
         t_start = time.perf_counter()
         cfg = self.config
-        safety_margin = min(0.015, 0.08 * cfg.hard_timeout_s)
+        safety_margin = min(0.035, 0.12 * cfg.hard_timeout_s)
         hard_deadline = t_start + max(0.005, cfg.hard_timeout_s - safety_margin)
 
         views = batch_view if batch_view is not None else env.torch_views()

@@ -8,6 +8,7 @@ logging and never passed to `UniCardLM` or `FastLeafHead`.
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import csv
 import json
 import math
@@ -106,6 +107,12 @@ def setup_distributed(device_spec: str = "auto") -> dict[str, Any]:
         "device": device,
         "is_main_process": rank == 0,
     }
+
+
+def cleanup_distributed() -> None:
+    """Safely destroys the active `torch.distributed` process group if initialized."""
+    if dist.is_available() and dist.is_initialized():
+        dist.destroy_process_group()
 
 
 def _module_grad_norm(modules: list[nn.Module | Optional[nn.Parameter]]) -> float:
@@ -325,6 +332,19 @@ class UniCardTrainer:
         fuzzer_corpus: Optional[FuzzerCorpus] = None
         if env_cfg.fuzzer_pool_size > 0 and env_cfg.fuzzer_ratio > 0.0:
             corpus_dir = Path(env_cfg.fuzzer_corpus_dir) if env_cfg.fuzzer_corpus_dir else None
+            if corpus_dir is not None and not (corpus_dir / "manifest.json").is_file() and self.is_distributed:
+                if self.is_main_process:
+                    generated = pool_mgr.generate_corpus(
+                        env_cfg.fuzzer_pool_size,
+                        split="train",
+                        base_seed=self.seed + 503,
+                        probe_episodes=env_cfg.fuzzer_probe_episodes,
+                        max_actions_cap=env_cfg.fuzzer_max_actions_cap,
+                    )
+                    generated.save(corpus_dir)
+                if dist.is_available() and dist.is_initialized():
+                    dist.barrier()
+
             if corpus_dir is not None and (corpus_dir / "manifest.json").is_file():
                 fuzzer_corpus = FuzzerCorpus.load(
                     corpus_dir,
@@ -700,17 +720,24 @@ class UniCardTrainer:
         max_row_err = 0.0
         max_col_err = 0.0
 
-        for mb in micro_batches:
-            loss_total, m = self._compute_batch_losses(mb)
-            if not bool(torch.isfinite(loss_total).all().item()):
-                raise FloatingPointError(
-                    f"Non-finite loss detected at step {self.global_step}: {m}"
-                )
-            scaled_loss = loss_total / float(n_micro)
-            if self.scaler is not None:
-                self.scaler.scale(scaled_loss).backward()
-            else:
-                scaled_loss.backward()
+        for mb_idx, mb in enumerate(micro_batches):
+            use_no_sync = self.is_distributed and mb_idx < n_micro - 1
+            with contextlib.ExitStack() as sync_stack:
+                if use_no_sync:
+                    if hasattr(self.model, "no_sync"):
+                        sync_stack.enter_context(self.model.no_sync())
+                    if hasattr(self.fast_leaf, "no_sync"):
+                        sync_stack.enter_context(self.fast_leaf.no_sync())
+                loss_total, m = self._compute_batch_losses(mb)
+                if not bool(torch.isfinite(loss_total).all().item()):
+                    raise FloatingPointError(
+                        f"Non-finite loss detected at step {self.global_step}: {m}"
+                    )
+                scaled_loss = loss_total / float(n_micro)
+                if self.scaler is not None:
+                    self.scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
 
             for k, v in m.items():
                 if k == "sinkhorn_row_err":

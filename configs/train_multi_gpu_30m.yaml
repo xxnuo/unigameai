@@ -1,5 +1,5 @@
 # UniGameAI Production Multi-GPU DDP Training Config (~27.85M large UniCardLM)
-# Launch via: torchrun --nproc_per_node=4 -m train.cli train --config configs/train_multi_gpu_30m.yaml
+# Launch via: uv run python -m torch.distributed.run --standalone --nproc_per_node=4 -m train.cli train --config configs/train_multi_gpu_30m.yaml
 
 model:
   preset: large

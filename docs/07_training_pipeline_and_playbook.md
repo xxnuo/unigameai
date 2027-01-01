@@ -194,7 +194,7 @@ uv run python -m train.cli train \
   --resume .tmp/scratch/run_20m/latest.pt
 
 # 多卡 DDP 断点续训
-uv run torchrun --standalone --nproc_per_node=4 -m train.cli train \
+uv run python -m torch.distributed.run --standalone --nproc_per_node=4 -m train.cli train \
   --config configs/train_multi_gpu_30m.yaml \
   --resume .tmp/scratch/run_30m/latest.pt
 ```
@@ -259,7 +259,7 @@ uv run python -m search.cli bench-search \
 
 1. **CUDA 锁页内存异步 H2D DMA**：`AsyncDoubleBufferedEnv` 检测到 `device.type == "cuda"` 时，自动分配 `pin_memory=True` 宿主张量并通过独立 CUDA Stream 将下一批 VM 编码结果与当前 GPU 前向/反传完全重叠；
 2. **BF16 AMP + Flash / SDPA 融合注意力**：`configs/train_single_gpu_20m.yaml` 与 `configs/train_multi_gpu_30m.yaml` 默认启用 `amp: bf16`（Ampere/Ada/Hopper 及以上无需 `GradScaler`，若在旧架构显式切换 `amp: fp16` 自动启用 `torch.amp.GradScaler("cuda")`），`CausalSelfAttention` 直接走 `F.scaled_dot_product_attention`；
-3. **NCCL 多卡 DDP**：通过 `./scripts/run_training_pipeline.sh multi-gpu --gpus N`（底层 `uv run torchrun --standalone --nproc_per_node=N -m train.cli train ...`）自动初始化 NCCL 进程组、为每个 rank 分配独立随机种子与本地 VM 并发环境，仅由 `rank 0` 负责 Checkpoint 原子落盘与指标写文件。
+3. **NCCL 多卡 DDP**：通过 `./scripts/run_training_pipeline.sh multi-gpu --gpus N`（底层 `uv run python -m torch.distributed.run --standalone --nproc_per_node=N -m train.cli train ...`）自动初始化 NCCL 进程组、在退出时安全销毁进程组、为每个 rank 分配独立随机种子与本地 VM 并发环境，仅由 `rank 0` 负责 Checkpoint 原子落盘与指标写文件。
 
 迁机首次上卡建议先跑一次 `preflight-only` 核对 CUDA 驱动、BF16 与实际显存峰值：
 

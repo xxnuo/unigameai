@@ -369,7 +369,7 @@ if [[ -n "${STEPS_OVERRIDE}" ]]; then
 fi
 
 if [[ "${MODE}" == "multi-gpu" ]]; then
-  uv run torchrun \
+  uv run python -m torch.distributed.run \
     --standalone \
     --nproc_per_node="${NUM_GPUS}" \
     -m train.cli train "${TRAIN_ARGS[@]}"

@@ -14,7 +14,7 @@ import sys
 from typing import Optional, Sequence
 
 from train.config import TrainConfig
-from train.trainer import UniCardTrainer
+from train.trainer import UniCardTrainer, cleanup_distributed
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
@@ -72,35 +72,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cfg = cfg.apply_overrides([f"checkpoint.resume_path={args.resume}"])
 
     trainer = UniCardTrainer(cfg)
+    try:
+        if args.command == "preflight":
+            report = trainer.run_preflight(
+                steps=args.steps,
+                verify_canonical=bool(args.verify_canonical),
+            )
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0 if report["status"] == "PASS" else 1
 
-    if args.command == "preflight":
-        report = trainer.run_preflight(
-            steps=args.steps,
-            verify_canonical=bool(args.verify_canonical),
-        )
-        print(json.dumps(report, indent=2, ensure_ascii=False))
-        return 0 if report["status"] == "PASS" else 1
-
-    if args.command == "record":
-        summary = trainer.record_offline_dataset(
-            args.out,
-            steps=args.steps,
-            shard_size=args.shard_size,
-        )
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
-        return 0
-
-    if args.command == "train":
-        summary = trainer.train(
-            max_steps=args.max_steps,
-            verbose=not bool(args.quiet),
-        )
-        if trainer.is_main_process:
+        if args.command == "record":
+            summary = trainer.record_offline_dataset(
+                args.out,
+                steps=args.steps,
+                shard_size=args.shard_size,
+            )
             print(json.dumps(summary, indent=2, ensure_ascii=False))
-        return 0
+            return 0
 
-    parser.error(f"Unknown command: {args.command}")
-    return 2
+        if args.command == "train":
+            summary = trainer.train(
+                max_steps=args.max_steps,
+                verbose=not bool(args.quiet),
+            )
+            if trainer.is_main_process:
+                print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return 0
+
+        parser.error(f"Unknown command: {args.command}")
+        return 2
+    finally:
+        cleanup_distributed()
 
 
 if __name__ == "__main__":

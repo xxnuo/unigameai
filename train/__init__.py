@@ -27,7 +27,13 @@ from train.losses import (
     project_scalar_to_twohot,
 )
 from train.offline_replay import OfflineReplayDataset, TrajectoryRecorder
-from train.trainer import CHECKPOINT_FORMAT_VERSION, UniCardTrainer, estimate_memory_budget_mb, setup_distributed
+from train.trainer import (
+    CHECKPOINT_FORMAT_VERSION,
+    UniCardTrainer,
+    cleanup_distributed,
+    estimate_memory_budget_mb,
+    setup_distributed,
+)
 from train.trajectory import (
     TERM_NONE,
     TERM_NORMAL,
@@ -77,6 +83,7 @@ __all__ = [
     "collate_transitions",
     "CHECKPOINT_FORMAT_VERSION",
     "setup_distributed",
+    "cleanup_distributed",
     "estimate_memory_budget_mb",
     "UniCardTrainer",
 ]
