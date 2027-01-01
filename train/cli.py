@@ -71,8 +71,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "train" and args.resume:
         cfg = cfg.apply_overrides([f"checkpoint.resume_path={args.resume}"])
 
-    trainer = UniCardTrainer(cfg)
     try:
+        trainer = UniCardTrainer(cfg)
         if args.command == "preflight":
             report = trainer.run_preflight(
                 steps=args.steps,

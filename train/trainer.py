@@ -332,8 +332,8 @@ class UniCardTrainer:
         fuzzer_corpus: Optional[FuzzerCorpus] = None
         if env_cfg.fuzzer_pool_size > 0 and env_cfg.fuzzer_ratio > 0.0:
             corpus_dir = Path(env_cfg.fuzzer_corpus_dir) if env_cfg.fuzzer_corpus_dir else None
-            if corpus_dir is not None and not (corpus_dir / "manifest.json").is_file() and self.is_distributed:
-                if self.is_main_process:
+            if corpus_dir is not None and self.is_distributed:
+                if self.is_main_process and not (corpus_dir / "manifest.json").is_file():
                     generated = pool_mgr.generate_corpus(
                         env_cfg.fuzzer_pool_size,
                         split="train",
