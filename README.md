@@ -1,26 +1,21 @@
-# UniGameAI — 零先验通用不完全信息博弈虚拟机与世界模型系统
+# UniGameAI — 零先验通用不完全信息博弈虚拟机与世界模型训练系统
 
-`unigameai` 构建一套**零游戏类型先验（Zero Game-Type Prior）**的通用固定粒子池博弈虚拟机（`unigame-vm v1.4.0`）与尺寸无关因果世界模型训练场基础设施。
+`unigameai` 构建一套**零游戏类型先验（Zero Game-Type Prior）**的通用固定粒子池博弈虚拟机（`unigame-vm v1.4.0`）以及完整的端到端因果世界模型训练与搜索系统（`v1.5.0` Training Stack：`fuzzer/` + `model/` + `train/` + `search/`）。
 
-## 1. 核心架构与当前能力（`unigame-vm v1.4.0`）
+## 1. 核心架构与当前能力
 
-- **纯粹零先验 VM 职责边界（`KERNEL_LEAK_HITS = 0`）**：
-  - `vm/` 严格聚焦确定性博弈状态推进、合法动作求解、零先验分词与超高速训练场零拷贝数据供给，不内置神经网络权重、启发式估值或树搜索逻辑，也不耦合任何图形/着色器驱动（GPU 算力 100% 留给 PyTorch 模型训练）。
-  - **纯 7-Block RISC + 3-VPU 内核**：内核收敛为 7 种纯控制流/状态基本块（`GuardJump`、`KeeperOp`、`RandomOp`、`PlayerSelect`、`CallSub`、`RetSub`、`PlayerYield`，配 8 层 `FrameStack`）与 3 个纯数学集合求解器 VPU（`VpuSubsetCompare`、`VpuPartitionTurn/Claim`、`VpuGroupTrickPlay`），热路径 100% 读取紧凑 `Copy` 的 `cards_rom`。
-  - **64B 扁平字节码、`.ugbc v2` 纯二进制容器、Fuzzer 安全准入与 `UGST` 状态快照**：
-    * Pass 2 编译器生成 `sizeof(CompiledBlock) <= 64B` 的零指针 `Copy` 扁平字节码；
-    * `.ugbc v2` 纯二进制容器（兼容 `v1`）将 14 款游戏剥离调试串后的总字节码体积压缩至 **`14.5 KB`**（`389 B ~ 3,945 B/款`），静态校验器 `verify_bytecode_static` 证明纯 `GuardJump` 无环、`CallSub` 无递归且调用栈深度 `<= 8`；
-    * 内置 Rule Fuzzer 安全准入器 `verify_fuzzer_rule_admission`（C-ABI `unigame_rule_verify_fuzz_safe` / Python `CompiledGameRule.verify_fuzz_safe()`）在微沙箱中拦截非让步死循环、动作组合爆炸与守恒破坏；
-    * 关闭 `ts-frontend` 默认特性（`--no-default-features`）即可编译 **`2.13 MiB`** 极简零 JS 依赖的生产级 `libunigame_vm.so`。
-  - **超高速零分配训练场引擎与 `|V| = 1024` 零拷贝 PyTorch 桥接**：
-    * **稳态 `0 allocs/step`**：热路径消除全部隐式堆分配与冗余清零，配按观察者座位懒追加增量历史缓存 `SeatHistoryCache`；
-    * **单次 FFI + 单次 Rayon 屏障融合**：`unigame_batch_encode_all` 与 `unigame_batch_step_and_encode` 在状态驻留 L1D Cache 时一步完成推演与全量编码，16 核峰值超 **`1.0M env_steps/s`**，8 核单 Batch 14 规则异构混训纯 FFI 达 **`757k env_steps/s`**；
-    * **数据正确性 100% 闭环**：`ACTION_TOKEN_STRIDE = 40` + `action_token_lens` + `macro_bucket` 分层保底采样实现 **`0.00%`** 动作截断；统一 13 容器真值源实现 Pointer Belief 锚点与 Sinkhorn 守恒 **`0.00%`** 失配；补齐终局 `last_event_tokens` 旁路与非重置幂等锁、51 桶对数对称收益 Two-Hot 目标（`SYMLOG_51_CENTERS`）、相对根节点 `extract_leaf_deltas` 与显式 `history_ntp_starts..history_ntp_ends`；
-    * **单 Batch 异构混训 + 锁页异步双缓冲**：`MultiRuleVectorizedEnv` 原生在同一连续张量 Batch 内混训 14 款基础游戏与热插拔（`upsert_rule`）的 Fuzzer 合成规则；`AsyncDoubleBufferedEnv` 提供双子环境 Ping-Pong 重叠与 CUDA 锁页内存异步 H2D DMA（主线程等待 VM 时间占比降至 **`~1.2%`**）。
-  - **外部搜索零作弊确定化原语**：全量观察者可见 `InfoSetKey`（严防暗中断与隐藏寄存器侧信道）、`resample_hidden_for_observer` / `resample_hidden_into`（MRV + Kuhn 精确二分图与锁牌演绎一致）、共享只读历史 `clone_determinize` 与 `UGST` 二进制快照。
-  - **内置现代深浅色可视化调试器**：`vm/ui/debugger.html`（`unigame-vm serve`）提供规则热编辑、单步/撤销、视角切换、信念重采样校验、`.ugbc` / `UGST` 差分审计与纯 CPU SIMD 压测工作台。
-- **`docs/`**：架构总纲与形式化规范（`00`~`06`）、性能基线与回归账本（`docs/baselines/perf_ledger.json`）及本地归档的核心文献（`docs/references/`）。
-- **`thirdparty/`**：通用博弈与因果语言模型参考子模块（`DanLM`、`FableDan`、`Mortal`、`REBEL`）。
+- **纯粹零先验 VM 底座（`unigame-vm v1.4.0`，`KERNEL_LEAK_HITS = 0`）**：
+  - `vm/` 严格聚焦确定性博弈状态推进、合法动作求解、零先验分词与超高速训练场零拷贝数据供给，不内置神经网络权重、启发式估值、树搜索逻辑或图形驱动（GPU 算力 100% 留给 PyTorch 训练）。
+  - **纯 7-Block RISC + 3-VPU 内核**、`sizeof(CompiledBlock) <= 64B` 扁平字节码、`.ugbc v2` 纯二进制容器（14 款经典游戏剥离调试串仅 `14.5 KB`）、`verify_fuzz_safe` 微沙箱安全准入与 `--no-default-features` 零 JS 依赖极简构建（`2.13 MiB`）。
+  - **稳态 `0 allocs/step` 与单次 FFI 融合编码**：16 核峰值超 **`1.0M env_steps/s`**，8 核单 Batch 14 规则异构混训纯 FFI 达 **`757k env_steps/s`**；`MultiRuleVectorizedEnv` 支持 14 款经典游戏 + Fuzzer 热插拔（`upsert_rule`）同批混训，`AsyncDoubleBufferedEnv` 提供双子环境 Ping-Pong 与 CUDA 锁页异步 H2D DMA。
+  - **零作弊搜索原语**：全量观察者可见 `InfoSetKey`、`clone_determinize`（遵守 `Belief-SG` 硬演绎与 `known_mask` 锁定）、`extract_leaf_deltas`、`UGST` 快照及内置可视化调试器 `vm/ui/debugger.html`。
+- **完整模型训练与 Zero-Shot 搜索栈（`v1.5.0` Training Stack）**：
+  - **`fuzzer/`**：面向 7-Block RISC + 3-VPU 的 4 大正交博弈范式程序化合成器（`shedding` / `trick_taking` / `partition_draw` / `betting_showdown`），100% 经 `verify_fuzz_safe` 准入，严格隔离 `train` 与 `eval_holdout` 种子空间与 `checksum64`，支持训练期后台线程 `LiveFuzzerFeeder` 动态热插拔。
+  - **`model/`**：尺寸无关因果世界模型 `UniCardLM`（4 档预设：`tiny 1.24M` / `small 6.29M` / `base 21.26M` / `large 27.85M`，RoPE + Pre-RMSNorm + SwiGLU + SDPA + 增量 KV-Cache），内置 NTP、13 容器 5 步对数域 Sinkhorn Pointer Belief、逐座位 51 桶 Distributional Value（支持 `linear` / `bankruptcy_cap` / `rank_step` 三种推理期免重训效用）、Two-Stage Policy（含 `ArgmaxVal*`）四大输出头与 `< 0.22M` 轻量 `FastLeafHead`。
+  - **`train/`**：生产级多阶段训练引擎 `UniCardTrainer`（`preflight` 门禁、`record` 离线回流录制、Stage-1 离线冷启动预热 + Stage-2 R-NaD + V-trace/NeuRD 四项联合损失 + 异构对手联盟 `OpponentLeague` + 35%~45% Fuzzer 热插拔 + 10% 离线混训 + BF16/FP16 AMP + NCCL DDP + 原子 Checkpoint 续训）。
+  - **`search/`**：`0 ~ 9s`（硬截断 `7.5s`）Anytime 贝叶斯信息集搜索器（L0/L1/L2/L3 四档调度、树内零 Transformer、`Belief + ChoiceFactor` 粒子权重与 ESS 监控、`infoset_keys` + `action_signatures` 防 Strategy Fusion）与经典游戏 + Zero-Shot `eval_holdout` 对称换座评测靶场 `EvalArena`。
+- **`docs/`**：架构总纲与形式化规范（`00`~`06`）、完整模型训练方案与运维手册（`docs/07_training_pipeline_and_playbook.md`）、性能基线台账（`docs/baselines/perf_ledger.json`）及本地归档核心文献（`docs/references/`）。
+- **`thirdparty/`**：参考子模块（`DanLM`、`FableDan`、`Mortal`、`REBEL`）。
 
 ## 2. 目录结构
 
@@ -31,36 +26,51 @@ unigameai/
 │   ├── examples/                 # 热路径堆分配探针与融合吞吐基准 (bench_alloc_probe.rs)
 │   ├── stdlib/                   # 外部 TypeScript 标准库 (core / cards / patterns / flows / betting)
 │   ├── games/                    # 14 款跨品类外部 TypeScript 游戏规则实现
-│   ├── python/                   # 零拷贝 PyTorch 桥接 (unigame_vm.py)、训练场基准与四头混训烟测 (smoke_train_unicardlm.py)
+│   ├── python/                   # 零拷贝 PyTorch 桥接 (unigame_vm.py)、训练场基准与烟测脚本
 │   └── ui/                       # 内置现代深浅色可视化调试器 (debugger.html)
-├── docs/                         # 架构总纲、形式化 ISA 规范、训练场性能账本与文献库
+├── fuzzer/                       # 4 范式程序化规则合成器、隔离语料库管理与 LiveFuzzerFeeder 热插拔
+├── model/                        # UniCardLM (tiny/small/base 21.26M/large 27.85M) 与 <0.22M FastLeafHead
+├── train/                        # R-NaD + 四项联合损失 + OpponentLeague + 离线回流 + AMP/DDP 训练器
+├── search/                       # 0~9s Anytime 贝叶斯 IS-MCTS 搜索器与跨游戏 / Zero-Shot 评测靶场
+├── configs/                      # 开箱即用训练配置 (train_dev_cpu / train_single_gpu_20m / train_multi_gpu_30m)
+├── scripts/                      # 一键训练与评测流水线入口 (run_training_pipeline.sh)
+├── tests/                        # 跨子系统单元测试与全链路集成测试 (fuzzer / model / train / search / e2e)
+├── docs/                         # 架构总纲、ISA 规范、性能台账与训练运维手册 (00 ~ 07)
 └── thirdparty/                   # 参考子模块 (DanLM / FableDan / Mortal / REBEL)
 ```
 
-## 3. 快速验证与常用命令
+## 3. 快速上手与常用命令
+
+### 3.1 一键运行端到端训练与 Zero-Shot 评测流水线
+
+完整训练方案、超参解释、显存估算与上卡运维请详见 [`docs/07_training_pipeline_and_playbook.md`](docs/07_training_pipeline_and_playbook.md)。
 
 ```bash
-cd vm
+# 1. 本机 CPU 一键端到端闭环（自动检查 VM -> 隔离 Fuzzer 合成 -> Preflight -> 离线录包 -> R-NaD 训练 -> 续训校验 -> Zero-Shot IS-MCTS 评测）
+./scripts/run_training_pipeline.sh dev-cpu --run-dir .tmp/scratch/e2e_dev_cpu_run
 
-# 1. 编译 Release 二进制与 C-ABI 动态库并运行全量 39 项单元测试（含 KERNEL_LEAK_HITS == 0 审计）
-cargo test --release
-cargo build --release
+# 2. 单卡 GPU 生产训练（base 21.26M, BF16 AMP, CUDA 锁页双缓冲）
+./scripts/run_training_pipeline.sh single-gpu --run-dir .tmp/scratch/prod_single_gpu_20m
 
-# 2. 验证零 JS 依赖的极简 .ugbc v2 生产动态库构建（~2.13 MiB）
-cargo build --release --lib --no-default-features
+# 3. 多卡 GPU DDP 生产训练（large 27.85M, torchrun）
+./scripts/run_training_pipeline.sh multi-gpu --gpus 4 --run-dir .tmp/scratch/prod_multi_gpu_30m
 
-# 3. 校验全部 14 款外部 TypeScript 游戏规则编译、打包 .ugbc v2 与跨实现差分审计
-./target/release/unigame-vm check-ts
-./target/release/unigame-vm verify-diff --rule all --episodes 32
+# 4. 仅执行环境与模型预检（可用于上卡前显存与 5 头梯度自检）
+./scripts/run_training_pipeline.sh preflight-only --config configs/train_single_gpu_20m.yaml
+```
 
-# 4. 运行 Python 零拷贝 PyTorch 桥接自测与 200 步四头 UniCardLM + FastLeafHead 14+2 混训烟测
-uv run python -B python/unigame_vm.py --self-test
-RAYON_NUM_THREADS=8 uv run python -B python/smoke_train_unicardlm.py
+### 3.2 分模块验证与全量回归测试
 
-# 5. 运行热路径零分配探针与训练场基准测试
-cargo run --release --example bench_alloc_probe
-RAYON_NUM_THREADS=8 uv run python -B python/bench_training_ground.py
+```bash
+# 1. 编译 VM Release 动态库并运行 Rust 全量 39 项单元测试（含 KERNEL_LEAK_HITS == 0 审计）
+(cd vm && cargo test --release && cargo build --release)
 
-# 6. 启动内置可视化调试器
-./target/release/unigame-vm serve --host 127.0.0.1 --port 8765
+# 2. 运行全部 Python 跨模块单测与端到端集成测试（41 项）
+uv run python -m unittest discover -s tests -p "test_*.py" -v
+
+# 3. 校验全部 14 款外部 TypeScript 游戏规则编译、打包 .ugbc v2 与差分审计
+(cd vm && ./target/release/unigame-vm check-ts && ./target/release/unigame-vm verify-diff --rule all --episodes 32)
+
+# 4. 启动内置可视化调试器
+(cd vm && ./target/release/unigame-vm serve --host 127.0.0.1 --port 8765)
 ```
