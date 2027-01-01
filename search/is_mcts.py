@@ -225,6 +225,36 @@ class InfoSetNode:
         return legal_indices[best_pos], legal_sigs[best_pos]
 
 
+_TOK_SEAT_ANCHOR = 759
+_TOK_REL_ALLY = 765
+
+
+def _extract_ally_seats(
+    views: Mapping[str, Any],
+    slot_idx: int,
+    observer_seat: int,
+    num_seats: int,
+) -> set[int]:
+    """Reads publicly known allies directly from VM decision-frame `[TOK_SEAT_ANCHOR, REL_SEAT,
+    REL_COALITION]` tokens (strictly Zero Game-ID & respects hidden-identity masks)."""
+    allies: set[int] = {int(observer_seat)}
+    if "obs_tokens" not in views or "seat_anchor_pos" not in views:
+        return allies
+    obs_row = views["obs_tokens"][slot_idx]
+    anc_row = views["seat_anchor_pos"][slot_idx]
+    seq_len = int(obs_row.shape[0])
+    n = min(int(num_seats), int(anc_row.shape[0]))
+    obs_i16 = obs_row.view(torch.int16) if obs_row.dtype == torch.uint16 else obs_row
+    for rel in range(1, n):
+        pos = int(anc_row[rel].item())
+        if pos >= 0 and pos + 2 < seq_len:
+            anchor_tok = int(obs_i16[pos].item()) & 0xFFFF
+            rel_tok = int(obs_i16[pos + 2].item()) & 0xFFFF
+            if anchor_tok == _TOK_SEAT_ANCHOR and rel_tok == _TOK_REL_ALLY:
+                allies.add((int(observer_seat) + rel) % int(num_seats))
+    return allies
+
+
 def _extract_legal_actions(
     legal_mask_row: torch.Tensor,
     num_legal_val: int,
@@ -508,6 +538,7 @@ class AnytimeISMCTSSearcher:
         root_ugst: bytes,
         z_root: torch.Tensor,
         observer_seat: int,
+        ally_seats: set[int],
         num_seats: int,
         unit_stake: float,
         soft_deadline: float,
@@ -546,11 +577,12 @@ class AnytimeISMCTSSearcher:
                     break
             needs_reset = True
 
-            # Per-world wave bookkeeping
+            # Per-world wave bookkeeping (with wave virtual visits to diversify parallel worlds)
             active = [True] * w_count
             need_leaf_eval = [False] * w_count
             term_utils: list[Optional[np.ndarray]] = [None] * w_count
             paths: list[list[tuple[InfoSetNode, int, int]]] = [[] for _ in range(w_count)]
+            vloss_applied: list[tuple[InfoSetNode, ActionStats]] = []
 
             # ---- Depth 0: root node selection across all W worlds ----
             for w in range(w_count):
@@ -560,6 +592,10 @@ class AnytimeISMCTSSearcher:
                 )
                 act_buf[w] = chosen_idx
                 paths[w].append((root_node, chosen_sig, observer_seat))
+                st_vl = root_node.ensure_action(chosen_sig)
+                st_vl.visits += 1.0
+                root_node.total_visits += 1.0
+                vloss_applied.append((root_node, st_vl))
 
             worlds_env.step_and_encode(act_buf, auto_reset=False, flags=FUSED_FLAG_META)
 
@@ -621,6 +657,10 @@ class AnytimeISMCTSSearcher:
                         )
                         act_buf[w] = chosen_idx
                         paths[w].append((node, chosen_sig, cur_seat))
+                        st_vl = node.ensure_action(chosen_sig)
+                        st_vl.visits += 1.0
+                        node.total_visits += 1.0
+                        vloss_applied.append((node, st_vl))
                         any_step = True
 
                 if not any_step:
@@ -666,8 +706,14 @@ class AnytimeISMCTSSearcher:
                     )
                     leaf_self_vals = ev.detach().cpu().float().numpy()
 
+            # ---- Undo wave virtual visits before real Bayesian-weighted backup ----
+            for v_node, v_st in vloss_applied:
+                v_st.visits = max(0.0, v_st.visits - 1.0)
+                v_node.total_visits = max(0.0, v_node.total_visits - 1.0)
+
             # ---- Bayesian-weighted backup along each world's infoset trajectory ----
-            opp_denom = float(max(num_seats - 1, 1))
+            # Ally seats (from VM `TOK_REL_ALLY` coalition tokens) share `+v_self`; foes receive `-v_self / num_foes`.
+            foe_denom = float(max(num_seats - len(ally_seats), 1))
             for w in range(w_count):
                 w_scale = float(weight_scales[w])
                 if w_scale <= 0.0:
@@ -684,9 +730,9 @@ class AnytimeISMCTSSearcher:
                 elif leaf_self_vals is not None:
                     raw_self = float(leaf_self_vals[w])
                     v_self = _scale_value(raw_self, value_scale)
-                    v_opp = -v_self / opp_denom
+                    v_opp = -v_self / foe_denom
                     for node, sig, actor_seat in paths[w]:
-                        v = v_self if actor_seat == observer_seat else v_opp
+                        v = v_self if actor_seat in ally_seats else v_opp
                         st = node.ensure_action(sig)
                         st.visits += w_scale
                         st.value_sum += w_scale * v
@@ -857,13 +903,21 @@ class AnytimeISMCTSSearcher:
         level = "L3" if start_as_l3 else "L2"
         upgraded_to_l3 = False
 
+        ally_seats = _extract_ally_seats(views, s, observer_seat, num_seats)
         root_infoset_key = (
             _safe_u64_item(views["infoset_keys"], s) if "infoset_keys" in views else 0
         )
         root_node = InfoSetNode((root_infoset_key, observer_seat))
         root_node.expanded = True
         for sig in legal_sigs:
-            root_node.ensure_action(sig, prior=sig_to_prior.get(sig, 0.0))
+            p_sig = sig_to_prior.get(sig, 0.0)
+            st_r = root_node.ensure_action(sig, prior=p_sig)
+            if sig in sig_to_q and p_sig > 0.0:
+                # Lightweight Bayesian prior pseudo-count anchoring search to backbone Q-head
+                init_v = 2.0 * p_sig
+                st_r.visits += init_v
+                st_r.value_sum += init_v * math.tanh(sig_to_q[sig])
+                root_node.total_visits += init_v
         infoset_table: dict[tuple[int, int], InfoSetNode] = {root_node.key: root_node}
 
         root_ugst = env.save_slot(s)
@@ -892,6 +946,7 @@ class AnytimeISMCTSSearcher:
             root_ugst=root_ugst,
             z_root=z_root,
             observer_seat=observer_seat,
+            ally_seats=ally_seats,
             num_seats=num_seats,
             unit_stake=unit_stake,
             soft_deadline=soft_deadline,
@@ -942,6 +997,7 @@ class AnytimeISMCTSSearcher:
                 root_ugst=root_ugst,
                 z_root=z_root,
                 observer_seat=observer_seat,
+                ally_seats=ally_seats,
                 num_seats=num_seats,
                 unit_stake=unit_stake,
                 soft_deadline=l3_deadline,
