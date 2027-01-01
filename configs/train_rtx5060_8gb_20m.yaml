@@ -1,19 +1,20 @@
 # UniGameAI Consumer 8GB Single-GPU Production Training Config (~21.26M base UniCardLM)
 # Validated on NVIDIA GeForce RTX 5060 (8 GiB VRAM, Blackwell sm_120, CUDA 12.8/13.5):
-#   - BF16 AMP + gradient_checkpointing=true + minibatch=32 x grad_accum=2 (effective batch=64)
-#   - Full max_seq_len=2048 context fits comfortably in ~3.06 GiB peak allocated / ~3.53 GiB reserved VRAM.
+#   - BF16 AMP + gradient_checkpointing=true + compile_blocks=true + fused AdamW
+#   - minibatch=32 x grad_accum=2 (effective batch=64), head-and-tail locked seq=1024
+#   - Fits comfortably in < 3.5 GiB VRAM while saturating RTX 5060 TensorCores.
 
 model:
   preset: base
   overrides:
-    max_seq_len: 2048
+    max_seq_len: 1024
     policy_top_k: 16
     gradient_checkpointing: true
   fast_leaf: {}
 
 env:
   batch_size: 64
-  max_seq_len: 2048
+  max_seq_len: 1024
   max_actions: 256
   split_sub_batches: true
   permute_symmetry: true
@@ -34,7 +35,7 @@ rnad:
   vtrace_rho_bar: 1.0
   vtrace_c_bar: 1.0
   neurd_clip: 2.0
-  entropy_coef: 0.01
+  entropy_coef: 0.02
   reg_sync_interval: 400
   value_loss_coef: 1.0
   policy_loss_coef: 1.0
@@ -78,9 +79,10 @@ optim:
   amp: bf16
   device: auto
   prefill_steps: 32
-  rollout_steps_per_update: 2
+  rollout_steps_per_update: 1
   replay_capacity: 8192
   minibatch_size: 32
+  compile_blocks: true
 
 checkpoint:
   out_dir: .tmp/scratch/run_rtx5060_8gb_20m

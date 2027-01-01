@@ -315,13 +315,24 @@ class OpponentLeague:
 
         is_learner_mask = torch.tensor(is_learner_list, device=self.device, dtype=torch.bool)
 
+        # Trim `obs_tokens` to this batch's actual max valid length (padded to multiple of 64 for
+        # TensorCore & torch.compile shape reuse) so early/mid-game rollouts skip wasted tail compute.
+        fwd_batch: Mapping[str, torch.Tensor] = batch
+        if "obs_tokens" in batch and "obs_lens" in batch:
+            seq_cap = int(batch["obs_tokens"].shape[1])
+            max_ol = int(safe_to_long(batch["obs_lens"].detach().cpu()).max().item()) if b > 0 else 1
+            trimmed_len = min(seq_cap, max(64, ((max(1, max_ol) + 63) // 64) * 64))
+            if trimmed_len < seq_cap:
+                fwd_batch = dict(batch)
+                fwd_batch["obs_tokens"] = batch["obs_tokens"][:, :trimmed_len]
+
         # Forward main_model & reg_model (skip NTP and Belief during rollout for high throughput)
         use_amp = amp_dtype is not None and self.device.type == "cuda"
         with torch.amp.autocast(
             device_type=self.device.type, dtype=amp_dtype, enabled=use_amp
         ):
             main_out = raw_main.forward(
-                batch,
+                fwd_batch,
                 compute_ntp=False,
                 compute_belief=False,
                 compute_value=True,
@@ -329,7 +340,7 @@ class OpponentLeague:
                 top_k=top_k,
             )
             reg_out = self.reg_model.forward(
-                batch,
+                fwd_batch,
                 compute_ntp=False,
                 compute_belief=False,
                 compute_value=False,
@@ -425,7 +436,7 @@ class OpponentLeague:
                 )
             else:
                 snap_model = self._get_snapshot_model(s_idx)
-                sub_batch = _slice_batch_indices(batch, rows, self.device)
+                sub_batch = _slice_batch_indices(fwd_batch, rows, self.device)
                 with torch.amp.autocast(
                     device_type=self.device.type, dtype=amp_dtype, enabled=use_amp
                 ):

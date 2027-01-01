@@ -481,14 +481,23 @@ def compute_rnad_step_losses(
             log_ratio = (pi_logp.detach() - mu_lp).clamp(-10.0, 10.0)
             rho = torch.clamp(torch.exp(log_ratio), max=float(vtrace_rho_bar))
 
-            # R-NaD regularized advantage normalized by unit_stakes so clipping is scale-invariant
-            kl_action = (pi_logp.detach() - reg_lp).clamp(-20.0, 20.0)
+            # `adv_in` already incorporates the per-seat R-NaD reward transform
+            # `r_tilde = r - eta * stake * (log_pi_rollout - log_reg)` from EpisodeTrajectoryBuffer.
+            # Normalize by `unit_stakes` so NeuRD clipping is scale-invariant across games.
             norm_adv = adv_in / stakes.clamp(min=1.0)
-            rnad_adv = norm_adv - float(eta) * kl_action
-            clipped_adv = rnad_adv.clamp(-float(neurd_clip), float(neurd_clip))
+            clipped_adv = norm_adv.clamp(-float(neurd_clip), float(neurd_clip))
+
+            # Non-negative Schulman KL3 unbiased estimator for KL(pi_theta || pi_reg) >= 0
+            log_r_reg = (reg_lp - pi_logp.detach()).clamp(-10.0, 10.0)
+            kl3 = (torch.exp(log_r_reg) - 1.0) - log_r_reg
 
             mean_rho = float(rho[active_pol].mean().item())
-            mean_kl_reg = float(kl_action[active_pol].mean().item())
+            mean_kl_reg = float(kl3[active_pol].mean().item())
+
+        # Smooth non-negative KL anchor keeping current policy tethered to `reg_model` on replay
+        log_r_diff = (reg_lp - pi_logp).clamp(-10.0, 10.0)
+        kl_anchor = (torch.exp(log_r_diff.detach()) - 1.0) * (-log_r_diff)
+        loss_kl_reg = 0.05 * float(eta) * kl_anchor[active_pol].mean()
 
         # NeuRD-style zero-mean thresholded logit update + exact log-policy gradient:
         # Center valid Stage-2 logits per state so updates are shift-invariant, and apply
@@ -544,6 +553,7 @@ def compute_rnad_step_losses(
         loss_policy = (
             loss_pg
             + loss_ent
+            + loss_kl_reg
             + float(stage1_aux_coef) * loss_stage1_aux
             + float(q_value_loss_coef) * loss_q_head
         )

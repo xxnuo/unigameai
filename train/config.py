@@ -184,6 +184,7 @@ class OptimConfig:
     rollout_steps_per_update: int = 1
     replay_capacity: int = 4096
     minibatch_size: int = 32
+    compile_blocks: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.betas, (list, tuple)):

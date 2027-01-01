@@ -221,6 +221,7 @@ class UniCardTrainer:
         torch.manual_seed(self.seed)
         if self.device.type == "cuda":
             torch.cuda.manual_seed_all(self.seed)
+            torch.set_float32_matmul_precision("high")
 
         # Build models (`UniCardLM` + `<0.4M FastLeafHead`)
         self.lm_config = config.build_model_config()
@@ -239,14 +240,16 @@ class UniCardTrainer:
             self.model = self.raw_model
             self.fast_leaf = self.raw_fast_leaf
 
-        # Optimizer, cosine warmup scheduler, and optional FP16 GradScaler
+        # Optimizer (fused CUDA AdamW when available), cosine warmup scheduler, and optional FP16 GradScaler
         self._all_params = list(self.raw_model.parameters()) + list(self.raw_fast_leaf.parameters())
-        self.optimizer = torch.optim.AdamW(
-            self._all_params,
-            lr=config.optim.lr,
-            betas=config.optim.betas,
-            weight_decay=config.optim.weight_decay,
-        )
+        adamw_kwargs: dict[str, Any] = {
+            "lr": config.optim.lr,
+            "betas": config.optim.betas,
+            "weight_decay": config.optim.weight_decay,
+        }
+        if self.device.type == "cuda":
+            adamw_kwargs["fused"] = True
+        self.optimizer = torch.optim.AdamW(self._all_params, **adamw_kwargs)
         self.scheduler = _build_cosine_warmup_scheduler(
             self.optimizer,
             warmup_steps=config.optim.warmup_steps,
@@ -265,6 +268,13 @@ class UniCardTrainer:
             device=self.device,
             seed=self.seed + 31,
         )
+
+        # Optional in-place Triton block compilation on CUDA (preserves exact state_dict keys)
+        if config.optim.compile_blocks and self.device.type == "cuda":
+            for blk in self.raw_model.blocks:
+                blk.compile(dynamic=True)
+            for blk in self.league.reg_model.blocks:
+                blk.compile(dynamic=True)
 
         # Replay pool & trajectory buffer
         self.sample_pool = TrainingSamplePool(capacity=config.optim.replay_capacity)
