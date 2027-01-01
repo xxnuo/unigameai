@@ -487,17 +487,19 @@ def compute_rnad_step_losses(
             norm_adv = adv_in / stakes.clamp(min=1.0)
             clipped_adv = norm_adv.clamp(-float(neurd_clip), float(neurd_clip))
 
-            # Non-negative Schulman KL3 unbiased estimator for KL(pi_theta || pi_reg) >= 0
-            log_r_reg = (reg_lp - pi_logp.detach()).clamp(-10.0, 10.0)
-            kl3 = (torch.exp(log_r_reg) - 1.0) - log_r_reg
+            # Bounded non-negative quadratic log-ratio divergence `0.5 * (log pi - log pi_reg)^2 >= 0`
+            # (second-order exact Taylor approximation of KL(pi || pi_reg) without exp(+10) outliers)
+            log_diff_det = (pi_logp.detach() - reg_lp).clamp(-10.0, 10.0)
+            kl_quad = 0.5 * log_diff_det.pow(2)
 
             mean_rho = float(rho[active_pol].mean().item())
-            mean_kl_reg = float(kl3[active_pol].mean().item())
+            mean_kl_reg = float(kl_quad[active_pol].mean().item())
 
-        # Smooth non-negative KL anchor keeping current policy tethered to `reg_model` on replay
-        log_r_diff = (reg_lp - pi_logp).clamp(-10.0, 10.0)
-        kl_anchor = (torch.exp(log_r_diff.detach()) - 1.0) * (-log_r_diff)
-        loss_kl_reg = 0.05 * float(eta) * kl_anchor[active_pol].mean()
+        # Strictly non-negative, bounded-gradient Huber/Smooth-L1 tether toward `reg_model`
+        kl_tether = F.smooth_l1_loss(
+            pi_logp[active_pol], reg_lp[active_pol].detach(), beta=1.0
+        )
+        loss_kl_reg = 0.1 * float(eta) * kl_tether
 
         # NeuRD-style zero-mean thresholded logit update + exact log-policy gradient:
         # Center valid Stage-2 logits per state so updates are shift-invariant, and apply
