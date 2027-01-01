@@ -579,6 +579,20 @@ class UniCardTrainer:
         self.global_step = int(ckpt.get("step", 0))
         return self.global_step
 
+    def load_weights_only(self, checkpoint_path: str | Path) -> int:
+        """Warm-starts `UniCardLM`, `FastLeafHead`, and `reg_model` weights from a checkpoint
+        while keeping a fresh optimizer, LR schedule, and `global_step = 0`."""
+        p = Path(checkpoint_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {p}")
+        ckpt = torch.load(p, map_location="cpu", weights_only=False)
+        self.raw_model.load_state_dict(ckpt["model_state_dict"], strict=True)
+        if "fast_leaf_state_dict" in ckpt and ckpt["fast_leaf_state_dict"] is not None:
+            self.raw_fast_leaf.load_state_dict(ckpt["fast_leaf_state_dict"], strict=True)
+        self.league.sync_reg_model(self.raw_model)
+        self.league.add_snapshot(self.raw_model, step=0)
+        return int(ckpt.get("step", 0))
+
     # ------------------------------------------------------------------
     # Single Training Micro-Batch Forward & Four-Term Joint Loss
     # ------------------------------------------------------------------

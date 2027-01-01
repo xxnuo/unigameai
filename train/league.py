@@ -127,11 +127,18 @@ class OpponentLeague:
         self.reg_sync_count += 1
 
     def add_snapshot(self, main_model: UniCardLM, step: int) -> None:
-        """Stores a CPU copy of `main_model.state_dict()` into the historical snapshot pool."""
+        """Stores a compact BF16 CPU copy of `main_model.state_dict()` into the historical pool."""
         if self.config.max_snapshots <= 0:
             return
         raw_main: UniCardLM = main_model.module if hasattr(main_model, "module") else main_model
-        cpu_sd = {k: v.detach().cpu().clone() for k, v in raw_main.state_dict().items()}
+        cpu_sd = {
+            k: (
+                v.detach().cpu().to(torch.bfloat16)
+                if v.is_floating_point()
+                else v.detach().cpu().clone()
+            )
+            for k, v in raw_main.state_dict().items()
+        }
         self.snapshots.append({"step": int(step), "state_dict": cpu_sd})
         self.snapshot_count += 1
         self._loaded_snapshot_idx = -1

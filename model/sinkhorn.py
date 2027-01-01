@@ -27,7 +27,7 @@ def log_domain_sinkhorn(
     eps: float = 1e-8,
     *,
     tol: float = 5e-3,
-    max_extra_iters: int = 10,
+    max_extra_iters: int = 24,
 ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
     """Projects affinity `logits [B, M, C]` onto the transportation polytope with row marginals
     `row_caps [B, M]` and column marginals `col_caps [B, C]`.

@@ -57,6 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_trn = sub.add_parser("train", help="Run production R-NaD + League + Fuzzer training")
     _add_common_args(p_trn)
     p_trn.add_argument("--resume", type=str, default=None, help="Checkpoint path to resume from")
+    p_trn.add_argument(
+        "--init-weights",
+        type=str,
+        default=None,
+        help="Warm-start model/FastLeaf/reg weights from a checkpoint with a fresh LR schedule",
+    )
     p_trn.add_argument("--max-steps", type=int, default=None, help="Optional step cap override")
     p_trn.add_argument("--quiet", action="store_true", help="Suppress periodic console summaries")
 
@@ -91,6 +97,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "train":
+            if getattr(args, "init_weights", None) and not args.resume:
+                trainer.load_weights_only(args.init_weights)
             summary = trainer.train(
                 max_steps=args.max_steps,
                 verbose=not bool(args.quiet),
