@@ -82,7 +82,7 @@ def main() -> int:
         l3_max_sims=512,
     )
     hero_mcts, _ = load_agent_from_checkpoint(
-        args.checkpoint, agent_type="ismcts", device=args.device, budget=budget
+        args.checkpoint, agent_type="ismcts", device=args.device, budget_config=budget
     )
     arena_mcts = EvalArena(
         config=ArenaConfig(episodes_per_rule=1, base_seed=args.seed, hard_timeout_s=1.5)
