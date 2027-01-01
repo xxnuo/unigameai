@@ -646,6 +646,48 @@ class TestRealVMIntegration(unittest.TestCase):
             self.assertLess(root_state["belief_max_col_err"], 1e-2)
             self.assertTrue(torch.isfinite(root_state["seat_utilities"]).all())
 
+    def test_gradient_checkpointing_equivalence_and_fp16_safety(self) -> None:
+        torch.manual_seed(123)
+        m_plain = build_unicard_lm("tiny", gradient_checkpointing=False).train()
+        m_ckpt = build_unicard_lm("tiny", gradient_checkpointing=True).train()
+        m_ckpt.load_state_dict(m_plain.state_dict())
+
+        env = VectorizedUniGameEnv(
+            self.rules["doudizhu_54"],
+            batch_size=4,
+            seed=555,
+            max_seq_len=256,
+            max_actions=64,
+            permute_symmetry=True,
+        )
+        env.encode_all(flags=FUSED_FLAG_ALL)
+        views = env.torch_views()
+
+        out_p = m_plain(views)
+        out_c = m_ckpt(views)
+        self.assertLess(float((out_p.z_root - out_c.z_root).abs().max().item()), 1e-5)
+
+        loss_p = out_p.z_root.pow(2).mean() + out_p.value_logits.pow(2).mean()
+        loss_c = out_c.z_root.pow(2).mean() + out_c.value_logits.pow(2).mean()
+        loss_p.backward()
+        loss_c.backward()
+        max_gdiff = max(
+            float((p1.grad - p2.grad).abs().max().item())
+            for p1, p2 in zip(m_plain.parameters(), m_ckpt.parameters())
+            if p1.grad is not None and p2.grad is not None
+        )
+        self.assertLess(max_gdiff, 1e-4)
+
+        # Verify float16 policy path never overflows c10::Half on masked_fill / full_like
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if dev.type == "cuda":
+            m_half = build_unicard_lm("tiny").to(dev).eval()
+            views_dev = {k: v.to(dev) if isinstance(v, torch.Tensor) else v for k, v in views.items()}
+            with torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=torch.float16):
+                out_fp16 = m_half(views_dev)
+            self.assertTrue(torch.isfinite(out_fp16.stage2_probs).all())
+            self.assertTrue(torch.isfinite(out_fp16.value_logits).all())
+
 
 if __name__ == "__main__":
     unittest.main()

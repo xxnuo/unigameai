@@ -362,6 +362,7 @@ class UniCardLMConfig:
     sinkhorn_iters: int = 5
     sinkhorn_softcap: float = 2.0
     sinkhorn_eps: float = 1e-8
+    gradient_checkpointing: bool = False
     preset_name: Optional[str] = "base"
 
     def __post_init__(self) -> None:

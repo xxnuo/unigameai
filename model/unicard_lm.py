@@ -22,6 +22,7 @@ from typing import Any, Mapping, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .config import (
     ACTION_TOKEN_STRIDE,
@@ -321,20 +322,47 @@ class UniCardLM(nn.Module):
         if self.config.dropout > 0.0 and self.training:
             x = F.dropout(x, p=self.config.dropout, training=True)
 
+        use_ckpt = (
+            bool(self.config.gradient_checkpointing)
+            and self.training
+            and kv_cache is None
+            and not return_cache
+            and torch.is_grad_enabled()
+        )
         new_keys: list[torch.Tensor] = []
         new_values: list[torch.Tensor] = []
         for idx, block in enumerate(self.blocks):
             layer_past = (kv_cache.keys[idx], kv_cache.values[idx]) if kv_cache is not None else None
-            x, new_kv = block(
-                x,
-                self.rope,
-                padding_mask=cur_valid_mask if past_len > 0 else None,
-                kv_past=layer_past,
-                past_valid_mask=past_valid_mask,
-                pos_offset=pos_offset,
-                attn_mask=shared_attn_mask,
-                return_kv=return_cache,
-            )
+            if use_ckpt:
+                def _ckpt_fn(
+                    h_in: torch.Tensor,
+                    _blk: TransformerBlock = block,
+                ) -> torch.Tensor:
+                    h_out, _ = _blk(
+                        h_in,
+                        self.rope,
+                        padding_mask=None,
+                        kv_past=None,
+                        past_valid_mask=None,
+                        pos_offset=pos_offset,
+                        attn_mask=shared_attn_mask,
+                        return_kv=False,
+                    )
+                    return h_out
+
+                x = grad_checkpoint(_ckpt_fn, x, use_reentrant=False)
+                new_kv = None
+            else:
+                x, new_kv = block(
+                    x,
+                    self.rope,
+                    padding_mask=cur_valid_mask if past_len > 0 else None,
+                    kv_past=layer_past,
+                    past_valid_mask=past_valid_mask,
+                    pos_offset=pos_offset,
+                    attn_mask=shared_attn_mask,
+                    return_kv=return_cache,
+                )
             if return_cache and new_kv is not None:
                 new_keys.append(new_kv[0])
                 new_values.append(new_kv[1])
@@ -534,7 +562,8 @@ class UniCardLM(nn.Module):
         s1_q = self.policy_s1_query(z_root)  # [B, D]
         s1_raw = torch.einsum("bd,bad->ba", s1_q, coarse_h) * (1.0 / math.sqrt(self.config.d_model))
 
-        neg_inf_val = torch.tensor(-1e9, device=device, dtype=s1_raw.dtype)
+        neg_fill_scalar = -1e4 if s1_raw.dtype == torch.float16 else -1e9
+        neg_inf_val = torch.tensor(neg_fill_scalar, device=device, dtype=s1_raw.dtype)
         stage1_logits = torch.where(legal_bool, s1_raw, neg_inf_val)
 
         top_s1, top_indices = torch.topk(stage1_logits, k=k, dim=-1)  # [B, K]
@@ -560,10 +589,10 @@ class UniCardLM(nn.Module):
         act_tok_h = self.token_embed(top_toks) + self.policy_act_pos_embed(stride_pos).view(
             1, 1, stride, -1
         )
-        # Masked attention pooling + length-normalized mean pooling
-        pool_scores = self.policy_act_pool_attn(act_tok_h).squeeze(-1)  # [B, K, stride]
+        # Masked attention pooling + length-normalized mean pooling (FP32 softmax for FP16 safety)
+        pool_scores = self.policy_act_pool_attn(act_tok_h).squeeze(-1).float()  # [B, K, stride]
         pool_scores = pool_scores.masked_fill(~tok_mask, -1e9)
-        pool_w = F.softmax(pool_scores.float(), dim=-1).to(dtype)
+        pool_w = F.softmax(pool_scores, dim=-1).to(dtype)
         attn_pooled = (act_tok_h * pool_w.unsqueeze(-1)).sum(dim=2)  # [B, K, D]
 
         tok_mask_f = tok_mask.to(dtype)
@@ -602,10 +631,11 @@ class UniCardLM(nn.Module):
 
         # Compute numerically stable Stage-2 log_probs / probs over valid candidates
         s2_lp_fp32 = F.log_softmax(stage2_logits.float(), dim=-1)
+        lp_neg_fill = -1e4 if dtype == torch.float16 else -1e9
         stage2_log_probs = torch.where(
             top_valid_mask,
             s2_lp_fp32,
-            torch.full_like(s2_lp_fp32, -1e9),
+            torch.full_like(s2_lp_fp32, lp_neg_fill),
         ).to(dtype)
         s2_p_fp32 = torch.where(top_valid_mask, s2_lp_fp32.exp(), torch.zeros_like(s2_lp_fp32))
         s2_p_fp32 = s2_p_fp32 / s2_p_fp32.sum(dim=-1, keepdim=True).clamp(min=1e-12)
@@ -618,7 +648,7 @@ class UniCardLM(nn.Module):
         full_policy_probs.scatter_(1, top_indices, stage2_probs)
 
         full_policy_log_probs = torch.full(
-            (b, a_cap), -1e9, device=device, dtype=stage2_log_probs.dtype
+            (b, a_cap), lp_neg_fill, device=device, dtype=stage2_log_probs.dtype
         )
         full_policy_log_probs.scatter_(1, top_indices, stage2_log_probs)
 
