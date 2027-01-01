@@ -703,12 +703,19 @@ class UniCardLM(nn.Module):
             local_idx = masked_logits.argmax(dim=-1)
         elif mode == "sample":
             temp = max(float(temperature), 1e-6)
-            scaled = torch.where(valid, logits / temp, torch.full_like(logits, -1e9))
+            clean_logits = torch.nan_to_num(logits, nan=0.0, posinf=50.0, neginf=-50.0)
+            scaled = torch.where(valid, clean_logits / temp, torch.full_like(clean_logits, -1e9))
             probs = F.softmax(scaled, dim=-1) * valid.float()
+            probs = torch.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0).clamp(min=0.0)
             row_sum = probs.sum(dim=-1, keepdim=True)
-            # Safe fallback to uniform over valid entries if softmax underflows
+            # Safe fallback guaranteed to have sum == 1.0 even if `valid` is all-False on a row
+            has_any_valid = valid.any(dim=-1, keepdim=True)
             unif = valid.float() / valid.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
-            probs = torch.where(row_sum > 1e-12, probs / row_sum.clamp(min=1e-12), unif)
+            zero_row_fb = torch.zeros_like(unif)
+            zero_row_fb[:, 0] = 1.0
+            safe_fallback = torch.where(has_any_valid, unif, zero_row_fb)
+            probs = torch.where(row_sum > 1e-12, probs / row_sum.clamp(min=1e-12), safe_fallback)
+            probs = torch.where(probs.sum(dim=-1, keepdim=True) > 1e-12, probs, zero_row_fb)
             local_idx = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
         elif mode == "argmax_val_star":
             if outputs.stage2_q_values is None:

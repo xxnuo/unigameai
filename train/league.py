@@ -258,14 +258,28 @@ class OpponentLeague:
         device = stage2_logits.device
         valid = top_valid_mask.to(device=device, dtype=torch.bool)
         temp = max(float(temperature), 1e-4)
+        clean_logits = torch.nan_to_num(
+            stage2_logits.float(), nan=0.0, posinf=50.0, neginf=-50.0
+        )
         scaled = torch.where(
-            valid, stage2_logits.float() / temp, torch.full_like(stage2_logits.float(), -1e9)
+            valid, clean_logits / temp, torch.full_like(clean_logits, -1e9)
         )
         log_probs = F.log_softmax(scaled, dim=-1)
         probs = torch.where(valid, log_probs.exp(), torch.zeros_like(log_probs))
+        probs = torch.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0).clamp(min=0.0)
         row_sum = probs.sum(dim=-1, keepdim=True)
-        unif = valid.float() / valid.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
-        probs = torch.where(row_sum > 1e-12, probs / row_sum.clamp(min=1e-12), unif)
+
+        # Build a strictly valid non-zero fallback distribution (never all-zero, never NaN)
+        has_any_valid = valid.any(dim=-1, keepdim=True)
+        valid_f = valid.float()
+        unif = valid_f / valid_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        zero_row_fb = torch.zeros_like(unif)
+        zero_row_fb[:, 0] = 1.0
+        safe_fallback = torch.where(has_any_valid, unif, zero_row_fb)
+
+        probs = torch.where(row_sum > 1e-12, probs / row_sum.clamp(min=1e-12), safe_fallback)
+        probs = torch.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0).clamp(min=0.0)
+        probs = torch.where(probs.sum(dim=-1, keepdim=True) > 1e-12, probs, zero_row_fb)
 
         local_idx = torch.multinomial(probs, num_samples=1).squeeze(-1)
         chosen = top_indices.gather(1, local_idx.unsqueeze(-1)).squeeze(-1)
