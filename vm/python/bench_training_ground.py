@@ -362,20 +362,43 @@ def _bench_stage12_sync_vs_async_one(
     full_b = env.batch_size
     total_env_steps = measure_full_batches * full_b
 
-    # 1. Sync fused path
+    # 1. Sync fused path (on CUDA, includes synchronous H2D transfer before model forward)
+    model_dev = next(model.parameters()).device
+    sync_use_cuda = model_dev.type == "cuda"
+    _SYNC_MODEL_KEYS = (
+        "obs_tokens",
+        "obs_lens",
+        "leaf_features",
+        "action_macro_buckets",
+        "action_declared_keys",
+        "action_tokens",
+        "action_token_lens",
+        "legal_mask",
+    )
+
+    def _to_sync_batch(cpu_views: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        if not sync_use_cuda:
+            return cpu_views
+        return {k: cpu_views[k].to(model_dev, non_blocking=False) for k in _SYNC_MODEL_KEYS}
+
     env.reset(seed=20261231)
     env.encode_all(flags=FUSED_FLAG_ALL)
     views = env.torch_views()
     for _ in range(warmup_full_batches):
-        acts = model(views)
+        acts = model(_to_sync_batch(views))
         env.step_and_encode(acts, auto_reset=True, flags=FUSED_FLAG_ALL)
+    if sync_use_cuda:
+        torch.cuda.synchronize()
 
     sync_vm_s = 0.0
     sync_model_s = 0.0
     t_sync0 = time.perf_counter()
     for _ in range(measure_full_batches):
         t0 = time.perf_counter()
-        acts = model(views)
+        dev_views = _to_sync_batch(views)
+        acts = model(dev_views)
+        if sync_use_cuda:
+            torch.cuda.synchronize()
         t1 = time.perf_counter()
         env.step_and_encode(acts, auto_reset=True, flags=FUSED_FLAG_ALL)
         t2 = time.perf_counter()
@@ -420,7 +443,7 @@ def _bench_stage12_sync_vs_async_one(
                 async_vm_wait_s += t2 - t1
             async_total_s = time.perf_counter() - t_async0
         finally:
-            model.to("cpu")
+            model.to(model_dev)
 
     sync_sps = total_env_steps / max(sync_total_s, 1e-9)
     async_sps = total_env_steps / max(async_total_s, 1e-9)
