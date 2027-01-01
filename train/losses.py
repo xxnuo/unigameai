@@ -481,11 +481,20 @@ def compute_rnad_step_losses(
             log_ratio = (pi_logp.detach() - mu_lp).clamp(-10.0, 10.0)
             rho = torch.clamp(torch.exp(log_ratio), max=float(vtrace_rho_bar))
 
-            # `adv_in` already incorporates the per-seat R-NaD reward transform
-            # `r_tilde = r - eta * stake * (log_pi_rollout - log_reg)` from EpisodeTrajectoryBuffer.
-            # Normalize by `unit_stakes` so NeuRD clipping is scale-invariant across games.
+            # `adv_in` already incorporates the per-seat R-NaD reward transform from trajectory backfill.
+            # Apply scale-invariant `symlog` compression across heterogeneous 1..4000 payoff games,
+            # then zero-mean / unit-std normalize across active learner steps so multiplayer N>=3
+            # skewed payoff distributions never create a systematic negative-bias collapse when clipped.
             norm_adv = adv_in / stakes.clamp(min=1.0)
-            clipped_adv = norm_adv.clamp(-float(neurd_clip), float(neurd_clip))
+            sym_adv = torch.sign(norm_adv) * torch.log1p(norm_adv.abs())
+            if n_active_pol > 1:
+                act_sym = sym_adv[active_pol]
+                adv_mean = act_sym.mean()
+                adv_std = act_sym.std(unbiased=False).clamp(min=1e-4)
+                std_adv = (sym_adv - adv_mean) / adv_std
+            else:
+                std_adv = sym_adv
+            clipped_adv = std_adv.clamp(-float(neurd_clip), float(neurd_clip))
 
             # Bounded non-negative quadratic log-ratio divergence `0.5 * (log pi - log pi_reg)^2 >= 0`
             # (second-order exact Taylor approximation of KL(pi || pi_reg) without exp(+10) outliers)

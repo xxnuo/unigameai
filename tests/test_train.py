@@ -298,6 +298,35 @@ class TestRNaDLossesAndVTrace(unittest.TestCase):
             0.0,
         )
 
+    def test_symlog_zero_mean_advantage_prevents_multiplayer_negative_bias_collapse(self) -> None:
+        torch.manual_seed(7)
+        cfg = UniCardLMConfig.from_preset("tiny", max_seq_len=64, policy_top_k=8)
+        model = UniCardLM(cfg)
+        # 4-player skewed payoff: 1 winner (+4000), 3 losers (-1333)
+        recs = [
+            _make_dummy_record(is_learner=True, chosen_action=i, reg_log_prob=-8.0)
+            for i in range(4)
+        ]
+        batch = collate_transitions(recs)
+        out = model(batch, compute_ntp=False, compute_belief=False, compute_value=True, compute_policy=True)
+        skewed_adv = torch.tensor([4000.0, -1333.0, -1333.0, -1334.0], dtype=torch.float32)
+        res = compute_rnad_step_losses(
+            out,
+            chosen_actions=batch["chosen_actions"],
+            behavior_log_probs=batch["behavior_log_probs"],
+            reg_action_log_probs=batch["reg_log_probs"],
+            advantages=skewed_adv,
+            value_targets_rel=batch["value_targets_rel"],
+            rule_num_seats=batch["rule_num_seats"],
+            unit_stakes=batch["unit_stakes"],
+            is_learner_mask=batch["is_learner_mask"],
+        )
+        self.assertTrue(torch.isfinite(res["loss_policy"]))
+        self.assertGreaterEqual(float(res["kl_to_reg"]), 0.0)
+        # Policy loss must stay bounded and never explode negatively despite extreme reg_lp gap
+        self.assertGreater(float(res["loss_policy"].item()), -10.0)
+        self.assertLess(float(res["loss_policy"].item()), 50.0)
+
 
 class TestTrajectoryBackfill(unittest.TestCase):
     """Test 3: Normal terminal rotation backfill + TERM_TRUNCATED_MAX_STEPS bootstrap."""
