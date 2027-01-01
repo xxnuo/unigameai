@@ -394,24 +394,33 @@ def _bench_stage12_sync_vs_async_one(
     ) as aenv:
         dev_str = str(aenv.device)
         eff_pin = bool(aenv.pin_memory)
-        batch = aenv.reset_async(seed=20261231)
-        for _ in range(warmup_full_batches * 2):
-            acts = model(batch)
-            batch = aenv.step_async(acts)
+        use_cuda = aenv.device.type == "cuda"
+        model.to(aenv.device)
+        try:
+            batch = aenv.reset_async(seed=20261231)
+            for _ in range(warmup_full_batches * 2):
+                acts = model(batch)
+                batch = aenv.step_async(acts)
+            if use_cuda:
+                torch.cuda.synchronize()
 
-        async_vm_wait_s = 0.0
-        async_model_s = 0.0
-        t_async0 = time.perf_counter()
-        for _ in range(measure_full_batches * 2):
-            t0 = time.perf_counter()
-            acts = model(batch)
-            t1 = time.perf_counter()
-            aenv.submit_actions_async(acts)
-            batch = aenv.recv_next_batch()
-            t2 = time.perf_counter()
-            async_model_s += t1 - t0
-            async_vm_wait_s += t2 - t1
-        async_total_s = time.perf_counter() - t_async0
+            async_vm_wait_s = 0.0
+            async_model_s = 0.0
+            t_async0 = time.perf_counter()
+            for _ in range(measure_full_batches * 2):
+                t0 = time.perf_counter()
+                acts = model(batch)
+                if use_cuda:
+                    torch.cuda.synchronize()
+                t1 = time.perf_counter()
+                aenv.submit_actions_async(acts)
+                batch = aenv.recv_next_batch()
+                t2 = time.perf_counter()
+                async_model_s += t1 - t0
+                async_vm_wait_s += t2 - t1
+            async_total_s = time.perf_counter() - t_async0
+        finally:
+            model.to("cpu")
 
     sync_sps = total_env_steps / max(sync_total_s, 1e-9)
     async_sps = total_env_steps / max(async_total_s, 1e-9)

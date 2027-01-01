@@ -229,6 +229,7 @@ class TestEndToEndTrainingPipeline(unittest.TestCase):
         exact parameter counts, `< 0.22M FastLeafHead`, and memory budget estimates."""
         expectations = [
             ("train_dev_cpu.yaml", "tiny", 1_000_000, 1_500_000, "none", "cpu"),
+            ("train_rtx5060_8gb_20m.yaml", "base", 21_000_000, 21_500_000, "bf16", "auto"),
             ("train_single_gpu_20m.yaml", "base", 21_000_000, 21_500_000, "bf16", "auto"),
             ("train_multi_gpu_30m.yaml", "large", 27_500_000, 28_500_000, "bf16", "auto"),
         ]

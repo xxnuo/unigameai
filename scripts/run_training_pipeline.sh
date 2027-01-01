@@ -5,8 +5,9 @@
 #   dev-cpu         Local CPU end-to-end closed-loop validation (~1.24M tiny UniCardLM,
 #                   includes Fuzzer generation, preflight, offline record, R-NaD train,
 #                   checkpoint resume check, and Zero-Shot IS-MCTS evaluation).
-#   single-gpu      Single-GPU production training (~21.26M base UniCardLM, BF16 AMP,
-#                   CUDA pinned-memory double-buffered VM, 40% live Fuzzer).
+#   single-gpu      Single-GPU production training (~21.26M base UniCardLM, 24GB+ VRAM, BF16 AMP).
+#   single-gpu-8gb  Consumer 8GB single-GPU training (~21.26M base + gradient_checkpointing,
+#                   validated on RTX 5060 8GB at ~3.53 GiB reserved VRAM, full seq=2048).
 #   multi-gpu       Multi-GPU DDP production training (~27.85M large UniCardLM via torchrun).
 #   preflight-only  Check/build VM cdylib, generate/inspect Fuzzer corpora, and run preflight.
 #
@@ -34,7 +35,8 @@ Usage:
 
 Modes:
   dev-cpu          Local CPU full closed-loop pipeline (tiny ~1.24M + resume + Zero-Shot eval)
-  single-gpu       Single-GPU production training (base ~21.26M, BF16 AMP)
+  single-gpu       Single-GPU production training (base ~21.26M, 24GB+ VRAM, BF16 AMP)
+  single-gpu-8gb   Consumer 8GB single-GPU training (base ~21.26M + grad checkpointing, RTX 5060)
   multi-gpu        Multi-GPU DDP production training (large ~27.85M via torchrun)
   preflight-only   Build VM if missing + generate/inspect Fuzzer corpora + run preflight only
 
@@ -68,7 +70,7 @@ case "${1}" in
     usage
     exit 0
     ;;
-  dev-cpu|single-gpu|multi-gpu|preflight-only)
+  dev-cpu|single-gpu|single-gpu-8gb|multi-gpu|preflight-only)
     MODE="${1}"
     shift
     ;;
@@ -124,6 +126,21 @@ case "${MODE}" in
     FUZZER_TRAIN_COUNT=64
     FUZZER_EVAL_COUNT=8
     OFFLINE_STEPS=128
+    EVAL_HARD_TIMEOUT="7.5"
+    EVAL_L2_BUDGET="1.5"
+    EVAL_L3_BUDGET="5.0"
+    EVAL_W_L2=32
+    EVAL_W_L3=64
+    EVAL_L2_MAX_SIMS=4000
+    EVAL_L3_MAX_SIMS=15000
+    EVAL_DEVICE="auto"
+    ;;
+  single-gpu-8gb)
+    CONFIG_PATH="configs/train_rtx5060_8gb_20m.yaml"
+    RUN_DIR=".tmp/scratch/pipeline_rtx5060_8gb_20m"
+    FUZZER_TRAIN_COUNT=32
+    FUZZER_EVAL_COUNT=8
+    OFFLINE_STEPS=64
     EVAL_HARD_TIMEOUT="7.5"
     EVAL_L2_BUDGET="1.5"
     EVAL_L3_BUDGET="5.0"
