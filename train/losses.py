@@ -636,6 +636,22 @@ def compute_rnad_step_losses(
                 else:
                     bc_terms.append(nll_s2.mean())
 
+                # Also supervise Stage-2 Q head on expert moves so ArgmaxVal* & IS-MCTS stay aligned
+                if outputs.stage2_q_values is not None and float(q_value_loss_coef) > 0.0:
+                    q_exp_pred = (
+                        outputs.stage2_q_values.float()[exp_s2]
+                        .gather(1, s2_pos_sub.unsqueeze(1))
+                        .squeeze(1)
+                    )
+                    q_exp_tgt = torch.sign(v_tgt[exp_s2, 0] / stakes[exp_s2]) * torch.log1p(
+                        (v_tgt[exp_s2, 0] / stakes[exp_s2]).abs()
+                    )
+                    loss_q_exp = F.smooth_l1_loss(q_exp_pred, q_exp_tgt.detach())
+                    loss_q_head = (
+                        loss_q_exp if n_active_pol == 0 else 0.5 * (loss_q_head + loss_q_exp)
+                    )
+                    loss_policy = loss_policy + float(q_value_loss_coef) * loss_q_exp
+
             if bc_terms:
                 loss_bc = sum(bc_terms) / float(len(bc_terms))
                 loss_policy = loss_policy + float(expert_bc_coef) * loss_bc

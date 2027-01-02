@@ -598,24 +598,40 @@ class OpponentLeague:
                         r_id = int(rule_idxs_cpu[local_i])
                         if 0 <= r_id < len(rule_names_by_idx):
                             rname = str(rule_names_by_idx[r_id])
+                    # CRITICAL: Only invoke external teachers on rules with a dedicated strong
+                    # teacher! Never feed procedural Fuzzer rules or unrelated canonical games
+                    # (gomoku/uno/blackjack/etc.) to a mismatched climbing heuristic; fall back
+                    # cleanly to `ROLE_MAIN` self-play so Fuzzer & unrelated games stay uncorrupted.
+                    if not self.teacher_registry.has_dedicated_teacher(rname):
+                        is_learner_mask[row_idx] = True
+                        slot_roles[row_idx] = ROLE_MAIN
+                        continue
                     try:
+                        teacher = self.teacher_registry.get_teacher_for_rule(
+                            rname, allow_fallback=False
+                        )
+                        if teacher is None:
+                            is_learner_mask[row_idx] = True
+                            slot_roles[row_idx] = ROLE_MAIN
+                            continue
                         act_id = int(
-                            self.teacher_registry.select_action(rname, teacher_views, local_i)
+                            teacher.select_action(teacher_views, local_i, rule_name=rname)
                         )
                         if (
                             0 <= act_id < max_a_cap
                             and int(legal_mask[row_idx, act_id].item()) > 0
                         ):
                             chosen_actions[row_idx] = act_id
-                            # High-confidence expert behavior log-prob: `is_learner_mask[row_idx]`
-                            # stays False (never pollutes R-NaD PG or KL tether), while
-                            # `is_expert_demo_mask[row_idx] = True` enables pure supervised BC on
-                            # Stage-1 (full legal actions) + Stage-2 Top-K alongside NTP/Belief/Value.
                             behavior_log_probs[row_idx] = -0.1
-                            is_expert_demo_mask[row_idx] = True
+                            # Only enable online BC supervision from teachers proven stronger than
+                            # the baseline (neural DouZero/DanLM & MahjongShanten/ClimbingTrick on
+                            # their matched rules); keep `holdem_equity_expert` as sparring-only.
+                            if teacher.name != "holdem_equity_expert":
+                                is_expert_demo_mask[row_idx] = True
                     except Exception:
                         # Graceful fallback: preserve main_model's guaranteed-legal sampled action
-                        pass
+                        is_learner_mask[row_idx] = True
+                        slot_roles[row_idx] = ROLE_MAIN
 
         # Evaluate exact main policy & reg policy log-probs on the chosen actions
         policy_log_probs = self._gather_action_log_prob(main_out, chosen_actions, num_legal)

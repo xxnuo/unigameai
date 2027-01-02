@@ -227,10 +227,10 @@ class TestTeacherIntegration(unittest.TestCase):
         self.assertEqual(cfg.league.teacher_device, "cpu")
 
         self.assertEqual(cfg.offline.dir, ".tmp/scratch/teacher_demos_17g")
-        self.assertAlmostEqual(cfg.offline.mix_ratio, 0.25)
-        self.assertEqual(cfg.offline.pretrain_steps, 300)
+        self.assertAlmostEqual(cfg.offline.mix_ratio, 0.15)
+        self.assertEqual(cfg.offline.pretrain_steps, 100)
         self.assertAlmostEqual(cfg.env.fuzzer_ratio, 0.30)
-        self.assertAlmostEqual(cfg.losses.expert_bc_coef, 0.6)
+        self.assertAlmostEqual(cfg.losses.expert_bc_coef, 0.35)
 
         self.assertAlmostEqual(cfg.rnad.policy_loss_coef, 1.5)
         self.assertEqual(cfg.rnad.reg_sync_interval, 300)
@@ -290,6 +290,32 @@ class TestTeacherIntegration(unittest.TestCase):
         self.assertLess(float(s1_logits.grad[0, 19].item()), 0.0)
         # Gradient on in-Top-K expert action 2 must also be strictly negative
         self.assertLess(float(s2_logits.grad[1, 2].item()), 0.0)
+
+    def test_dedicated_teacher_guard_protects_fuzzer_and_unrelated_rules(self) -> None:
+        from teachers.registry import ExternalTeacherRegistry
+
+        reg = ExternalTeacherRegistry(device="cpu", enable_neural_teachers=False)
+        for matched in (
+            "doudizhu_54",
+            "doudizhu_huanle_54",
+            "guandan_108",
+            "mahjong_136",
+            "mahjong_sichuan_108",
+            "tractor_108",
+            "texas_holdem_nlh_52",
+        ):
+            self.assertTrue(reg.has_dedicated_teacher(matched), matched)
+            self.assertIsNotNone(reg.get_teacher_for_rule(matched, allow_fallback=False))
+        for unmatched in (
+            "fuzzer_shedding_0001",
+            "0003_betting_showdown_19bfe456753dc380",
+            "gomoku_9x9",
+            "blackjack_52",
+            "uno_108",
+            "",
+        ):
+            self.assertFalse(reg.has_dedicated_teacher(unmatched), unmatched)
+            self.assertIsNone(reg.get_teacher_for_rule(unmatched, allow_fallback=False))
 
 
 if __name__ == "__main__":

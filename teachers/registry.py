@@ -135,12 +135,29 @@ class ExternalTeacherRegistry:
     def register_rule(self, rule_name: str, teacher: ExternalTeacher) -> None:
         self._rule_map[_normalize_rule_name(rule_name)] = teacher
 
-    def get_teacher_for_rule(self, rule_name: str) -> ExternalTeacher:
+    def has_dedicated_teacher(self, rule_name: str) -> bool:
+        """Returns True iff `rule_name` has an explicitly registered strong domain/neural teacher.
+
+        Unregistered games (e.g. procedural Fuzzer variants, gomoku, blackjack, UNO) MUST NOT
+        silently receive a mismatched heuristic fallback during RL sparring or BC supervision.
+        """
+        key = _normalize_rule_name(rule_name)
+        if not key:
+            return False
+        if key in self._rule_map:
+            return True
+        if any(tag in key for tag in ("doudizhu", "guandan", "mahjong", "holdem", "poker_nlh")):
+            return True
+        return False
+
+    def get_teacher_for_rule(
+        self, rule_name: str, *, allow_fallback: bool = True
+    ) -> Optional[ExternalTeacher]:
         key = _normalize_rule_name(rule_name)
         teacher = self._rule_map.get(key)
         if teacher is not None:
             return teacher
-        # Prefix / substring heuristics for procedural or variant rule names
+        # Prefix / substring heuristics for variant rule names of known families
         if "doudizhu" in key:
             return self._rule_map.get("doudizhu_54", self.ddz_heuristic)
         if "guandan" in key:
@@ -149,7 +166,7 @@ class ExternalTeacherRegistry:
             return self._rule_map.get("mahjong_136", self.mahjong_expert)
         if "holdem" in key or "poker_nlh" in key:
             return self._rule_map.get("texas_holdem_nlh_52", self.holdem_expert)
-        return self.climbing_expert
+        return self.climbing_expert if allow_fallback else None
 
     def select_action(
         self,

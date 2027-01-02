@@ -38,6 +38,10 @@ from teachers.registry import ExternalTeacherRegistry
 from train.offline_replay import TrajectoryRecorder
 from train.trajectory import EpisodeTrajectoryBuffer, TransitionRecord
 
+# Default demonstration rules: strictly teachers proven stronger than baseline self-play
+# (5 Huanle Doudizhu variants via DouZero-ResNet, Guandan via DanLM_v1, 2 Mahjong via Shanten
+# expert, Tractor via ClimbingTrick expert). `texas_holdem_nlh_52` is omitted by default because
+# trained UniCardLM already beats `HoldemEquityExpert` 100%, though `--rules` can still include it.
 DEFAULT_DEMO_RULES: tuple[str, ...] = (
     "doudizhu_54",
     "doudizhu_huanle_54",
@@ -47,7 +51,6 @@ DEFAULT_DEMO_RULES: tuple[str, ...] = (
     "guandan_108",
     "mahjong_136",
     "mahjong_sichuan_108",
-    "texas_holdem_nlh_52",
     "tractor_108",
 )
 
