@@ -99,7 +99,8 @@ def _collect_rule_chunk(
     chosen_t = torch.zeros((b,), dtype=torch.long)
     lp_t = torch.full((b,), EXPERT_BEHAVIOR_LOG_PROB, dtype=torch.float32)
     zero_v_t = torch.zeros((b, MAX_SEATS), dtype=torch.float32)
-    learner_t = torch.ones((b,), dtype=torch.bool)
+    learner_t = torch.zeros((b,), dtype=torch.bool)
+    expert_t = torch.ones((b,), dtype=torch.bool)
 
     collected_records: list[TransitionRecord] = []
     rounds_upper = max(1, (target_episodes + b - 1) // b) + 3
@@ -118,6 +119,7 @@ def _collect_rule_chunk(
             reg_log_probs=lp_t,
             seat_expected_values_rel=zero_v_t,
             is_learner_mask=learner_t,
+            is_expert_demo_mask=expert_t,
         )
 
         env.step_and_encode(

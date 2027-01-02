@@ -568,6 +568,7 @@ class OpponentLeague:
 
         # 4. ROLE_TEACHER rows (strictly external routing; `rule_names_by_idx` NEVER enters
         #    UniCardLM, FastLeafHead, or TransitionRecord). Zero overhead when teacher_rows is empty.
+        is_expert_demo_mask = torch.zeros((b,), device=self.device, dtype=torch.bool)
         teacher_rows = [i for i, r in enumerate(slot_roles) if r == ROLE_TEACHER]
         if teacher_rows and self.teacher_registry is not None:
             has_required_views = all(k in batch for k in _TEACHER_VIEW_KEYS)
@@ -606,10 +607,12 @@ class OpponentLeague:
                             and int(legal_mask[row_idx, act_id].item()) > 0
                         ):
                             chosen_actions[row_idx] = act_id
-                            # High-confidence expert behavior log-prob (is_learner_mask[row_idx]
-                            # is False so boss moves never pollute policy gradients, while NTP /
-                            # Belief / Value heads still supervise from expert-driven game states).
+                            # High-confidence expert behavior log-prob: `is_learner_mask[row_idx]`
+                            # stays False (never pollutes R-NaD PG or KL tether), while
+                            # `is_expert_demo_mask[row_idx] = True` enables pure supervised BC on
+                            # Stage-1 (full legal actions) + Stage-2 Top-K alongside NTP/Belief/Value.
                             behavior_log_probs[row_idx] = -0.1
+                            is_expert_demo_mask[row_idx] = True
                     except Exception:
                         # Graceful fallback: preserve main_model's guaranteed-legal sampled action
                         pass
@@ -628,6 +631,7 @@ class OpponentLeague:
             "reg_log_probs": reg_log_probs,
             "seat_expected_values_rel": main_out.seat_utilities.float(),
             "is_learner_mask": is_learner_mask,
+            "is_expert_demo_mask": is_expert_demo_mask,
             "slot_roles": slot_roles,
         }
 

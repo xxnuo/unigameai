@@ -114,6 +114,7 @@ class TransitionRecord:
     reg_log_prob: float
     seat_expected_values_rel: torch.Tensor  # float32 [10]
     is_learner: bool
+    is_expert_demo: bool = False
 
     # Backfilled targets (populated once episode finishes or truncates)
     value_targets_rel: torch.Tensor = field(
@@ -165,6 +166,7 @@ class TransitionRecord:
             "reg_log_prob": float(self.reg_log_prob),
             "seat_expected_values_rel": self.seat_expected_values_rel.cpu(),
             "is_learner": bool(self.is_learner),
+            "is_expert_demo": bool(self.is_expert_demo),
             "value_targets_rel": self.value_targets_rel.cpu(),
             "advantage": float(self.advantage),
             "terminal_flag": int(self.terminal_flag),
@@ -205,6 +207,7 @@ class TransitionRecord:
             reg_log_prob=float(data["reg_log_prob"]),
             seat_expected_values_rel=data["seat_expected_values_rel"],
             is_learner=bool(data["is_learner"]),
+            is_expert_demo=bool(data.get("is_expert_demo", False)),
             value_targets_rel=data["value_targets_rel"],
             advantage=float(data["advantage"]),
             terminal_flag=int(data["terminal_flag"]),
@@ -260,6 +263,7 @@ def collate_transitions(
     policy_log_probs = torch.zeros((b,), dtype=torch.float32)
     reg_log_probs = torch.zeros((b,), dtype=torch.float32)
     is_learner_mask = torch.zeros((b,), dtype=torch.bool)
+    is_expert_demo_mask = torch.zeros((b,), dtype=torch.bool)
 
     value_targets_rel = torch.zeros((b, MAX_SEATS), dtype=torch.float32)
     advantages = torch.zeros((b,), dtype=torch.float32)
@@ -308,6 +312,7 @@ def collate_transitions(
         policy_log_probs[i] = r.policy_log_prob
         reg_log_probs[i] = r.reg_log_prob
         is_learner_mask[i] = r.is_learner
+        is_expert_demo_mask[i] = r.is_expert_demo
 
         value_targets_rel[i] = r.value_targets_rel
         advantages[i] = r.advantage
@@ -351,6 +356,7 @@ def collate_transitions(
         "policy_log_probs": policy_log_probs,
         "reg_log_probs": reg_log_probs,
         "is_learner_mask": is_learner_mask,
+        "is_expert_demo_mask": is_expert_demo_mask,
         "value_targets_rel": value_targets_rel,
         "advantages": advantages,
         "terminal_flags": terminal_flags,
@@ -456,6 +462,7 @@ class EpisodeTrajectoryBuffer:
         reg_log_probs: torch.Tensor,
         seat_expected_values_rel: torch.Tensor,
         is_learner_mask: torch.Tensor,
+        is_expert_demo_mask: Optional[torch.Tensor] = None,
     ) -> None:
         """Captures compact CPU copies of the current decision step into in-flight episode queues."""
         ep_ids = _u64_to_int_list(batch["episode_ids"].detach().cpu())
@@ -500,6 +507,11 @@ class EpisodeTrajectoryBuffer:
         reg_lp_cpu = reg_log_probs.detach().cpu().float()
         v_rel_cpu = seat_expected_values_rel.detach().cpu().float()
         learner_cpu = is_learner_mask.detach().cpu().to(torch.bool)
+        expert_cpu = (
+            is_expert_demo_mask.detach().cpu().to(torch.bool)
+            if is_expert_demo_mask is not None
+            else torch.zeros((b,), dtype=torch.bool)
+        )
 
         for i in range(b):
             ep_id = ep_ids[i]
@@ -543,6 +555,7 @@ class EpisodeTrajectoryBuffer:
                 reg_log_prob=float(reg_lp_cpu[i].item()),
                 seat_expected_values_rel=v_rel_cpu[i].clone(),
                 is_learner=bool(learner_cpu[i].item()),
+                is_expert_demo=bool(expert_cpu[i].item()),
             )
             ep_list.append(rec)
             if len(ep_list) > self.max_episode_steps:

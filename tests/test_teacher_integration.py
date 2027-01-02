@@ -137,7 +137,8 @@ class TestTeacherIntegration(unittest.TestCase):
             self.assertFalse(ds.is_empty)
             self.assertEqual(len(ds), demo_summary["total_transitions"])
             for r in ds.records[:10]:
-                self.assertTrue(r.is_learner)
+                self.assertFalse(r.is_learner)
+                self.assertTrue(r.is_expert_demo)
                 self.assertAlmostEqual(r.behavior_log_prob, EXPERT_BEHAVIOR_LOG_PROB, places=5)
                 self.assertAlmostEqual(r.policy_log_prob, EXPERT_BEHAVIOR_LOG_PROB, places=5)
                 self.assertAlmostEqual(r.reg_log_prob, EXPERT_BEHAVIOR_LOG_PROB, places=5)
@@ -212,7 +213,7 @@ class TestTeacherIntegration(unittest.TestCase):
         self.assertEqual(cfg.optim.amp, "bf16")
 
         self.assertEqual(cfg.env.canonical_games, "all")
-        self.assertAlmostEqual(cfg.env.fuzzer_ratio, 0.50)
+        self.assertAlmostEqual(cfg.env.fuzzer_ratio, 0.30)
         self.assertEqual(cfg.env.fuzzer_pool_size, 64)
         self.assertEqual(cfg.env.fuzzer_swap_interval, 120)
         self.assertEqual(cfg.env.batch_size, 128)
@@ -226,8 +227,10 @@ class TestTeacherIntegration(unittest.TestCase):
         self.assertEqual(cfg.league.teacher_device, "cpu")
 
         self.assertEqual(cfg.offline.dir, ".tmp/scratch/teacher_demos_17g")
-        self.assertAlmostEqual(cfg.offline.mix_ratio, 0.15)
-        self.assertEqual(cfg.offline.pretrain_steps, 200)
+        self.assertAlmostEqual(cfg.offline.mix_ratio, 0.25)
+        self.assertEqual(cfg.offline.pretrain_steps, 300)
+        self.assertAlmostEqual(cfg.env.fuzzer_ratio, 0.30)
+        self.assertAlmostEqual(cfg.losses.expert_bc_coef, 0.6)
 
         self.assertAlmostEqual(cfg.rnad.policy_loss_coef, 1.5)
         self.assertEqual(cfg.rnad.reg_sync_interval, 300)
@@ -240,6 +243,53 @@ class TestTeacherIntegration(unittest.TestCase):
         self.assertGreaterEqual(lm.num_parameters(), 20_000_000)
         self.assertLessEqual(lm.num_parameters(), 25_000_000)
         self.assertLess(fl.num_parameters(), 400_000)
+
+    def test_expert_bc_loss_separates_from_rnad_and_pulls_out_of_topk(self) -> None:
+        from model.unicard_lm import UniCardLMOutput
+        from train.losses import compute_rnad_step_losses
+
+        b, a, k, s = 4, 24, 4, 10
+        # Chosen action `19` is intentionally outside Stage-2 Top-K `[0, 1, 2, 3]`
+        s1_logits = torch.zeros((b, a), dtype=torch.float32, requires_grad=True)
+        s2_logits = torch.zeros((b, k), dtype=torch.float32, requires_grad=True)
+        val_logits = torch.zeros((b, s, 51), dtype=torch.float32, requires_grad=True)
+        top_idx = torch.arange(k, dtype=torch.long).unsqueeze(0).expand(b, k)
+        top_valid = torch.ones((b, k), dtype=torch.bool)
+
+        out = UniCardLMOutput(
+            hidden=torch.zeros((b, 2, 8), dtype=torch.float32),
+            z_root=torch.zeros((b, 8), dtype=torch.float32),
+            value_logits=val_logits,
+            stage1_logits=s1_logits,
+            stage2_logits=s2_logits,
+            top_indices=top_idx,
+            top_valid_mask=top_valid,
+        )
+        chosen = torch.tensor([19, 2, 19, 1], dtype=torch.long)
+        res = compute_rnad_step_losses(
+            out,
+            chosen_actions=chosen,
+            behavior_log_probs=torch.full((b,), -0.05),
+            reg_action_log_probs=torch.full((b,), -0.05),
+            advantages=torch.tensor([-100.0, -50.0, 20.0, -10.0]),
+            value_targets_rel=torch.zeros((b, s)),
+            rule_num_seats=torch.full((b,), 3, dtype=torch.long),
+            unit_stakes=torch.ones((b,)),
+            is_learner_mask=torch.zeros((b,), dtype=torch.bool),
+            is_expert_demo_mask=torch.ones((b,), dtype=torch.bool),
+            expert_bc_coef=0.6,
+            expert_bc_label_smoothing=0.03,
+        )
+        self.assertGreater(float(res["loss_bc"].item()), 0.0)
+        self.assertAlmostEqual(float(res["kl_to_reg"]), 0.0)
+        self.assertAlmostEqual(float(res["expert_fraction"]), 1.0)
+        self.assertAlmostEqual(float(res["learner_fraction"]), 0.0)
+        res["loss_rnad"].backward()
+        assert s1_logits.grad is not None and s2_logits.grad is not None
+        # Gradient on out-of-Top-K expert action 19 must be strictly negative (increases logit)
+        self.assertLess(float(s1_logits.grad[0, 19].item()), 0.0)
+        # Gradient on in-Top-K expert action 2 must also be strictly negative
+        self.assertLess(float(s2_logits.grad[1, 2].item()), 0.0)
 
 
 if __name__ == "__main__":

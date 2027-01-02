@@ -20,7 +20,7 @@ env:
   max_actions: 256
   split_sub_batches: true
   permute_symmetry: true
-  fuzzer_ratio: 0.50
+  fuzzer_ratio: 0.30
   fuzzer_pool_size: 64
   fuzzer_swap_interval: 120
   fuzzer_corpus_dir: .tmp/scratch/fuzzer_train_64
@@ -50,6 +50,8 @@ losses:
   lambda_belief: 1.0
   lambda_leaf: 0.5
   stage1_aux_coef: 0.2
+  expert_bc_coef: 0.6
+  expert_bc_label_smoothing: 0.03
   top_k: 16
 
 league:
@@ -69,16 +71,16 @@ league:
 
 offline:
   dir: .tmp/scratch/teacher_demos_17g
-  mix_ratio: 0.15
-  pretrain_steps: 200
+  mix_ratio: 0.25
+  pretrain_steps: 300
   max_cached_samples: 16384
 
 optim:
-  lr: 3.0e-4
+  lr: 1.5e-4
   min_lr: 3.0e-5
   weight_decay: 1.0e-2
   betas: [0.9, 0.95]
-  warmup_steps: 1000
+  warmup_steps: 300
   total_steps: 100000
   grad_clip_norm: 1.0
   grad_accum_steps: 2

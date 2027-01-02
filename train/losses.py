@@ -374,11 +374,14 @@ def compute_rnad_step_losses(
     vm_target_hi: Optional[torch.Tensor] = None,
     vm_target_hi_weight: Optional[torch.Tensor] = None,
     has_vm_twohot: Optional[torch.Tensor] = None,
+    is_expert_demo_mask: Optional[torch.Tensor] = None,
     eta: float = 0.2,
     vtrace_rho_bar: float = 1.0,
     neurd_clip: float = 2.0,
     entropy_coef: float = 0.01,
     stage1_aux_coef: float = 0.2,
+    expert_bc_coef: float = 0.5,
+    expert_bc_label_smoothing: float = 0.03,
     value_loss_coef: float = 1.0,
     policy_loss_coef: float = 1.0,
     q_value_loss_coef: float = 0.25,
@@ -578,11 +581,71 @@ def compute_rnad_step_losses(
             loss_stage1_aux = -s1_lp.gather(1, acts[in_range].unsqueeze(1)).mean()
             loss_policy = float(stage1_aux_coef) * loss_stage1_aux
 
+    # --- 3. AlphaStar-style Supervised Expert Behavior Cloning (`is_expert_demo_mask`) ---
+    # Strictly separated from R-NaD PG / KL tether: losing-side experts in expert-vs-expert demos
+    # still play master-level moves, so we NEVER apply negative RL advantage or fake reg_lp KL to
+    # them. Instead, full-action Stage-1 CE pulls out-of-Top-K expert moves directly into Top-K,
+    # and Stage-2 CE sharpens exact selection among Top-K candidates.
+    loss_bc = zero_pol
+    n_expert = 0
+    if is_expert_demo_mask is not None and float(expert_bc_coef) > 0.0:
+        expert_mask = (
+            is_expert_demo_mask.to(device=device, dtype=torch.bool).reshape(b) & (~learner_mask)
+        )
+        n_expert = int(expert_mask.sum().item())
+        if n_expert > 0:
+            eps = float(expert_bc_label_smoothing)
+            bc_terms: list[torch.Tensor] = []
+
+            if outputs.stage1_logits is not None:
+                s1_l = outputs.stage1_logits.float()  # [B, A]
+                a_cap = s1_l.shape[1]
+                exp_s1 = expert_mask & (acts >= 0) & (acts < a_cap)
+                if bool(exp_s1.any().item()):
+                    s1_sub = s1_l[exp_s1]
+                    acts_sub = acts[exp_s1]
+                    legal_s1 = s1_sub > -1e3
+                    # Ensure target action itself is never masked out
+                    legal_s1 = legal_s1.scatter(1, acts_sub.unsqueeze(1), True)
+                    s1_safe = torch.where(legal_s1, s1_sub, torch.full_like(s1_sub, -1e9))
+                    s1_logp = F.log_softmax(s1_safe, dim=-1)
+                    nll_s1 = -s1_logp.gather(1, acts_sub.unsqueeze(1)).squeeze(1)
+                    if eps > 0.0:
+                        n_leg = legal_s1.float().sum(dim=-1).clamp(min=1.0)
+                        smooth_s1 = -(
+                            torch.where(legal_s1, s1_logp, torch.zeros_like(s1_logp)).sum(dim=-1)
+                            / n_leg
+                        )
+                        bc_terms.append(((1.0 - eps) * nll_s1 + eps * smooth_s1).mean())
+                    else:
+                        bc_terms.append(nll_s1.mean())
+
+            exp_s2 = expert_mask & in_topk
+            if bool(exp_s2.any().item()):
+                s2_lp_sub = s2_log_probs[exp_s2]
+                s2_val_sub = top_valid[exp_s2]
+                s2_pos_sub = match[exp_s2].to(torch.long).argmax(dim=1)
+                nll_s2 = -s2_lp_sub.gather(1, s2_pos_sub.unsqueeze(1)).squeeze(1)
+                if eps > 0.0:
+                    n_val = s2_val_sub.float().sum(dim=-1).clamp(min=1.0)
+                    smooth_s2 = -(
+                        torch.where(s2_val_sub, s2_lp_sub, torch.zeros_like(s2_lp_sub)).sum(dim=-1)
+                        / n_val
+                    )
+                    bc_terms.append(((1.0 - eps) * nll_s2 + eps * smooth_s2).mean())
+                else:
+                    bc_terms.append(nll_s2.mean())
+
+            if bc_terms:
+                loss_bc = sum(bc_terms) / float(len(bc_terms))
+                loss_policy = loss_policy + float(expert_bc_coef) * loss_bc
+
     loss_rnad = float(policy_loss_coef) * loss_policy + float(value_loss_coef) * loss_value
 
     return {
         "loss_rnad": loss_rnad,
         "loss_policy": loss_policy,
+        "loss_bc": loss_bc,
         "loss_value": loss_value,
         "loss_stage1_aux": loss_stage1_aux,
         "loss_q_head": loss_q_head,
@@ -590,6 +653,7 @@ def compute_rnad_step_losses(
         "kl_to_reg": mean_kl_reg,
         "mean_rho": mean_rho,
         "learner_fraction": float(n_learner) / float(max(1, b)),
+        "expert_fraction": float(n_expert) / float(max(1, b)),
         "active_learner_steps": float(n_active_pol),
     }
 

@@ -111,11 +111,20 @@ class LossConfig:
     lambda_belief: float = 1.0
     lambda_leaf: float = 0.5
     stage1_aux_coef: float = 0.2
+    expert_bc_coef: float = 0.5
+    expert_bc_label_smoothing: float = 0.03
     top_k: int = 16
 
     def __post_init__(self) -> None:
         if self.top_k < 1:
             raise ValueError(f"losses.top_k must be >= 1, got {self.top_k}")
+        if self.expert_bc_coef < 0.0:
+            raise ValueError(f"losses.expert_bc_coef must be >= 0, got {self.expert_bc_coef}")
+        if not (0.0 <= float(self.expert_bc_label_smoothing) < 0.5):
+            raise ValueError(
+                "losses.expert_bc_label_smoothing must be in [0, 0.5), "
+                f"got {self.expert_bc_label_smoothing}"
+            )
 
 
 @dataclass

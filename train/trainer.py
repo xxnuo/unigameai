@@ -668,11 +668,14 @@ class UniCardTrainer:
                 vm_target_hi=train_batch.get("value_bucket_hi"),
                 vm_target_hi_weight=train_batch.get("value_bucket_hi_weight"),
                 has_vm_twohot=train_batch.get("has_vm_twohot"),
+                is_expert_demo_mask=train_batch.get("is_expert_demo_mask"),
                 eta=cfg.rnad.eta,
                 vtrace_rho_bar=cfg.rnad.vtrace_rho_bar,
                 neurd_clip=cfg.rnad.neurd_clip,
                 entropy_coef=cfg.rnad.entropy_coef,
                 stage1_aux_coef=cfg.losses.stage1_aux_coef,
+                expert_bc_coef=cfg.losses.expert_bc_coef,
+                expert_bc_label_smoothing=cfg.losses.expert_bc_label_smoothing,
                 value_loss_coef=cfg.rnad.value_loss_coef,
                 policy_loss_coef=cfg.rnad.policy_loss_coef,
                 q_value_loss_coef=cfg.rnad.q_value_loss_coef,
@@ -696,6 +699,7 @@ class UniCardTrainer:
             "loss_total": float(loss_total.detach().item()),
             "loss_rnad": float(loss_rnad.detach().item()),
             "loss_policy": float(rnad_res["loss_policy"].detach().item()),
+            "loss_bc": float(rnad_res["loss_bc"].detach().item()),
             "loss_value": float(rnad_res["loss_value"].detach().item()),
             "loss_ntp": float(loss_ntp.detach().item()),
             "loss_belief": float(loss_belief.detach().item()),
@@ -704,6 +708,7 @@ class UniCardTrainer:
             "kl_to_reg": float(rnad_res["kl_to_reg"]),
             "mean_rho": float(rnad_res["mean_rho"]),
             "learner_fraction": float(rnad_res["learner_fraction"]),
+            "expert_fraction": float(rnad_res["expert_fraction"]),
             "sinkhorn_row_err": max(
                 float(out.belief_max_row_err), float(bel_m["belief_max_row_err"])
             ),
@@ -923,6 +928,7 @@ class UniCardTrainer:
             reg_log_probs=act_out["reg_log_probs"],
             seat_expected_values_rel=act_out["seat_expected_values_rel"],
             is_learner_mask=act_out["is_learner_mask"],
+            is_expert_demo_mask=act_out.get("is_expert_demo_mask"),
         )
 
         acts_u16 = act_out["chosen_actions"].detach().cpu().to(torch.uint16)
@@ -1205,6 +1211,7 @@ class UniCardTrainer:
                         reg_log_probs=act_out["reg_log_probs"],
                         seat_expected_values_rel=act_out["seat_expected_values_rel"],
                         is_learner_mask=act_out["is_learner_mask"],
+                        is_expert_demo_mask=act_out.get("is_expert_demo_mask"),
                     )
                     acts_u16 = act_out["chosen_actions"].detach().cpu().to(torch.uint16)
                     self.total_env_steps += int(acts_u16.numel())
