@@ -416,7 +416,6 @@ class OpponentLeague:
             slot_snap_idx.append(snap_idx)
             slot_risk_mode.append(risk_mode)
             is_learner_list.append(role == ROLE_MAIN)
-            self.role_step_counts[role] = self.role_step_counts.get(role, 0) + 1
 
         is_learner_mask = torch.tensor(is_learner_list, device=self.device, dtype=torch.bool)
 
@@ -632,6 +631,10 @@ class OpponentLeague:
                         # Graceful fallback: preserve main_model's guaranteed-legal sampled action
                         is_learner_mask[row_idx] = True
                         slot_roles[row_idx] = ROLE_MAIN
+
+        # Count effective per-role steps AFTER dedicated-teacher fallback adjustments
+        for eff_role in slot_roles:
+            self.role_step_counts[eff_role] = self.role_step_counts.get(eff_role, 0) + 1
 
         # Evaluate exact main policy & reg policy log-probs on the chosen actions
         policy_log_probs = self._gather_action_log_prob(main_out, chosen_actions, num_legal)

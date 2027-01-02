@@ -1,9 +1,9 @@
 # UniGameAI Consumer 8GB Single-GPU Production Training Config (~21.26M base UniCardLM)
 # Multi-Model External Boss Sparring + Anti-Overfitting Upgrade (v1.6.0):
-#   - 17 canonical games (incl. 5 Huanle Doudizhu variants) + 50% live Fuzzer (pool=64, swap=120)
+#   - 17 canonical games (incl. 5 Huanle Doudizhu variants) + 30% live Fuzzer (pool=64, swap=120)
 #   - 25% ROLE_TEACHER Boss sparring on CPU (DouZero-ResNet, DanLM_v1, MahjongShanten, HoldemEquity, ClimbingTrick)
-#     — strictly external routing; ZERO Game-ID ever enters UniCardLM / FastLeafHead / replay shards.
-#   - 15% anonymous permute_symmetry=True teacher demo replay mixing + 200-step Stage-1 warm-up.
+#     — strictly external routing via `has_dedicated_teacher()`; ZERO Game-ID ever enters UniCardLM / FastLeafHead / shards.
+#   - 15% anonymous permute_symmetry=True expert demo replay mixing + 100-step Stage-1 warm-up (expert_bc_coef=0.35).
 #   - BF16 AMP + gradient_checkpointing=true + compile_blocks=true + fused AdamW (< 3.5 GiB VRAM on RTX 5060 8GB).
 
 model:

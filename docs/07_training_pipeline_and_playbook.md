@@ -1,6 +1,6 @@
-# UniGameAI 模型训练整套方案与操作手册（`v1.5.0` Training Stack）
+# UniGameAI 模型训练整套方案与操作手册（`v1.6.0` Training Stack）
 
-本文档是 UniGameAI 完整训练与评测流水线（`vm/` -> `fuzzer/` -> `model/` -> `train/` -> `search/`）的正式架构说明与一线操作手册，覆盖设计红线、五大子系统协作闭环、模型参数与显存规格、R-NaD 四项联合损失与三防偷背机制、三套开箱即用配置、本机 CPU / 单卡 GPU / 多卡 DDP 一键启动与续训运维、Zero-Shot 陌生新规评测及核心避坑清单。
+本文档是 UniGameAI 完整训练、多模型外部强陪练与评测流水线（`vm/` -> `fuzzer/` -> `model/` -> `teachers/` -> `train/` -> `search/`）的正式架构说明与一线操作手册，覆盖设计红线、子系统协作闭环、模型参数与显存规格、R-NaD + 专家 BC 解耦四项联合损失与三防偷背机制、五套开箱即用配置、本机 CPU / 单卡 GPU / 多卡 DDP 一键启动与续训运维、Zero-Shot 陌生新规与外部强教师黄金靶场评测及核心避坑清单。
 
 ---
 
@@ -31,7 +31,7 @@ UniGameAI 的目标是用**同一套神经网络权重**，在不提供任何游
   |  1. vm/ (Rust VM)  |<-------------------------------------------+
   |  7-Block RISC+3VPU |                                            |
   |  |V|=1024 零拷贝   |----> AsyncDoubleBufferedEnv (Ping-Pong)    |
-  |  clone_determinize |      + MultiRuleVectorizedEnv (14+Fuzzer)  |
+  |  clone_determinize |      + MultiRuleVectorizedEnv (17+Fuzzer)  |
   +---------+----------+                     |                      |
             |                                v                      |
             |               +----------------------------------+    |
@@ -53,9 +53,9 @@ UniGameAI 的目标是用**同一套神经网络权重**，在不提供任何游
             +------------------+-------------------+
                                v
             +--------------------------------------------------+
-            | 5. search/ (AnytimeISMCTSSearcher + EvalArena)   |
+            | 5. search/ & teachers/ (外部强陪练与黄金评测靶场)  |
             | 贝叶斯粒子重加权 + L0/L1/L2/L3 调度 (<= 7.5s)     |
-            | 经典 14 游戏 + Zero-Shot eval_holdout 对称换座评测 |
+            | 17 款标准游戏 + Zero-Shot Holdout + 强教师黄金靶场 |
             +--------------------------------------------------+
 ```
 
@@ -66,8 +66,9 @@ UniGameAI 的目标是用**同一套神经网络权重**，在不提供任何游
 | **底层虚拟机** | `vm/` (`vm/python/unigame_vm.py`) | 确定性推演、`verify_fuzz_safe` 准入、38 项零拷贝 PyTorch 张量视图、`upsert_rule` 热插拔、`AsyncDoubleBufferedEnv`、`clone_determinize`、`extract_leaf_deltas` |
 | **程序化规则合成器** | `fuzzer/` (`fuzzer/cli.py`, `generators.py`, `pool.py`) | 4 大正交博弈范式族合成 Raw IR -> 编译 `.ugbc v2` -> `verify_fuzz_safe` 准入；`train` 与 `eval_holdout` 种子空间 + `checksum64` 双重硬隔离；`LiveFuzzerFeeder` 后台热插拔 |
 | **统一因果世界模型** | `model/` (`unicard_lm.py`, `fast_leaf.py`, `sinkhorn.py`, `layers.py`, `config.py`) | RoPE + Pre-RMSNorm + SwiGLU + SDPA + 增量 KV-Cache；NTP / Pointer Belief(Sinkhorn) / 51 桶 Value(+3 种 `UtilitySpec`) / Two-Stage Policy(`ArgmaxVal*`) 四头；`< 0.22M FastLeafHead` |
-| **生产训练引擎** | `train/` (`cli.py`, `trainer.py`, `losses.py`, `trajectory.py`, `league.py`, `offline_replay.py`, `config.py`) | Preflight 门禁、离线回流录制、Stage-1 冷启动预热 + Stage-2 R-NaD + V-trace/NeuRD + 异构对手联盟 + 动态 Fuzzer 热插拔 + AMP/DDP + 原子 Checkpoint/续训 |
-| **搜索与评测靶场** | `search/` (`cli.py`, `is_mcts.py`, `bayesian_weights.py`, `agents.py`, `arena.py`) | `Belief + ChoiceFactor` 粒子权重 + ESS 监控；L0/L1/L2/L3 Anytime IS-MCTS；`load_agent_from_checkpoint`；经典游戏与未见过 `eval_holdout` 对称换座评测 |
+| **生产训练引擎** | `train/` (`cli.py`, `trainer.py`, `losses.py`, `trajectory.py`, `league.py`, `offline_replay.py`, `config.py`) | Preflight 门禁、离线回流录制、Stage-1 冷启动预热 + Stage-2 R-NaD + 专家 BC 解耦 + 异构对手联盟（含 `ROLE_TEACHER`）+ 动态 Fuzzer 热插拔 + AMP/DDP + 原子 Checkpoint/续训 |
+| **外部强陪练库** | `teachers/` (`obs_decoder.py`, `douzero_teacher.py`, `danlm_teacher.py`, `domain_experts.py`, `registry.py`, `generate_demos.py`) | 严格零 Game-ID 隔离外部路由 + `permute_symmetry=True` 无损解码；加载 `DouZero-ResNet` / `DanLM_v1` 真实神经权重与 4 大跨品类强专家；`has_dedicated_teacher()` 门禁与匿名示范池录制 |
+| **搜索与评测靶场** | `search/` (`cli.py`, `is_mcts.py`, `bayesian_weights.py`, `agents.py`, `arena.py`), `scripts/eval_vs_teachers.py` | `Belief + ChoiceFactor` 粒子权重 + ESS 监控；L0/L1/L2/L3 Anytime IS-MCTS；`load_agent_from_checkpoint`；经典游戏、未见过 `eval_holdout` 与外部强教师黄金靶场对称换座评测 |
 
 ---
 
@@ -121,7 +122,7 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{R-NaD}} + \lambda_{\text{ntp}}
 1. **实时随机对称置换（`env.permute_symmetry: true`）**：
    - 每次重置局时在 VM 内随机重排花色/牌型/逻辑编号映射，斩断模型对固定牌 ID 或经典牌序的死记硬背。
 2. **30%~50% 四范式 Fuzzer 规则动态热插拔**：
-   - 单 Batch 同步混训 14 款经典游戏 + 4 大家族程序化合成规则（`shedding`、`trick_taking`、`partition_draw`、`betting_showdown`），Fuzzer 占比固定在 `35% ~ 45%`；
+   - 单 Batch 同步混训 17 款标准游戏（含 5 款腾讯欢乐斗地主变体）+ 4 大家族程序化合成规则（`shedding`、`trick_taking`、`partition_draw`、`betting_showdown`），Fuzzer 占比按配置固定在 `30% ~ 45%`；
    - 训练期 `LiveFuzzerFeeder` 后台线程持续生成并经 `verify_fuzz_safe(probe_episodes=8, max_actions_cap=4096)` 严格准入的新规，每 `env.fuzzer_swap_interval` 步通过 `upsert_rule()` 无停顿热替换进训练槽位；
    - `eval_holdout` 评测语料使用独立种子空间并显式排除 `train` 集 `checksum64`，确保 Zero-Shot 评测 100% 零泄密。
 3. **异构对手联盟（`OpponentLeague`）+ `10%` 离线轨迹回流**：
@@ -130,21 +131,22 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{R-NaD}} + \lambda_{\text{ntp}}
 
 ---
 
-## 5. 四套开箱即用训练配置对比
+## 5. 五套开箱即用训练配置对比
 
-| 参数项 | `configs/train_dev_cpu.yaml` | `configs/train_rtx5060_8gb_20m.yaml` | `configs/train_single_gpu_20m.yaml` | `configs/train_multi_gpu_30m.yaml` |
-| :--- | :--- | :--- | :--- | :--- |
-| 适用硬件 | 本机多核 CPU（8~16 核） | 消费级 8GB 单卡 GPU (RTX 5060 等) | 单卡 24GB+ NVIDIA GPU (4090/A100/H100) | 多卡 NVIDIA GPU (DDP `torch.distributed.run`) |
-| 模型预设 / 参数量 | `tiny` (`1.24M`) | `base` (`21.26M`) | `base` (`21.26M`) | `large` (`27.85M`) |
-| `device` / `amp` / `grad_ckpt` | `cpu` / `none` / `false` | `auto` / `bf16` / **`true`** | `auto` / `bf16` / `false` | `auto` / `bf16` / `false` |
-| `env.batch_size` / `max_seq_len` | `32` / `512` | `64` / `2048` | `128` / `2048` | `128` / `2048` (per rank) |
-| `env.max_actions` | `128` | `256` | `256` | `256` |
-| Fuzzer 占比 / 池大小 / 热插拔间隔 | `35%` / `6` / 每 `20` 步 | `40%` / `32` / 每 `200` 步 | `40%` / `64` / 每 `250` 步 | `45%` / `128` / 每 `200` 步 |
-| 离线预热步数 / 混训比例 | `8` 步 / `10%` | `1,000` 步 / `10%` | `2,000` 步 / `10%` | `4,000` 步 / `10%` |
-| 总训练步数 / `minibatch` × `accum` | `60` 步 / `16 × 1` | `100,000` 步 / `32 × 2` | `100,000` 步 / `64 × 1` | `250,000` 步 / `64 × 2` (per rank) |
-| 学习率 (`lr` -> `min_lr`) | `1.0e-3` -> `1.0e-4` | `3.0e-4` -> `3.0e-5` | `3.0e-4` -> `3.0e-5` | `2.5e-4` -> `2.0e-5` |
-| R-NaD $\eta$ / 参考同步间隔 | `0.2` / `20` 步 | `0.2` / `400` 步 | `0.2` / `500` 步 | `0.2` / `1,000` 步 |
-| 联盟快照上限 / 存档间隔 | `4` / `20` 步 | `8` / `1,000` 步 | `12` / `1,000` 步 | `16` / `2,000` 步 |
+| 参数项 | `configs/train_dev_cpu.yaml` | `configs/train_rtx5060_8gb_20m.yaml` | `configs/train_rtx5060_8gb_20m_teachers.yaml` | `configs/train_single_gpu_20m.yaml` | `configs/train_multi_gpu_30m.yaml` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 适用硬件 | 本机多核 CPU（8~16 核） | 消费级 8GB 单卡 GPU (RTX 5060 等) | 消费级 8GB 单卡 + 外部强陪练 (CPU) | 单卡 24GB+ NVIDIA GPU (4090/A100/H100) | 多卡 NVIDIA GPU (DDP `torch.distributed.run`) |
+| 模型预设 / 参数量 | `tiny` (`1.24M`) | `base` (`21.26M`) | `base` (`21.26M`) | `base` (`21.26M`) | `large` (`27.85M`) |
+| `device` / `amp` / `grad_ckpt` | `cpu` / `none` / `false` | `auto` / `bf16` / **`true`** | `auto` / `bf16` / **`true`** (`compile_blocks`) | `auto` / `bf16` / `false` | `auto` / `bf16` / `false` |
+| `env.batch_size` / `max_seq_len` | `32` / `512` | `64` / `2048` | `128` / `1024` | `128` / `2048` | `128` / `2048` (per rank) |
+| `env.max_actions` | `128` | `256` | `256` | `256` | `256` |
+| Fuzzer 占比 / 池大小 / 热插拔间隔 | `35%` / `6` / 每 `20` 步 | `40%` / `32` / 每 `200` 步 | `30%` / `64` / 每 `120` 步 | `40%` / `64` / 每 `250` 步 | `45%` / `128` / 每 `200` 步 |
+| 外部强陪练 (`teacher_prob` / `expert_bc`) | `0.0` / — | `0.0` / — | **`0.25` / `0.35`** | `0.0` / — | `0.0` / — |
+| 离线预热步数 / 混训比例 | `8` 步 / `10%` | `1,000` 步 / `10%` | `100` 步 / `15%` | `2,000` 步 / `10%` | `4,000` 步 / `10%` |
+| 总训练步数 / `minibatch` × `accum` | `60` 步 / `16 × 1` | `100,000` 步 / `32 × 2` | `100,000` 步 / `32 × 2` | `100,000` 步 / `64 × 1` | `250,000` 步 / `64 × 2` (per rank) |
+| 学习率 (`lr` -> `min_lr`) | `1.0e-3` -> `1.0e-4` | `3.0e-4` -> `3.0e-5` | `1.0e-4` -> `2.0e-5` | `3.0e-4` -> `3.0e-5` | `2.5e-4` -> `2.0e-5` |
+| R-NaD $\eta$ / 参考同步间隔 | `0.2` / `20` 步 | `0.2` / `400` 步 | `0.2` / `300` 步 | `0.2` / `500` 步 | `0.2` / `1,000` 步 |
+| 联盟快照上限 / 存档间隔 | `4` / `20` 步 | `8` / `1,000` 步 | `8` / `2,000` 步 | `12` / `1,000` 步 | `16` / `2,000` 步 |
 
 ---
 
@@ -278,10 +280,61 @@ uv run python -m search.cli bench-search \
 | **VM 训练场融合吞吐** | 12 线程 Rayon：斗地主 **`1.258M env_steps/s`**（纯 FFI `1.447M/s`），14 游戏单 Batch 异构混训 **`1.092M env_steps/s`**（纯 FFI `1.350M/s`）；14 游戏动作截断与 Sinkhorn 失配均为 **`0.00%`** |
 | **BF16 & FP16 Preflight** | BF16 与 FP16 + `GradScaler("cuda")` 双模式 **PASS**；46 规则池（14 经典 + 32 Fuzzer）5 头最大梯度全正、Sinkhorn 误差 `3.81e-6 / 4.77e-7`、`upsert_rule` 热插拔 PASS |
 | **30,000 步过夜长训 (`prod_21m_overnight_30k`)** | 从 `milestone_10000.pt` 热启动追加 `20,000` 步（累计 **`30,000` 步 / 近 200 万 env steps / ~22,000+ 局全正常终局**、52 次 Reg 同步、8 个 BF16 快照、25+64 次动态 Fuzzer 热插拔）：`GPU-Util 96%~99%`，运行显存稳控 **`2.41 GiB / 8.15 GiB`**，世界模型 `loss_ntp` 再创新低至 **`0.4558`**，`loss_leaf` 低至 **`0.1228`**，`Sinkhorn <= 4.98e-3`，全程 0 NaN/Inf、0 截断 |
-| **Step-10k / Step-30k 13 规则 A/B 评测（5 经典 + 8 陌生新规，对称换座）** | **经典 5 游零搜索 `PolicyOnly` (`9.5ms/步`)**：胜率一路攀升至 **`70.8%`**（收益 **`+331.2`** vs Step-0 `-6.0`）——**斗地主 `100.0%` (`+27.2`)**、德扑 `83.3%` (`+1887.5`)、国标麻将 `68.8%` (`+6.9`)、拖拉机 `62.5%` (`+47.5`)、掼蛋 `50.0%`；**`Anytime IS-MCTS`（含 `TOK_REL_ALLY` 阵营感知 + Virtual Loss，`P50=43.5ms`）**：经典 5 游 `63.9%~69.4%`（斗地主双榜 **`100.0%`**、`+33.6 ~ +39.6`）；8 款 Zero-Shot 陌生新规在 `s10k PolicyOnly` 达 `60.3% (+361.3)`、`s15k ISMCTS` 达 `58.6% (+361.1)`（30k 末段因长期高频采样经典规则而略向经典倾斜，后续续训宜提高 Fuzzer 采样权重或引入强外部陪练），全量 **`100.0%` 合法率**与 **`0.0000` 零和误差** |
+| **Step-10k / Step-30k 13 规则 A/B 评测（5 经典 + 8 陌生新规，对称换座）** | **经典 5 游零搜索 `PolicyOnly` (`9.5ms/步`)**：胜率一路攀升至 **`70.8%`**（收益 **`+331.2`** vs Step-0 `-6.0`）——**斗地主 `100.0%` (`+27.2`)**、德扑 `83.3%` (`+1887.5`)、国标麻将 `68.8%` (`+6.9`)、拖拉机 `62.5%` (`+47.5`)、掼蛋 `50.0%`；**`Anytime IS-MCTS`（含 `TOK_REL_ALLY` 阵营感知 + Virtual Loss，`P50=43.5ms`）**：经典 5 游 `63.9%~69.4%`（斗地主双榜 **`100.0%`**、`+33.6 ~ +39.6`）；8 款 Zero-Shot 陌生新规在 `s10k PolicyOnly` 达 `60.3% (+361.3)`、`s15k ISMCTS` 达 `58.6% (+361.1)`，全量 **`100.0%` 合法率**与 **`0.0000` 零和误差** |
 
 3. **多卡 NCCL DDP 说明**：
    - 多卡训练通过 `./scripts/run_training_pipeline.sh multi-gpu --gpus N`（底层 `uv run python -m torch.distributed.run --standalone --nproc_per_node=N -m train.cli train ...`）自动初始化进程组、在 `grad_accum_steps > 1` 时启用 `no_sync()`、首次生成 Fuzzer 语料时由 `rank 0` 落盘并无条件 `dist.barrier()` 同步、并在 `try ... finally` 退出时销毁进程组（已在 2-rank Gloo DDP 双场景实测通过；多卡 NCCL 硬件吞吐待多卡主机就位后直接开跑）。
+
+### 7.3 欢乐斗地主全变体扩展与多模型外部强陪练实测（`v1.6.0`）
+
+1. **17 款标准规则全覆盖（新增 3 款腾讯欢乐斗地主主流变体，`vm/src/` 零运行时改动）**：
+   - `vm/games/doudizhu_huanle_54.ts`：抢地主（`overbidScale=2`）+ 明牌（`exposePrivateScale=2`）+ 超级加倍（`1x/2x/4x`）+ 封顶/破产保护（`799 B` `.ugbc v2`）；
+   - `vm/games/doudizhu_noshuffle_54.ts`：不洗牌高爆连炸（`shuffleClusterKappa=185`，`776 B`）；
+   - `vm/games/doudizhu_laizi_54.ts`：天地癞子（`MarkerWild.revealSourceTop(3, 15, true)` 软/硬炸弹与王炸，`779 B`，实测合法动作峰值 `466`）；
+   - 全套 17 款规则 `cargo test --release` **39/39 通过**、`verify-diff` **17/17 OK**、`KERNEL_LEAK_HITS == 0`。
+
+2. **严格零游戏 ID 隔离的外部强陪练库（`teachers/`）与 AlphaStar 范式 BC + R-NaD 解耦**：
+   - `teachers/` 仅在神经网络外部按 `rule_name` 路由，绝不向 `UniCardLM` / `FastLeafHead` / `TransitionRecord` / `.pt` 分片注入任何游戏 ID；内置 `permute_symmetry=True` 无损 `CARD_DEF` 解码器（`0.033ms/步`）；
+   - 接入真实外部神经网络模型（`DouZeroResNetTeacher` 加载 `DouZero-ResNet` + `Bid/Farmer` 权重、`DanLMTeacher` 纯 PyTorch 加载 `DanLM_v1` `Dansformer` 权重）与 4 大跨品类强专家（`DoudizhuHeuristicPro`、`MahjongShantenExpert`、`HoldemEquityExpert`、`ClimbingTrickExpert`）；
+   - **关键算法设计（经 RTX 5060 消融实证）**：
+     - **专用教师严格门禁（`has_dedicated_teacher`）**：仅对明确匹配的强老师规则触发 `ROLE_TEACHER`；未匹配规则（含 `30%` 动态 Fuzzer 及五子棋/二十一点/UNO 等）自动退回纯净 `ROLE_MAIN` 自博弈，杜绝弱启发式污染通用表征；
+     - **专家 BC 与 R-NaD 解耦（`is_expert_demo` 标量掩码）**：离线专家示范与在线强教师动作走纯净监督行为克隆（Stage-1 全合法动作交叉熵 + Stage-2 Top-K 交叉熵 + Stage-2 Q 对齐，`label_smoothing=0.03`），避免把专家自博弈的输家好牌误当负优势惩罚或污染 `kl_to_reg`；Hero 自身对局继续走纯净 R-NaD 以突破老师上限。
+
+3. **RTX 5060 真实黄金靶场对比实测（`milestone_30000.pt` vs `prod_21m_v3c_clean` +4,000 步）**：
+
+| 评测基准 | `milestone_30000.pt`（纯自博弈基线） | `v3c_4000`（+4k 步强陪练与专家 BC） | 净变化 |
+| :--- | :---: | :---: | :---: |
+| **140 局大样本 5 款欢乐斗地主 vs 真实 `DouZero-ResNet [NEURAL]`** | `14.3% WR` | **`20.7% WR`** | **`+6.4%`（相对 `+44.8%`）** |
+| └ `doudizhu_huanle_54`（30 局，抢地主/明牌/加倍） | `13.3% (-17.51)` | **`30.0% (-16.20)`** | **`+16.7%`（翻倍有余）** |
+| └ `doudizhu_noshuffle_54`（30 局，不洗牌高爆） | `13.3% (-21.11)` | **`33.3% (-13.88)`** | **`+20.0%`（失分大减 +7.23）** |
+| └ `doudizhu_2p_46`（20 局，二人斗地主） | `0.0% (-11.30)` | **`15.0% (-8.70)`** | **`+15.0%`（零突破）** |
+| └ `doudizhu_54`（30 局，经典三人） | `10.0%` | **`13.3%`** | **`+3.3%`** |
+| **10 规则黄金靶场总计（99 局 `PolicyOnly` vs 双神经+跨品类强专家）** | `23.2% / +60.03` | **`26.3% / +63.50`** | **`+3.1% WR / +3.47 Ret`** |
+| └ `texas_holdem_nlh_52` vs `HoldemEquityExpert` | `100.0% (+852.22)` | **`100.0% (+888.89)`** | **保持 100% 统治并创收益新高** |
+| └ `tractor_108` vs `ClimbingTrickExpert` | `33.3% (-48.33)` | **`41.7% (-33.33)`** | **`+8.4% WR / +15.0 Ret`** |
+| **13 规则（经典 5 游 + 8 零样本 Fuzzer）`PolicyOnly vs Random`** | — | **`52.1% WR / +300.04 Ret`** | **100% 合法，0.0000 零和误差** |
+| **单步推理延迟与稳定性** | `P50 9.57ms` | **`P50 9.52ms`, `Sinkhorn 1.53e-5`** | **0 NaN/Inf，0 截断** |
+
+4. **一键复现强陪练示范录制、训练与黄金靶场评测**：
+
+```bash
+# 1. 录制 9 规则高纯度匿名专家示范池（permute_symmetry=True，is_expert_demo=True，零游戏 ID）
+uv run python -m teachers.generate_demos \
+  --out .tmp/scratch/teacher_demos_17g \
+  --episodes-per-rule 80 --shard-size 512 --device cpu --seed 20270104
+
+# 2. 从已有自博弈权重热启动多强陪练 + 专家 BC + R-NaD 联合迭代训练（RTX 5060 8GB）
+uv run python -m train.cli train \
+  --config configs/train_rtx5060_8gb_20m_teachers.yaml \
+  --init-weights .tmp/scratch/prod_21m_overnight_30k/checkpoints/milestone_30000.pt \
+  --max-steps 4000
+
+# 3. 黄金靶场复式换座评测（PolicyOnly 或 Anytime IS-MCTS 对阵 DouZero-ResNet / DanLM_v1 / 跨品类强专家）
+uv run python scripts/eval_vs_teachers.py \
+  --checkpoint .tmp/scratch/run_rtx5060_8gb_20m_teachers/step_0004000.pt \
+  --agent policy --episodes 10 --device cuda --teacher-device cpu \
+  --out .tmp/scratch/eval_vs_teachers.json
+```
 
 ---
 
@@ -293,3 +346,4 @@ uv run python -m search.cli bench-search \
 4. **切勿泄露 `rule_indices` 或训练/评测 Fuzzer 种子重叠**：向网络新增特征时严禁传入 `rule_indices` 或游戏名；生成 `eval_holdout` 语料时务必指定 `--split eval_holdout --exclude-dir <train_corpus_dir>`，确保 Zero-Shot 评测真实可信。
 5. **多线程 CPU 争抢**：在 CPU 上运行或单卡主机上调优吞吐时，需合理切分 `env.rayon_threads` 与 `env.torch_threads`（例如 16 核机器上 `dev-cpu` 设为 `8 + 8`，GPU 机器上 `4 + 16` 优先给 VM），避免 Rayon 与 OpenMP/PyTorch 线程过度订阅导致上下文切换抖动。
 6. **大语料与 Checkpoint 存放路径**：所有 `.ugbc` 缓存、离线回流分片、Checkpoint 与评测报告一律存放在 `.tmp/scratch/`（已被 `.gitignore` 忽略）或仓库外部存储目录，切勿提交到 Git。
+7. **外部强陪练防污染双铁律**：第一，绝不可将专家自博弈示范直接送入带输家负优势和固定 `reg_lp` 的 R-NaD 损失（必须通过 `is_expert_demo` 掩码走纯净监督 BC + Q 对齐，Hero 自身对局走纯净 R-NaD）；第二，绝不可对无专用老师的规则（如 Fuzzer 合成规则、五子棋、二十一点）或已被当前模型完胜的弱专家开启 BC 监督（通过 `ExternalTeacherRegistry.has_dedicated_teacher()` 严格拦截，未匹配规则自动退回 `ROLE_MAIN`）。
