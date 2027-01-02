@@ -15,7 +15,7 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["fuzzer*", "model*", "train*", "search*"]
+include = ["fuzzer*", "model*", "train*", "search*", "teachers*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
