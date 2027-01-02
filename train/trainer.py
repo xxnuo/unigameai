@@ -40,7 +40,7 @@ from model.config import safe_to_long
 from model.fast_leaf import FastLeafHead
 from model.unicard_lm import UniCardLM
 from train.config import TrainConfig, resolve_amp_dtype, resolve_device
-from train.league import OpponentLeague
+from train.league import ROLE_TEACHER, OpponentLeague
 from train.losses import (
     compute_belief_loss,
     compute_fast_leaf_distill_loss,
@@ -305,6 +305,7 @@ class UniCardTrainer:
         self.fuzzer_swaps_total: int = 0
         self.total_env_steps: int = 0
         self._rule_bucket_hits: Counter[int] = Counter()
+        self._active_pool_entries: list[RuleEntry] = []
         self._saved_step_ckpts: list[Path] = []
         self._csv_header_written: bool = self.metrics_csv_path.is_file()
 
@@ -398,6 +399,9 @@ class UniCardTrainer:
         forbidden_cks = pool_mgr.forbidden_checksums_for("train")
         if fuzzer_corpus is not None:
             forbidden_cks.update(fuzzer_corpus.checksums())
+
+        # Track active pool entries purely for external teacher routing (NEVER enters model/trajectories)
+        self._active_pool_entries = list(entries)
 
         return {
             "bridge": bridge,
@@ -859,6 +863,24 @@ class UniCardTrainer:
                 self._csv_header_written = True
             writer.writerow(row)
 
+    def _active_rule_names(self) -> Optional[list[str]]:
+        if not self._active_pool_entries:
+            return None
+        return [e.name for e in self._active_pool_entries]
+
+    def _teachers_loaded_summary(self) -> dict[str, Any]:
+        reg = self.league.teacher_registry
+        if reg is None:
+            return {}
+        desc = reg.describe()
+        return {
+            tname: {
+                "is_neural": bool(info["is_neural"]),
+                "is_weights_loaded": bool(info["is_weights_loaded"]),
+            }
+            for tname, info in desc.get("teachers", {}).items()
+        }
+
     def _collect_one_env_step(
         self,
         aenv: AsyncDoubleBufferedEnv,
@@ -890,6 +912,7 @@ class UniCardTrainer:
             self.raw_model,
             top_k=self.config.losses.top_k,
             amp_dtype=self.amp_dtype,
+            rule_names_by_idx=self._active_rule_names(),
         )
         self.trajectory.record_step(
             bank_idx,
@@ -958,9 +981,11 @@ class UniCardTrainer:
                 batch, _ = self._collect_one_env_step(aenv, batch, is_first_step=False)
                 if st == max(1, int(steps)) // 2 and feeder is not None and not hot_swapped:
                     slot_idx = pool_info["fuzzer_slot_indices"][0]
-                    feeder.swap_once(
+                    new_entry = feeder.swap_once(
                         aenv, slot_idx, weight=pool_info["fuzzer_slot_weight"], timeout=0.0
                     )
+                    if 0 <= slot_idx < len(self._active_pool_entries):
+                        self._active_pool_entries[slot_idx] = new_entry
                     hot_swapped = True
 
                 mb = self._sample_mixed_minibatch(offline_only=False)
@@ -1001,6 +1026,8 @@ class UniCardTrainer:
             "model_preset": self.config.model.preset,
             "memory_estimate": mem_est,
             "offline_dataset": self.offline_dataset.summary(),
+            "teachers_loaded": self._teachers_loaded_summary(),
+            "league_role_counts": dict(self.league.role_step_counts),
             "checks": checks,
             "head_grad_max": {k: round(v, 6) for k, v in head_grad_max.items()},
             "max_sinkhorn_row_err": max_row_err,
@@ -1087,6 +1114,9 @@ class UniCardTrainer:
             self.league.sync_reg_model(self.raw_model)
 
         # --- Stage 2: Online R-NaD + OpponentLeague + Dynamic Fuzzer Hot-Swap ---
+        if verbose and self.is_main_process and self.league.teacher_registry is not None:
+            print(self.league.teacher_registry.summary())
+
         pool_info = self._build_rule_pool(verify_canonical=False)
         fuzzer_slots: list[int] = pool_info["fuzzer_slot_indices"]
         fuzzer_weight: float = float(pool_info["fuzzer_slot_weight"])
@@ -1164,6 +1194,7 @@ class UniCardTrainer:
                         self.raw_model,
                         top_k=cfg.losses.top_k,
                         amp_dtype=self.amp_dtype,
+                        rule_names_by_idx=self._active_rule_names(),
                     )
                     self.trajectory.record_step(
                         bank_idx,
@@ -1218,7 +1249,11 @@ class UniCardTrainer:
                     ):
                         target_slot = fuzzer_slots[next_swap_slot_cursor % len(fuzzer_slots)]
                         next_swap_slot_cursor += 1
-                        feeder.swap_once(aenv, target_slot, weight=fuzzer_weight, timeout=0.0)
+                        new_entry = feeder.swap_once(
+                            aenv, target_slot, weight=fuzzer_weight, timeout=0.0
+                        )
+                        if 0 <= target_slot < len(self._active_pool_entries):
+                            self._active_pool_entries[target_slot] = new_entry
                         self.fuzzer_swaps_total += 1
 
                     # Periodic Checkpoint save
@@ -1246,11 +1281,17 @@ class UniCardTrainer:
                             "normal_episodes": self.trajectory.completed_normal_episodes,
                             "truncated_episodes": self.trajectory.completed_truncated_episodes,
                             "fuzzer_swaps": self.fuzzer_swaps_total,
+                            "teacher_steps": int(self.league.role_step_counts.get(ROLE_TEACHER, 0)),
                             "env_steps_per_sec": round(env_sps, 1),
                             "step_time_ms": round(dt * 1000.0, 2),
                         }
                         self._log_step_metrics(row)
                         if verbose and self.is_main_process:
+                            teacher_suffix = (
+                                f" teacher={row['teacher_steps']}"
+                                if self.league.teacher_registry is not None
+                                else ""
+                            )
                             print(
                                 f"[step {self.global_step:6d}/{target_total_steps}] "
                                 f"loss={row['loss_total']:.4f} "
@@ -1259,7 +1300,8 @@ class UniCardTrainer:
                                 f"ent={row['entropy']:.3f} kl={row['kl_to_reg']:.3f} "
                                 f"sinkhorn=({row['sinkhorn_row_err']:.2e},{row['sinkhorn_col_err']:.2e}) "
                                 f"ep={row['normal_episodes']}/{row['truncated_episodes']} "
-                                f"swaps={self.fuzzer_swaps_total} sps={row['env_steps_per_sec']:.0f}"
+                                f"swaps={self.fuzzer_swaps_total}{teacher_suffix} "
+                                f"sps={row['env_steps_per_sec']:.0f}"
                             )
         finally:
             if feeder is not None:
@@ -1286,6 +1328,7 @@ class UniCardTrainer:
             "reg_sync_count": self.league.reg_sync_count,
             "league_snapshots": len(self.league.snapshots),
             "league_role_counts": dict(self.league.role_step_counts),
+            "teachers_loaded": self._teachers_loaded_summary(),
             "normal_episodes": self.trajectory.completed_normal_episodes,
             "truncated_episodes": self.trajectory.completed_truncated_episodes,
             "unique_rule_slots_seen": len(self._rule_bucket_hits),

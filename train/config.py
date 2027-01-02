@@ -129,8 +129,12 @@ class LeagueConfig:
     past_snapshot_prob: float = 0.25
     risk_perturbed_prob: float = 0.15
     random_prob: float = 0.10
+    teacher_prob: float = 0.0
     risk_temp_low: float = 0.65
     risk_temp_high: float = 1.45
+    teacher_device: str = "cpu"
+    teacher_douzero_dir: Optional[str] = None
+    teacher_danlm_ckpt: Optional[str] = None
 
     def __post_init__(self) -> None:
         probs = (
@@ -138,6 +142,7 @@ class LeagueConfig:
             self.past_snapshot_prob,
             self.risk_perturbed_prob,
             self.random_prob,
+            self.teacher_prob,
         )
         if any(float(p) < 0.0 for p in probs):
             raise ValueError(f"All league probabilities must be >= 0, got {probs}")
@@ -148,6 +153,7 @@ class LeagueConfig:
             raise ValueError(f"league.max_snapshots must be >= 0, got {self.max_snapshots}")
         if self.snapshot_interval < 1:
             raise ValueError(f"league.snapshot_interval must be >= 1, got {self.snapshot_interval}")
+        self.teacher_device = str(self.teacher_device).strip().lower() or "cpu"
 
 
 @dataclass

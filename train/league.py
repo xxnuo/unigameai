@@ -18,8 +18,9 @@ from collections import deque
 import copy
 import math
 import random
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -27,11 +28,27 @@ from model.config import UtilitySpec, safe_to_long
 from model.unicard_lm import UniCardLM, UniCardLMOutput
 from train.config import LeagueConfig
 
+if TYPE_CHECKING:
+    from teachers.registry import ExternalTeacherRegistry
+
 ROLE_MAIN: str = "main"
 ROLE_PAST: str = "past"
 ROLE_RISK: str = "risk_perturbed"
 ROLE_RANDOM: str = "random"
-ALL_ROLES: tuple[str, ...] = (ROLE_MAIN, ROLE_PAST, ROLE_RISK, ROLE_RANDOM)
+ROLE_TEACHER: str = "teacher"
+ALL_ROLES: tuple[str, ...] = (ROLE_MAIN, ROLE_PAST, ROLE_RISK, ROLE_RANDOM, ROLE_TEACHER)
+
+_TEACHER_VIEW_KEYS: tuple[str, ...] = (
+    "obs_tokens",
+    "obs_lens",
+    "prefix_lens",
+    "history_lens",
+    "current_seat",
+    "action_tokens",
+    "action_token_lens",
+    "legal_mask",
+    "num_legal",
+)
 
 
 def _u64_to_int_list(t: torch.Tensor) -> list[int]:
@@ -76,6 +93,54 @@ def _slice_batch_indices(
     return out
 
 
+def _slice_teacher_cpu_views(
+    batch: Mapping[str, torch.Tensor],
+    indices: list[int],
+) -> dict[str, np.ndarray]:
+    """Extracts compact CPU NumPy views for ONLY the requested `ROLE_TEACHER` rows.
+
+    Minimizes D2H copy overhead on CUDA by slicing `obs_tokens` to `max(obs_lens)` and
+    action tensors to `max(num_legal)` across the selected rows only.
+    """
+    idx_cpu = torch.tensor(indices, dtype=torch.long)
+    out: dict[str, np.ndarray] = {}
+
+    obs_lens_t = batch["obs_lens"]
+    idx_ol = idx_cpu.to(obs_lens_t.device)
+    if obs_lens_t.dtype == torch.uint16:
+        ol_sub = (obs_lens_t.view(torch.int16).index_select(0, idx_ol).detach().cpu().to(torch.long) & 0xFFFF)
+    else:
+        ol_sub = obs_lens_t.index_select(0, idx_ol).detach().cpu().to(torch.long)
+    max_ol = max(1, int(ol_sub.max().item())) if ol_sub.numel() > 0 else 1
+
+    num_legal_t = batch["num_legal"]
+    idx_nl = idx_cpu.to(num_legal_t.device)
+    if num_legal_t.dtype == torch.uint16:
+        nl_sub = (num_legal_t.view(torch.int16).index_select(0, idx_nl).detach().cpu().to(torch.long) & 0xFFFF)
+    else:
+        nl_sub = num_legal_t.index_select(0, idx_nl).detach().cpu().to(torch.long)
+    max_nl = max(1, int(nl_sub.max().item())) if nl_sub.numel() > 0 else 1
+
+    out["obs_lens"] = ol_sub.numpy()
+    out["num_legal"] = nl_sub.numpy()
+
+    for k in _TEACHER_VIEW_KEYS:
+        if k in ("obs_lens", "num_legal") or k not in batch:
+            continue
+        t = batch[k]
+        idx_dev = idx_cpu.to(t.device)
+        if k == "obs_tokens":
+            t = t[:, : min(int(t.shape[1]), max_ol)]
+        elif k in ("action_tokens", "action_token_lens", "legal_mask"):
+            t = t[:, : min(int(t.shape[1]), max_nl)]
+        if t.dtype == torch.uint16:
+            sub_i16 = t.view(torch.int16).index_select(0, idx_dev).detach().cpu().contiguous()
+            out[k] = sub_i16.numpy().view(np.uint16)
+        else:
+            out[k] = t.index_select(0, idx_dev).detach().cpu().contiguous().numpy()
+    return out
+
+
 class OpponentLeague:
     """Manages R-NaD `reg_model`, CPU snapshot pool, per-episode seat roles, and batched acting."""
 
@@ -86,6 +151,7 @@ class OpponentLeague:
         *,
         device: Optional[torch.device] = None,
         seed: int = 20270101,
+        teacher_registry: Optional["ExternalTeacherRegistry"] = None,
     ) -> None:
         raw_main: UniCardLM = main_model.module if hasattr(main_model, "module") else main_model
         self.config = config if config is not None else LeagueConfig()
@@ -93,6 +159,21 @@ class OpponentLeague:
             device if device is not None else next(raw_main.parameters()).device
         )
         self._rng = random.Random(int(seed))
+
+        # Lazily initialize external multi-model teacher registry ONLY when `teacher_prob > 0`
+        self.teacher_registry: Optional["ExternalTeacherRegistry"] = teacher_registry
+        if (
+            self.teacher_registry is None
+            and self.config.enabled
+            and float(self.config.teacher_prob) > 0.0
+        ):
+            from teachers.registry import ExternalTeacherRegistry
+
+            self.teacher_registry = ExternalTeacherRegistry(
+                device=self.config.teacher_device,
+                douzero_repo_dir=self.config.teacher_douzero_dir,
+                danlm_ckpt_path=self.config.teacher_danlm_ckpt,
+            )
 
         # R-NaD outer-loop reference policy `reg_model` (frozen eval copy)
         self.reg_sync_count: int = 0
@@ -145,11 +226,13 @@ class OpponentLeague:
 
     def _sample_opponent_role(self) -> str:
         c = self.config
+        teacher_w = float(c.teacher_prob) if self.teacher_registry is not None else 0.0
         weights = [
             float(c.main_self_play_prob),
             float(c.past_snapshot_prob),
             float(c.risk_perturbed_prob),
             float(c.random_prob),
+            teacher_w,
         ]
         total = sum(weights)
         if total <= 0.0:
@@ -304,6 +387,7 @@ class OpponentLeague:
         *,
         top_k: int = 16,
         amp_dtype: Optional[torch.dtype] = None,
+        rule_names_by_idx: Optional[Sequence[str]] = None,
     ) -> dict[str, Any]:
         """Selects guaranteed-legal actions for all slots under league roles and evaluates
         `(chosen_actions, behavior_log_probs, policy_log_probs, reg_log_probs,
@@ -482,6 +566,54 @@ class OpponentLeague:
             chosen_actions.index_copy_(0, r_idx, c_sub)
             behavior_log_probs.index_copy_(0, r_idx, lp_sub)
 
+        # 4. ROLE_TEACHER rows (strictly external routing; `rule_names_by_idx` NEVER enters
+        #    UniCardLM, FastLeafHead, or TransitionRecord). Zero overhead when teacher_rows is empty.
+        teacher_rows = [i for i, r in enumerate(slot_roles) if r == ROLE_TEACHER]
+        if teacher_rows and self.teacher_registry is not None:
+            has_required_views = all(k in batch for k in _TEACHER_VIEW_KEYS)
+            if has_required_views:
+                rule_idxs_cpu: Optional[list[int]] = None
+                if "rule_indices" in batch:
+                    ri_t = batch["rule_indices"]
+                    idx_ri = torch.tensor(teacher_rows, dtype=torch.long, device=ri_t.device)
+                    if ri_t.dtype == torch.uint16:
+                        ri_sub = (
+                            ri_t.view(torch.int16)
+                            .index_select(0, idx_ri)
+                            .detach()
+                            .cpu()
+                            .to(torch.long)
+                            & 0xFFFF
+                        )
+                    else:
+                        ri_sub = ri_t.index_select(0, idx_ri).detach().cpu().to(torch.long)
+                    rule_idxs_cpu = ri_sub.tolist()
+
+                teacher_views = _slice_teacher_cpu_views(batch, teacher_rows)
+                max_a_cap = int(legal_mask.shape[1])
+                for local_i, row_idx in enumerate(teacher_rows):
+                    rname = ""
+                    if rule_idxs_cpu is not None and rule_names_by_idx is not None:
+                        r_id = int(rule_idxs_cpu[local_i])
+                        if 0 <= r_id < len(rule_names_by_idx):
+                            rname = str(rule_names_by_idx[r_id])
+                    try:
+                        act_id = int(
+                            self.teacher_registry.select_action(rname, teacher_views, local_i)
+                        )
+                        if (
+                            0 <= act_id < max_a_cap
+                            and int(legal_mask[row_idx, act_id].item()) > 0
+                        ):
+                            chosen_actions[row_idx] = act_id
+                            # High-confidence expert behavior log-prob (is_learner_mask[row_idx]
+                            # is False so boss moves never pollute policy gradients, while NTP /
+                            # Belief / Value heads still supervise from expert-driven game states).
+                            behavior_log_probs[row_idx] = -0.1
+                    except Exception:
+                        # Graceful fallback: preserve main_model's guaranteed-legal sampled action
+                        pass
+
         # Evaluate exact main policy & reg policy log-probs on the chosen actions
         policy_log_probs = self._gather_action_log_prob(main_out, chosen_actions, num_legal)
         reg_log_probs = self._gather_action_log_prob(reg_out, chosen_actions, num_legal)
@@ -537,6 +669,7 @@ __all__ = [
     "ROLE_PAST",
     "ROLE_RISK",
     "ROLE_RANDOM",
+    "ROLE_TEACHER",
     "ALL_ROLES",
     "OpponentLeague",
 ]
