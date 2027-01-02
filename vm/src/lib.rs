@@ -1340,7 +1340,7 @@ mod tests {
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ts"))
             .collect();
         paths.sort();
-        assert_eq!(paths.len(), 14);
+        assert_eq!(paths.len(), 17);
 
         let mut scratch = Vec::new();
         for path in &paths {
@@ -1384,7 +1384,7 @@ mod tests {
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ts"))
             .collect();
         paths.sort();
-        assert_eq!(paths.len(), 14);
+        assert_eq!(paths.len(), 17);
 
         let (b, seq_cap, act_cap) = (8usize, 768usize, 64usize);
         let mut obs_tokens = vec![0u16; b * seq_cap];
@@ -1651,10 +1651,10 @@ mod tests {
             loop_err
         );
 
-        // 4. All 14 external games pass differential audit (.ugbc round-trip, Scalar vs SIMD, UGST, conservation & zero-sum)
+        // 4. All 17 external games pass differential audit (.ugbc round-trip, Scalar vs SIMD, UGST, conservation & zero-sum)
         let ws = locate_workspace_root(None);
         let all_games = discover_external_games(&ws).unwrap();
-        assert_eq!(all_games.len(), 14);
+        assert_eq!(all_games.len(), 17);
         for (key, _src, rule) in &all_games {
             let audit = run_differential_audit(key, rule, 8, 20261230).unwrap();
             assert!(audit.scalar_vs_simd_exact && audit.ugbc_roundtrip_exact && audit.ugst_snapshot_exact);
@@ -2355,10 +2355,10 @@ mod tests {
         assert_ne!(p15, p0, "group=15 bitmask must never truncate to 0");
         assert_ne!(p7, p15, "group=7 and group=15 masks must never collide");
 
-        // 2. All 14 external games x 500 steps full Sinkhorn triple-conservation & NTP start audit
+        // 2. All 17 external games x 500 steps full Sinkhorn triple-conservation & NTP start audit
         let ws = locate_workspace_root(None);
         let all_games = discover_external_games(&ws).unwrap();
-        assert_eq!(all_games.len(), 14);
+        assert_eq!(all_games.len(), 17);
 
         let (b, l, a) = (2usize, 1024usize, 256usize);
         let mut obs_toks = vec![0u16; b * l];
@@ -3763,7 +3763,7 @@ mod tests {
             .expect_err("combinatorial action branching > 4096 must be rejected by Fuzzer admission");
         assert!(exp_err.contains("max_actions_cap"));
 
-        // (f) All 14 canonical games pass `verify_bytecode_static` & `verify_fuzzer_rule_admission(8, 4096)` with 0 false positives!
+        // (f) All 17 canonical games pass `verify_bytecode_static` & `verify_fuzzer_rule_admission(8, 4096)` with 0 false positives!
         #[cfg(feature = "ts-frontend")]
         {
             let ws = locate_workspace_root(None);
@@ -3773,7 +3773,7 @@ mod tests {
                 .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ts"))
                 .collect();
             game_files.sort();
-            assert_eq!(game_files.len(), 14);
+            assert_eq!(game_files.len(), 17);
             for gp in &game_files {
                 let r = compile_ts_file(gp).unwrap();
                 verify_bytecode_static(&r).unwrap_or_else(|e| {
@@ -3896,7 +3896,7 @@ mod tests {
 
             let ws = locate_workspace_root(None);
             let all_games = discover_external_games(&ws).unwrap();
-            assert_eq!(all_games.len(), 14);
+            assert_eq!(all_games.len(), 17);
 
             let mut total_v1_stripped = 0usize;
             let mut total_v2_stripped = 0usize;
@@ -3905,7 +3905,7 @@ mod tests {
             let mut total_v1_decode_ns = 0u128;
             let mut total_v2_decode_ns = 0u128;
 
-            println!("=== PHASE 3B: UGBC v1 (JSON) vs v2 (Pure Binary) across 14 games ===");
+            println!("=== PHASE 3B: UGBC v1 (JSON) vs v2 (Pure Binary) across {} games ===", all_games.len());
             for (key, _src, rule) in &all_games {
                 // Both stripped and unstripped v2 round-trip must be 100% structurally identical
                 for strip in [true, false] {

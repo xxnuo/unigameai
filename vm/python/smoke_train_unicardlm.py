@@ -763,16 +763,16 @@ def main() -> None:
 
     bridge = UniGameLib()
 
-    # 1. Load all 14 canonical games via stripped `.ugbc v2` binary images
+    # 1. Load all canonical games via stripped `.ugbc v2` binary images
     game_paths = sorted((VM_DIR / "games").glob("*.ts"))
-    assert len(game_paths) == 14, f"Expected 14 canonical games, found {len(game_paths)}"
-    rules_14: list[CompiledGameRule] = []
+    assert len(game_paths) >= 14, f"Expected >= 14 canonical games, found {len(game_paths)}"
+    canonical_rules: list[CompiledGameRule] = []
     for gp in game_paths:
         r_ts = CompiledGameRule(gp, bridge=bridge)
         ugbc = r_ts.to_ugbc(strip_debug=True)
         r_bin = CompiledGameRule(ugbc, virtual_name=f"{gp.stem}.ugbc", bridge=bridge)
         assert r_bin.verify_fuzz_safe(probe_episodes=8, max_actions_cap=4096)
-        rules_14.append(r_bin)
+        canonical_rules.append(r_bin)
 
     # 2. Synthesize 3 valid Raw IR JSON Fuzzer variant rules (2 initial + 1 mid-run hot-swap)
     fuzz_json_a = build_synthetic_fuzzer_variant_json(
@@ -833,8 +833,9 @@ def main() -> None:
     except ValueError:
         pass
 
-    pool_16 = rules_14 + [fuzz_rule_a, fuzz_rule_b]
-    assert len(pool_16) == 16
+    pool_rules = canonical_rules + [fuzz_rule_a, fuzz_rule_b]
+    swap_slot = len(pool_rules) - 1
+    assert len(pool_rules) == len(canonical_rules) + 2
 
     # 3. Initialize MiniUniCardLM + FastLeafHead + AdamW
     model = MiniUniCardLM(
@@ -851,11 +852,11 @@ def main() -> None:
     optimizer = torch.optim.AdamW(all_params, lr=3e-3, weight_decay=1e-4)
 
     # Cross-validate `extract_leaf_deltas` with saved UGST snapshot
-    leaf_delta_check = verify_extract_leaf_deltas_cross_check(rules_14[4], leaf_head, device)
+    leaf_delta_check = verify_extract_leaf_deltas_cross_check(canonical_rules[4], leaf_head, device)
 
-    # 4. Launch AsyncDoubleBufferedEnv(MultiRuleVectorizedEnv(14+2, batch_size=64))
+    # 4. Launch AsyncDoubleBufferedEnv(MultiRuleVectorizedEnv(N+2, batch_size=64))
     base_multi = MultiRuleVectorizedEnv(
-        pool_16,
+        pool_rules,
         batch_size=args.batch_size,
         seed=20261231,
         max_seq_len=args.max_seq_len,
@@ -972,7 +973,7 @@ def main() -> None:
         for step in range(args.steps):
             # Mid-run live Fuzzer hot-swap (step 100 for default 200 steps; adaptive for smaller --steps)
             if step == hot_swap_step:
-                aenv.upsert_rule(15, fuzz_rule_c, weight=3.0)
+                aenv.upsert_rule(swap_slot, fuzz_rule_c, weight=3.0)
                 hot_swapped = True
 
             bank_idx = int(aenv.active_bank_idx or 0)
@@ -981,7 +982,7 @@ def main() -> None:
             r_idx_cpu = batch["rule_indices"].detach().cpu()
             for r_i in r_idx_cpu.tolist():
                 rules_seen_total.add(int(r_i))
-                if hot_swapped and int(r_i) == 15:
+                if hot_swapped and int(r_i) == swap_slot:
                     post_swap_slot15_hits += 1
 
             # --- Harvest completed trajectories from previous step's terminal_flags (if step > 0) ---
@@ -1302,7 +1303,7 @@ def main() -> None:
         "device": str(device),
         "elapsed_s": elapsed_s,
         "e2e_train_samples_per_sec": total_env_steps / max(elapsed_s, 1e-9),
-        "num_rules_pool": 16,
+        "num_rules_pool": len(pool_rules),
         "unique_rule_slots_trained": len(rules_seen_total),
         "hot_swap_step": hot_swap_step,
         "post_swap_slot15_hits": post_swap_slot15_hits,
@@ -1342,7 +1343,7 @@ def main() -> None:
     print(
         f"[UNICARDLM_SMOKE_TRAIN_OK] {args.steps} AdamW steps ({total_env_steps} env-steps, "
         f"{report['e2e_train_samples_per_sec']:.1f} samples/s on {device}, {elapsed_s:.2f}s) | "
-        f"14+2 rules (seen={len(rules_seen_total)}, hot-swap@{hot_swap_step} hits={post_swap_slot15_hits}) | "
+        f"{len(canonical_rules)}+2 rules (seen={len(rules_seen_total)}, hot-swap@{hot_swap_step} hits={post_swap_slot15_hits}) | "
         f"total_loss: {first40_total:.4f} -> {last40_total:.4f} (-{report['loss_summary']['total_drop_pct']:.1f}%) | "
         f"sup_loss: {first40_sup:.4f} -> {last40_sup:.4f} (-{report['loss_summary']['supervised_drop_pct']:.1f}%) | "
         f"sinkhorn_err(row={max_sinkhorn_row_err:.2e}, col={max_sinkhorn_col_err:.2e}) | "

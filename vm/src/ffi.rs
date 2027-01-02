@@ -3108,7 +3108,7 @@ mod tests {
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ts"))
             .collect();
         entries.sort();
-        assert_eq!(entries.len(), 14, "expected 14 canonical game specs");
+        assert_eq!(entries.len(), 17, "expected 17 canonical game specs");
         entries
             .into_iter()
             .map(|p| {
@@ -3546,28 +3546,29 @@ mod tests {
     #[test]
     fn test_multirule_batch_env_and_fuzzer_hot_swap() {
         let rules = load_all_14_rules();
+        let n = rules.len();
         let handles: Vec<*mut RuleHandle> = rules
             .iter()
             .map(|(_, r)| Box::into_raw(Box::new(RuleHandle { inner: Arc::clone(r) })))
             .collect();
         let const_ptrs: Vec<*const RuleHandle> = handles.iter().map(|&p| p as *const RuleHandle).collect();
-        let weights = vec![1.0f32; 14];
+        let weights = vec![1.0f32; n];
 
         unsafe {
             // Invalid C-ABI inputs must return null / -1 without panicking
-            assert!(unigame_multibatch_create(ptr::null(), weights.as_ptr(), 14, 64, 42, 1, 1).is_null());
-            assert!(unigame_multibatch_create(const_ptrs.as_ptr(), ptr::null(), 14, 64, 42, 1, 1).is_null());
+            assert!(unigame_multibatch_create(ptr::null(), weights.as_ptr(), n as u32, 64, 42, 1, 1).is_null());
+            assert!(unigame_multibatch_create(const_ptrs.as_ptr(), ptr::null(), n as u32, 64, 42, 1, 1).is_null());
             assert!(unigame_multibatch_create(const_ptrs.as_ptr(), weights.as_ptr(), 0, 64, 42, 1, 1).is_null());
-            assert!(unigame_multibatch_create(const_ptrs.as_ptr(), weights.as_ptr(), 14, 0, 42, 1, 1).is_null());
-            let zero_w = vec![0.0f32; 14];
-            assert!(unigame_multibatch_create(const_ptrs.as_ptr(), zero_w.as_ptr(), 14, 64, 42, 1, 1).is_null());
+            assert!(unigame_multibatch_create(const_ptrs.as_ptr(), weights.as_ptr(), n as u32, 0, 42, 1, 1).is_null());
+            let zero_w = vec![0.0f32; n];
+            assert!(unigame_multibatch_create(const_ptrs.as_ptr(), zero_w.as_ptr(), n as u32, 64, 42, 1, 1).is_null());
             let mut neg_w = weights.clone();
             neg_w[3] = -0.5;
-            assert!(unigame_multibatch_create(const_ptrs.as_ptr(), neg_w.as_ptr(), 14, 64, 42, 1, 1).is_null());
+            assert!(unigame_multibatch_create(const_ptrs.as_ptr(), neg_w.as_ptr(), n as u32, 64, 42, 1, 1).is_null());
 
             let b = 64usize;
             let env_ptr =
-                unigame_multibatch_create(const_ptrs.as_ptr(), weights.as_ptr(), 14, b as u32, 20261231, 1, 1);
+                unigame_multibatch_create(const_ptrs.as_ptr(), weights.as_ptr(), n as u32, b as u32, 20261231, 1, 1);
             assert!(!env_ptr.is_null());
 
             let seq_cap = (*env_ptr).max_seq_len();
@@ -3609,14 +3610,15 @@ mod tests {
             };
 
             assert_eq!(unigame_batch_encode_all(env_ptr, &ep, FUSED_FLAG_ALL), 0);
-            // Stratified initial assignment across B=64 covers all 14 distinct rules!
-            let mut seen_rules = [false; 16];
+            // Stratified initial assignment across B=64 covers all N distinct rules!
+            let mut seen_rules = vec![false; n + 1];
             for &ri in &rule_indices {
                 seen_rules[ri as usize] = true;
             }
             assert!(
-                seen_rules[..14].iter().all(|&x| x),
-                "initial B=64 must cover all 14 rules"
+                seen_rules[..n].iter().all(|&x| x),
+                "initial B=64 must cover all {} rules",
+                n
             );
 
             for step_k in 0..120usize {
@@ -3626,13 +3628,13 @@ mod tests {
                         unigame_multibatch_upsert_rule(env_ptr, 99, const_ptrs[0], 1.0),
                         -1
                     );
-                    // Hot-swap slot 0 and append slot 14 with boosted weight
+                    // Hot-swap slot 0 and append slot n with boosted weight
                     assert_eq!(
                         unigame_multibatch_upsert_rule(env_ptr, 0, const_ptrs[2], 2.0),
                         0
                     );
                     assert_eq!(
-                        unigame_multibatch_upsert_rule(env_ptr, 14, const_ptrs[5], 8.0),
+                        unigame_multibatch_upsert_rule(env_ptr, n as u32, const_ptrs[5], 8.0),
                         0
                     );
                 }
@@ -3654,8 +3656,8 @@ mod tests {
                 );
 
                 for i in 0..b {
-                    if rule_indices[i] == 14 {
-                        seen_rules[14] = true;
+                    if rule_indices[i] == n as u16 {
+                        seen_rules[n] = true;
                     }
                     let n_seats = rule_num_seats[i] as usize;
                     assert!((2..=MAX_SEATS).contains(&n_seats));
@@ -3681,8 +3683,9 @@ mod tests {
                 }
             }
             assert!(
-                seen_rules[14],
-                "dynamically appended Fuzzer rule slot 14 must be sampled during auto_reset"
+                seen_rules[n],
+                "dynamically appended Fuzzer rule slot {} must be sampled during auto_reset",
+                n
             );
 
             let mut ri_check = vec![0u16; b];

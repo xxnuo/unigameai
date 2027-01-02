@@ -47,14 +47,27 @@ class TestFuzzerGeneratorsAndPool(unittest.TestCase):
         cls.bridge = get_vm_lib()
         cls.manager = RulePoolManager(bridge=cls.bridge)
 
-    def test_canonical_14_library_and_cache(self) -> None:
+    def test_canonical_17_library_and_cache(self) -> None:
         names = canonical_game_names()
-        self.assertEqual(len(names), 14, f"Expected 14 canonical games, got {names}")
+        self.assertEqual(len(names), 17, f"Expected 17 canonical games, got {names}")
+        for huanle_name in (
+            "doudizhu_huanle_54",
+            "doudizhu_noshuffle_54",
+            "doudizhu_laizi_54",
+        ):
+            self.assertIn(huanle_name, names)
         with tempfile.TemporaryDirectory(dir=SCRATCH_DIR) as tmp:
             lib = CanonicalRuleLibrary(cache_dir=tmp, bridge=self.bridge)
             entries = lib.entries(verify=True)
-            self.assertEqual(len(entries), 14)
-            self.assertEqual(len({e.checksum64 for e in entries}), 14)
+            self.assertEqual(len(entries), 17)
+            self.assertEqual(len({e.checksum64 for e in entries}), 17)
+            entry_names = {e.name for e in entries}
+            for huanle_name in (
+                "doudizhu_huanle_54",
+                "doudizhu_noshuffle_54",
+                "doudizhu_laizi_54",
+            ):
+                self.assertIn(huanle_name, entry_names)
             # Reload from disk cache and verify exact checksums match
             lib2 = CanonicalRuleLibrary(cache_dir=tmp, bridge=self.bridge)
             entries2 = lib2.entries(verify=False)

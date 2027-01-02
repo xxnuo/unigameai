@@ -1953,7 +1953,8 @@ def _run_self_test() -> None:
     assert ACTION_TOKEN_STRIDE == 40
 
     games = sorted((vm_dir / "games").glob("*.ts"))
-    assert len(games) == 14, f"Expected 14 games, found {len(games)}"
+    assert len(games) == 17, f"Expected 17 games, found {len(games)}"
+    n_games = len(games)
     assert int(bridge.lib.unigame_rule_verify_fuzz_safe(c_void_p(0), 8, 4096)) == -1
     compiled_rules: list[CompiledGameRule] = []
 
@@ -2068,7 +2069,7 @@ def _run_self_test() -> None:
         env.encode_all(flags=FUSED_FLAG_ALL)
         assert int(env.infoset_keys_buf[0]) == root_ikey
 
-    # Heterogeneous 14-game single-Batch `MultiRuleVectorizedEnv` + Fuzzer hot-swap `upsert_rule` test
+    # Heterogeneous N-game single-Batch `MultiRuleVectorizedEnv` + Fuzzer hot-swap `upsert_rule` test
     multi_env = MultiRuleVectorizedEnv(
         compiled_rules,
         batch_size=64,
@@ -2080,15 +2081,15 @@ def _run_self_test() -> None:
     )
     multi_env.encode_all(flags=FUSED_FLAG_ALL)
     init_rules_seen = set(multi_env.rule_indices)
-    assert init_rules_seen == set(range(14)), f"Expected all 14 rules in B=64, got {init_rules_seen}"
+    assert init_rules_seen == set(range(n_games)), f"Expected all {n_games} rules in B=64, got {init_rules_seen}"
 
-    seen_appended_slot_14 = False
+    seen_appended_slot = False
     for step_m in range(120):
         if step_m == 40:
-            # Hot-swap slot 0 and append synthetic/Fuzzer slot 14 with boosted weight
+            # Hot-swap slot 0 and append synthetic/Fuzzer slot n_games with boosted weight
             multi_env.upsert_rule(0, compiled_rules[3], weight=2.0)
-            multi_env.upsert_rule(14, compiled_rules[7], weight=8.0)
-            assert multi_env.num_rules == 15
+            multi_env.upsert_rule(n_games, compiled_rules[7], weight=8.0)
+            assert multi_env.num_rules == n_games + 1
 
         acts = [
             (step_m * 5 + i) % max(1, int(multi_env.num_legal_buf[i]))
@@ -2098,13 +2099,13 @@ def _run_self_test() -> None:
 
         for i in range(multi_env.batch_size):
             r_idx = int(multi_env.rule_indices_buf[i])
-            if r_idx == 14:
-                seen_appended_slot_14 = True
+            if r_idx == n_games:
+                seen_appended_slot = True
             n_seats = int(multi_env.rule_num_seats_buf[i])
             assert 2 <= n_seats <= MAX_SEATS
             _assert_slot_invariants(multi_env, i, n_seats)
 
-    assert seen_appended_slot_14, "Dynamically appended rule slot 14 was never sampled on auto_reset"
+    assert seen_appended_slot, f"Dynamically appended rule slot {n_games} was never sampled on auto_reset"
 
     # Phase 2B Self-Test Suite: zero-copy action paths + AsyncDoubleBufferedEnv (single/dual/CUDA-path/errors)
     import torch
@@ -2219,9 +2220,9 @@ def _run_self_test() -> None:
             assert torch.equal(batch["rewards"].cpu(), ref_views[cur_bank]["rewards"])
 
             if step_d == 10:
-                aenv_dual.upsert_rule(14, compiled_rules[2], weight=4.0)
-                ref_half_0.upsert_rule(14, compiled_rules[2], weight=4.0)
-                ref_half_1.upsert_rule(14, compiled_rules[2], weight=4.0)
+                aenv_dual.upsert_rule(n_games, compiled_rules[2], weight=4.0)
+                ref_half_0.upsert_rule(n_games, compiled_rules[2], weight=4.0)
+                ref_half_1.upsert_rule(n_games, compiled_rules[2], weight=4.0)
 
             nl = batch["num_legal"].cpu().to(torch.int64).clamp(min=1)
             acts_d = ((torch.arange(16, dtype=torch.int64) * 3 + step_d) % nl).to(torch.uint16)
@@ -2288,7 +2289,7 @@ def _run_self_test() -> None:
 
     print(
         f"[PYTHON_ZERO_COPY_BRIDGE_OK] Verified all {len(games)} games (.ugbc round-trip, STRIDE=40 zero-truncation, "
-        f"fused step_and_encode bit-exactness, zero-copy tensor actions, 14-rule MultiRuleVectorizedEnv + Fuzzer upsert_rule, "
+        f"fused step_and_encode bit-exactness, zero-copy tensor actions, {n_games}-rule MultiRuleVectorizedEnv + Fuzzer upsert_rule, "
         f"AsyncDoubleBufferedEnv single/dual/CUDA-path, exact NTP/Sinkhorn anchors, 51-bucket Two-Hot payoffs, "
         f"extract_leaf_deltas, InfoSetKey & UGST) against {bridge.path.name}"
     )
